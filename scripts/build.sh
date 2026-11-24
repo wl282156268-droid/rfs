@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# ============================================================================
+# build.sh —— 唯一的构建脚本。在哪个系统上运行，就编译该系统能产出的所有平台。
+#
+# 产物（每个平台一个目录，互不覆盖）：
+#   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Alpine / 服务器用，静态链接）
+#   dist/macos-<arch>/        rfs-provider（arch = arm64 或 x86_64）
+#   dist/windows-x86_64/      rfs-provider.exe
+#
+# 各平台的编译条件：
+#   linux-x86_64-musl  需要 Docker（任何宿主都走同一个容器，保证产物一致）
+#   macos-<arch>       需要在 macOS 上运行（rfs-mounter 依赖 FUSE，只编译 rfs-provider）
+#   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）
+#
+# 因此：Mac 上出 linux + macos，Windows 上出 windows，Linux 上出 linux（需要 Docker）。
+# 流水线里给每个系统各开一个 agent，都执行 `bash scripts/build.sh` 即可。
+#
+# 用法：bash scripts/build.sh
+# ============================================================================
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+ROOT="$PWD"
+DIST="$ROOT/dist"
+HOST="$(uname -s)"
+ARCH="$(uname -m)"
+BUILT=0
+
+log() { echo "==> $*"; }
+skip() { echo "!! 跳过 $*"; }
+
+# 统一的校验和输出：macOS 用 shasum，Linux / Git Bash 用 sha256sum
+sha() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
+# ---------------------------------------------------------------------------
+build_linux_musl() {
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    skip "linux-x86_64-musl：没有可用的 Docker"
+    return 0
+  fi
+  local out="$DIST/linux-x86_64-musl"
+  log "编译 linux-x86_64-musl（Docker，amd64 模拟）"
+  mkdir -p "$out"
+
+  docker rm -f rfs-musl >/dev/null 2>&1 || true
+  docker run --name rfs-musl --platform linux/amd64 \
+    -v "$ROOT":/src:ro \
+    -v rfs-musl-target:/tgt \
+    -v "$out":/out \
+    -w /src \
+    docker.m.daocloud.io/library/rust:alpine sh -c '
+      set -e
+      apk add --no-cache musl-dev >/dev/null
+      CARGO_TARGET_DIR=/tgt cargo build --release -p rfs-mounter -p rfs-provider
+      cp /tgt/release/rfs-mounter /tgt/release/rfs-provider /out/
+    '
+  docker rm -f rfs-musl >/dev/null 2>&1 || true
+
+  (cd "$out" && sha rfs-mounter rfs-provider)
+  BUILT=$((BUILT + 1))
+}
+
+# ---------------------------------------------------------------------------
+build_macos() {
+  local arch_dir
+  case "$ARCH" in
+    arm64)  arch_dir="macos-arm64" ;;
+    x86_64) arch_dir="macos-x86_64" ;;
+    *) echo "未知 macOS 架构：$ARCH" >&2; exit 1 ;;
+  esac
+  local out="$DIST/$arch_dir"
+  log "编译 ${arch_dir}（本机原生）"
+  cargo build --release -p rfs-provider
+  mkdir -p "$out"
+  cp "$ROOT/target/release/rfs-provider" "$out/"
+  (cd "$out" && sha rfs-provider)
+  BUILT=$((BUILT + 1))
+}
+
+# ---------------------------------------------------------------------------
+build_windows() {
+  local out="$DIST/windows-x86_64"
+  log "编译 windows-x86_64（本机原生）"
+  cargo build --release -p rfs-provider
+  mkdir -p "$out"
+  cp "$ROOT/target/release/rfs-provider.exe" "$out/"
+  (cd "$out" && sha rfs-provider.exe)
+  BUILT=$((BUILT + 1))
+}
+
+# ---------------------------------------------------------------------------
+case "$HOST" in
+  Darwin)
+    build_macos
+    build_linux_musl
+    ;;
+  Linux)
+    build_linux_musl
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    build_windows
+    ;;
+  *)
+    echo "不支持的宿主系统：$HOST" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "$BUILT" -eq 0 ]]; then
+  echo "没有任何平台被编译（见上面的跳过原因）" >&2
+  exit 1
+fi
+
+echo "==> 完成，共 $BUILT 个平台："
+find "$DIST" -mindepth 2 -maxdepth 2 -type f | sort

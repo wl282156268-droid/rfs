@@ -4,7 +4,7 @@
     {
       "label": "build: musl 静态版（x86_64，用于 Alpine 服务器）",
       "type": "shell",
-      "command": "bash scripts/build-musl.sh",
+      "command": "bash scripts/build.sh",
       "options": {
         "cwd": "${workspaceFolder}"
       },
