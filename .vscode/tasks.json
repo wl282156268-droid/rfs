@@ -1,0 +1,14 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build: musl 静态版（x86_64，用于 Alpine 服务器）",
+      "type": "shell",
+      "command": "bash scripts/build-musl.sh",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

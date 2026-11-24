@@ -6,9 +6,11 @@
 # RPC 次数来自挂载端 debug 日志中的 "read rpc" 行，每行对应一次发给本地端的 Read 请求。
 #
 # 用法（项目根目录）：
-#   docker run --rm --privileged --device /dev/fuse \
+#   docker rm -f rfs-test 2>/dev/null
+#   docker run --name rfs-test --privileged --device /dev/fuse \
 #     -v "$PWD":/src -v rfs-linux-target:/src/target \
 #     -v "$PWD/scripts/bench-cold-read.sh":/x.sh:ro -w /src rust:1 bash /x.sh
+# 容器固定命名为 rfs-test（不加 --rm），结束后用 docker logs rfs-test 查看。
 # 可选环境变量：N=重复次数（默认 5）
 #
 # 注意：所有网络都是 lo 上用 tc netem 模拟的，不代表真实跨机器网络。

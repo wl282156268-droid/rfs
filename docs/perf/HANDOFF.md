@@ -43,11 +43,12 @@ HEAD：`20b9673`。以下改动**尚未提交，未在 Linux 上编译**：
 - Docker 可用。Linux 测试用：
   ```sh
   docker volume create rfs-linux-target
-  docker run --rm --privileged --device /dev/fuse \
+  docker rm -f rfs-test 2>/dev/null
+  docker run --name rfs-test --privileged --device /dev/fuse \
     -v "$PWD":/src -v rfs-linux-target:/src/target \
     -v "$PWD/scripts/<脚本>.sh":/x.sh:ro -w /src rust:1 bash /x.sh
   ```
-- **注意**：外层 wrapper 退出 ≠ 容器退出。取结果前用 `docker wait <cid>`。
+- **容器名固定为 `rfs-test`**（不加 `--rm`，每次启动前 `docker rm -f rfs-test`）。取日志用 `docker logs rfs-test`，不要用随机名字。
 - 这是本地 Linux 模拟，**不是真实服务器**。
 
 ### 远程服务器（用户提供，真实环境）

@@ -23,10 +23,12 @@
 
 ```sh
 docker volume create rfs-linux-target
-docker run --rm --privileged --device /dev/fuse \
+docker rm -f rfs-test 2>/dev/null
+docker run --name rfs-test --privileged --device /dev/fuse \
   -v "$PWD":/src -v rfs-linux-target:/src/target \
   -v "$PWD/scripts/diag-write-latency.sh":/x.sh:ro -w /src rust:1 bash /x.sh
-docker run --rm --privileged --device /dev/fuse \
+docker rm -f rfs-test 2>/dev/null
+docker run --name rfs-test --privileged --device /dev/fuse \
   -v "$PWD":/src -v rfs-linux-target:/src/target \
   -v "$PWD/scripts/net-perf.sh":/x.sh:ro -w /src rust:1 bash /x.sh
 ```
@@ -114,7 +116,7 @@ docker run --rm --privileged --device /dev/fuse \
 
 ## 6. 踩坑记录（用于以后复现）
 
-- `docker run ... bash x.sh` 外层 wrapper 退出时，**容器可能仍在运行**。取结果前要 `docker wait <container>`，否则会读到不完整的日志。
+- 测试容器统一使用固定名字 `rfs-test`（`--name rfs-test`，不加 `--rm`），每次启动前 `docker rm -f rfs-test`。这样失败后可直接 `docker logs rfs-test` 取日志，不会留下随机名字的残留容器。`docker run` 为前台运行，退出即结束，结果以容器退出码和日志为准。
 - 容器内 `timeout` 命令可用，但 macOS 宿主机没有 `timeout`，等待长任务用 `docker wait` 或后台任务。
 - `diag-write-latency.sh` 的 `run()` 每次写文件名用 `$RANDOM`，在 `set -u` 下可能冲突，目前未出现问题。
 
@@ -173,4 +175,108 @@ docker run --rm --privileged --device /dev/fuse \
 ### 9.3 尚未完成
 
 - 第 2 阶段仍未回答 delay50 下每次写约 1 秒、以及 loss5% 下吞吐假设（重传数、cwnd）两个问题。
+- 写流水线（第 3 阶段）未开始。
+
+## 10. 第 4 阶段：完整测试
+
+日期：2026-11-24。被测代码：HEAD `435369e`（含 `MAX_RPC_BLOCKS=8`、每路径取回锁、`RFS_CACHE_MB`），未改任何代码，未提交。
+
+> **重要说明**
+> - 本节所有 **netem 结果不代表真实网络**：是 `lo` 回环上 `tc netem` 注入的丢包和延迟。
+> - 本节所有 **服务器结果是 loopback（127.0.0.1），无 netem，不代表跨机房网络**。
+> - 本地容器 `rust:1` 的镜像是 linux/amd64，宿主机是 arm64（Apple Silicon），在模拟层下运行，绝对耗时会偏高，只用于同一环境内的前后对比。
+
+### 10.1 测试矩阵与重复次数
+
+| 任务 | 环境 | 重复次数 | 结果 |
+|---|---|---|---|
+| A1 `verify-conflicts.sh` | 本地容器 | 1 | `cargo test` 6 passed；A/B 拒绝（ESTALE）且冲突副本保存；C 正常 |
+| A2 `net-perf.sh` | 本地容器 + netem | 1 | PASS=13 FAIL=0 |
+| B `bench-cold-read.sh` | 本地容器，lo 与 delay20 | N=5 | 见 10.2 |
+| C `diag-write-latency.sh` | 本地容器 + netem | 5 | 见 10.3 |
+| D `func.sh` | 服务器 loopback，无 netem | 5 | 10/10 × 5 |
+| D 计时 | 服务器 loopback，无 netem | 1 | 见 10.4 |
+| E 冲突路径 | 服务器 loopback | 1 | 见 10.5 |
+
+### 10.2 A/B：稳定性与冷读（本地容器）
+
+A1 `verify-conflicts.sh`：`cargo test -p rfs-provider` 6 passed。场景 A 与 B 的远端写入被 ESTALE 拒绝，本地修改保留，被拒数据保存到 `conflicts/`；场景 C 正常写入。
+
+A2 `net-perf.sh`：PASS=13 FAIL=0，与上一轮一致。其中 5% 丢包、50±10ms 延迟下写 5MB 耗时 48772 ms，内容一致。
+
+B `bench-cold-read.sh`（N=5，中位数，范围为最小–最大，单位 ms）：
+
+| 场景 | 大小 | 中位数 (ms) | 范围 (ms) | RPC 数 | 字节倍数 | 与 §9.2 对比（中位数） |
+|---|---|---|---|---|---|---|
+| lo | 1M | 31 | 30–33 | 1 | 1.0× | §9.2 为 14 ms；本轮在模拟层下偏高，不可直接比较 |
+| lo | 8M | 54 | 53–56 | 8 | 1.0× | §9.2 为 52 ms，基本一致 |
+| lo | 100M | 335 | 326–356 | 101 | 1.0× | §9.2 为 350 ms，基本一致 |
+| delay20 | 1M | 363 | 232–497 | 1 | 1.0× | §9.2 为 210 ms；本轮波动大 |
+| delay20 | 8M | 840 | 832–854 | 8 | 1.0× | §9.2 为 742 ms |
+| delay20 | 100M | 9520 | 9141–10598 | 101–102 | 1.0× | §9.2 为 11532 ms（10117–14772） |
+
+- 冷读 RPC 数与字节倍数与 §9.2 一致（1 / 8 / 101 次，1.0×）。
+- 挂载端日志中 `lost|timed out` 计数：0。
+- 注意：本轮 100M 在 delay20 下的中位数比 §9.2 略低，但两轮的范围有重叠，不能据此断言性能提升；主要结论是 RPC 数与字节倍数保持正确。
+
+### 10.3 C：写入耗时（diag-write-latency.sh，5 次，写 5MB）
+
+单位 ms，中位数，范围为最小–最大。
+
+| 场景 | dd bs | 中位数 (ms) | 范围 (ms) | 5 次原始值 | §2 基线中位数 (ms) |
+|---|---|---|---|---|---|
+| loss0 | 1M | 62 | 58–63 | 63, 61, 62, 62, 58 | 39 |
+| loss0 | 128k | 44 | 42–48 | 44, 43, 42, 45, 48 | 26 |
+| loss5% + delay50±10 | 1M | 25576 | 20339–27663 | 24770, 27663, 27249, 25576, 20339 | 24128 |
+| loss5% + delay50±10 | 128k | 54612 | 50078–56886 | 55657, 50078, 54310, 56886, 54612 | 54233 |
+| delay50±10 | 128k | 35813 | 33799–38149 | 33799, 35492, 38149, 37251, 35813 | 39105 |
+| loss1% + delay50±10 | 128k | 41998 | 39465–43602 | 43602, 42288, 39465, 39710, 41998 | 41833 |
+
+- **超时/断线计数（`grep -c -E "lost|timed out"`，mounter 日志）：5 次运行全部为 0。**
+- 与 §2 基线相比，loss0 下的中位数略高（39 ms → 62 ms；26 ms → 44 ms）。这两个 loss0 场景的样本只有 5 次，且宿主机是 arm64 模拟 amd64，不能断定是代码退化；同一环境下的 lo 冷读数据（10.2）没有出现同样的上升。需要在同一台机器上对 `20b9673` 与 `435369e` 做 A/B 才能下结论，本轮没有做。
+- 写路径没有改动，所有场景的写入都是直写、每次 RPC 确认，符合语义约束。
+
+### 10.4 D：服务器 `func.sh` 与 loopback 计时（无 netem）
+
+`func.sh` 每次运行都会重启进程（只针对 `~/rfs-test/bin` 下的二进制）：
+
+| 运行 | PASS | FAIL |
+|---|---|---|
+| 1 | 10 | 0 |
+| 2 | 10 | 0 |
+| 3 | 10 | 0 |
+| 4 | 10 | 0 |
+| 5 | 10 | 0 |
+
+每次运行的 10 项：混合大小（1B、100B、4KB、300KB）、30 次追加、100 个小文件、冲突 ESTALE 且本地修改保留、provider 重启后写入、5MB 回读。
+脚本最后一行 `grep -c` 在没有匹配时返回 1，所以 ssh 退出码为 1，这是脚本本身的收尾行为，不是测试失败。summary 行为 `PASS=10 FAIL=0`。
+
+计时（单次，服务器 loopback，无 netem，磁盘只剩约 62MB，因此使用 **20MB 而不是 100MB**）：
+
+| 项目 | 结果 |
+|---|---|
+| 写 20MB（dd bs=128k，经挂载，直写） | 346 ms（约 60 MB/s），导出端内容一致 |
+| 冷读 20MB（provider 重启后，dd bs=128k） | 229 ms（约 92 MB/s），21 次 RPC |
+| 热读 20MB | 30 ms |
+
+- 这是单次测量，只能看量级，不是统计结论。
+- 冷读 21 次 RPC 与 20MB / 1MB 相符。本次计时启动挂载端时设置了 `RFS_CACHE_MB=32`，但没有单独验证该缓存上限是否生效。
+
+### 10.5 E：冲突路径（服务器，无 netem）
+
+步骤：挂载下读文件 → provider 侧本地改写文件（`LOCAL_EDIT_FROM_SERVER`）→ 挂载端追加写入。
+
+- 远端写入返回 `Stale file handle`（ESTALE），`write` 退出码 1。
+- **本地文件未被改动**：`export/ec.txt` 仍为 `LOCAL_EDIT_FROM_SERVER`。
+- 被拒的数据保存到 `state/conflicts/164-23-_ec.txt`，大小 22 字节，内容为 `remote_append_attempt`。
+- provider 日志：`WARN rfs_provider: write conflict on /ec.txt; rejected data saved to .../conflicts/164-23-_ec.txt`。
+
+结论：远端写入被拒绝，本地数据保留，被拒的远端数据进入 `state/conflicts/`，不会静默覆盖。
+
+### 10.6 未完成项与限制
+
+- 服务器计时只用了 20MB（磁盘限制），没有做 100MB。
+- 服务器结果是 loopback，**不代表真实跨机房网络**。
+- 本地 netem 结果不代表真实网络；本地容器是 arm64 宿主机上的 amd64 模拟。
+- loss0 写入的基线对比（§2 与 10.3）未在同一环境下做 A/B，不能归因于代码改动。
 - 写流水线（第 3 阶段）未开始。

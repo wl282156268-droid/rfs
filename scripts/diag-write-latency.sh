@@ -23,7 +23,8 @@
 #     整个脚本可能运行 10 分钟以上。
 #
 # 使用方法（在项目根目录执行）
-#   docker run --rm --privileged --device /dev/fuse \
+#   docker rm -f rfs-test 2>/dev/null
+#   docker run --name rfs-test --privileged --device /dev/fuse \
 #     -v "$PWD":/src \
 #     -v "$PWD/scripts/diag-write-latency.sh":/d.sh:ro \
 #     -w /src rust:1 bash /d.sh
@@ -40,7 +41,8 @@
 #   - 所有网络都是 lo 上模拟的，不代表真实跨机器网络。
 #   - 脚本退出前会尝试停止 provider 和 mounter，但若中途被强制中断，
 #     挂载点可能残留，需手动执行 fusermount3 -u /mnt/rfs（在容器内）。
-#   - 临时文件位于容器内 /tmp，容器用 --rm 退出后自动清除。
+#   - 临时文件位于容器内 /tmp。容器固定命名为 rfs-test，不加 --rm；结束后用 docker logs rfs-test 查看，
+#     下次运行前 docker rm -f rfs-test 清理。
 # ============================================================================
 
 set -u
