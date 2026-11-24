@@ -1,0 +1,13 @@
+[package]
+name = "rfs-provider"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+rfs-proto = { path = "../rfs-proto" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }

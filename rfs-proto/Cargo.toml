@@ -1,0 +1,10 @@
+[package]
+name = "rfs-proto"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+serde = { workspace = true }
+bincode = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }

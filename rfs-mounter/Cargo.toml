@@ -1,0 +1,23 @@
+[package]
+name = "rfs-mounter"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+rfs-proto = { path = "../rfs-proto" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+libc = { workspace = true }
+lru = { workspace = true }
+
+# 只在 Linux 上依赖 fuser：挂载端本来就跑在 Linux 服务器上。
+# 固定在 0.14：更新的版本接口有变化（挂载函数改成接收 Config）。
+# 关闭默认特性：不依赖 libfuse 开发包，运行时需要 fusermount3（fuse3 软件包）。
+# fuser 0.14 的构建脚本在非 Linux 上没有 libfuse 时会直接 panic，所以不能在 macOS 上依赖它。
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.14", default-features = false }
