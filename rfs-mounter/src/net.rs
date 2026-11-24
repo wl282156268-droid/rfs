@@ -44,11 +44,7 @@ impl Net {
     }
 
     pub fn is_current(&self, c: &quinn::Connection) -> bool {
-        self.conn_rx
-            .borrow()
-            .as_ref()
-            .map(|cur| cur.stable_id())
-            == Some(c.stable_id())
+        self.conn_rx.borrow().as_ref().map(|cur| cur.stable_id()) == Some(c.stable_id())
     }
 
     pub fn set_locked(&self, v: bool) {
@@ -95,7 +91,14 @@ impl Net {
         let fut = async {
             // 每个请求一条独立的流：慢请求不会拖住别的请求
             let (mut tx, mut rx) = conn.open_bi().await?;
-            write_frame(&mut tx, &Request { id: 0, op: op.clone() }).await?;
+            write_frame(
+                &mut tx,
+                &Request {
+                    id: 0,
+                    op: op.clone(),
+                },
+            )
+            .await?;
             tx.finish()?;
             let resp: Response = read_frame(&mut rx).await?;
             Ok::<Reply, anyhow::Error>(resp.reply)
