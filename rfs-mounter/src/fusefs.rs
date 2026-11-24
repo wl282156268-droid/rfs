@@ -30,6 +30,9 @@ const RA_START: u64 = 2;
 /// 大文件顺序访问时预读窗口的上限。必须满足 RA_MAX * BLOCK <= rfs_proto::MAX_READ（8MB），
 /// 否则本地端会截断读取。
 const RA_MAX: u64 = 64;
+/// 单次读 RPC 最多取的块数（8 块 = 1MB）。RPC 必须在 READ_DEADLINE 内完成：
+/// 丢包 5% 时 5MB 单次 RPC 会超时返回 EIO（见 docs/perf/write-read-report.md），所以把大预读拆成多个 RPC。
+const MAX_RPC_BLOCKS: u64 = 8;
 
 fn errno(code: Code) -> i32 {
     match code {
@@ -145,6 +148,9 @@ pub struct Core {
     inodes: Mutex<Inodes>,
     /// 每个文件上一次读取的 (结束位置, 预读窗口)，用来判断是否顺序读。
     ra: Mutex<LruCache<String, (u64, u64)>>,
+    /// 每个路径一把读取锁：同一文件的并发读只取一次块，后到的读请求等待后直接命中缓存。
+    /// 否则内核并发发出的读各自算缺失块，区间会重叠，重复拉取（见 docs/perf/write-read-report.md）。
+    fetch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Core {
@@ -154,6 +160,7 @@ impl Core {
             cache: Mutex::new(Cache::new()),
             inodes: Mutex::new(Inodes::new()),
             ra: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
+            fetch_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -284,11 +291,27 @@ impl Core {
                     idx += 1;
                     continue;
                 }
+                let fetch_lock = self
+                    .fetch_locks
+                    .lock()
+                    .unwrap()
+                    .entry(path.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone();
+                let _fetching = fetch_lock.lock().await;
+                // 等锁期间别的读请求可能已经取回了这一块
+                if self.cache.lock().unwrap().block(path, idx).is_some() {
+                    idx += 1;
+                    continue;
+                }
                 // 从 idx 开始，取一段连续缺失的块 [start, stop]。
                 // 上限是“请求末尾”与“预读窗口末尾”的较大者，但在遇到第一个已缓存的块时停止，
                 // 避免把已缓存的块重复拉取。
                 let start = idx;
-                let fetch_end = (start + ra - 1).max(last).min(last_block_of_file);
+                let fetch_end = (start + ra - 1)
+                    .max(last)
+                    .min(last_block_of_file)
+                    .min(start + MAX_RPC_BLOCKS - 1);
                 let mut stop = start;
                 while stop + 1 <= fetch_end
                     && self.cache.lock().unwrap().block(path, stop + 1).is_none()
