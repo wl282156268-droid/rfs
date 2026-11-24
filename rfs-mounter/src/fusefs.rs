@@ -11,7 +11,9 @@ use fuser::{
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
 use rfs_proto::{Code, Entry, Op, Reply};
+use lru::LruCache;
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,8 +22,14 @@ use tracing::{debug, warn};
 
 const READ_DEADLINE: Duration = Duration::from_secs(30);
 const MUTATE_DEADLINE: Duration = Duration::from_secs(60);
-/// 每次读取缺失的块时，顺带多取后面几块。
-const READAHEAD: u64 = 2;
+/// 预读策略（按文件大小与访问模式选择，块单位为 BLOCK）。
+/// 小文件（不超过 SMALL_FILE_BLOCKS 块，即 8MB）首次缺失时整个文件一次取回。
+const SMALL_FILE_BLOCKS: u64 = 64;
+/// 大文件随机访问时的预读块数。
+const RA_START: u64 = 2;
+/// 大文件顺序访问时预读窗口的上限。必须满足 RA_MAX * BLOCK <= rfs_proto::MAX_READ（8MB），
+/// 否则本地端会截断读取。
+const RA_MAX: u64 = 64;
 
 fn errno(code: Code) -> i32 {
     match code {
@@ -135,6 +143,8 @@ pub struct Core {
     net: Arc<Net>,
     cache: Mutex<Cache>,
     inodes: Mutex<Inodes>,
+    /// 每个文件上一次读取的 (结束位置, 预读窗口)，用来判断是否顺序读。
+    ra: Mutex<LruCache<String, (u64, u64)>>,
 }
 
 impl Core {
@@ -143,11 +153,29 @@ impl Core {
             net,
             cache: Mutex::new(Cache::new()),
             inodes: Mutex::new(Inodes::new()),
+            ra: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
         }
     }
 
     pub fn reset_caches(&self) {
         self.cache.lock().unwrap().clear();
+        self.ra.lock().unwrap().clear();
+    }
+
+    /// 决定本次读取多取几块（预读窗口）。
+    /// 小文件：整个文件一次取回。大文件：顺序读（上次结束位置 == 这次起始位置）时窗口翻倍到 RA_MAX，
+    /// 否则回到 RA_START。同时记录这次的结束位置，供下一次判断。
+    fn readahead(&self, path: &str, offset: u64, end: u64, file_blocks: u64) -> u64 {
+        if file_blocks <= SMALL_FILE_BLOCKS {
+            return file_blocks;
+        }
+        let mut m = self.ra.lock().unwrap();
+        let ra = match m.get(path) {
+            Some(&(prev_end, prev_ra)) if prev_end == offset => (prev_ra * 2).min(RA_MAX),
+            _ => RA_START,
+        };
+        m.put(path.to_string(), (end, ra));
+        ra
     }
 
     fn path_of(&self, ino: u64) -> Option<String> {
@@ -247,6 +275,7 @@ impl Core {
             let first = offset / BLOCK;
             let last = (end - 1) / BLOCK;
             let last_block_of_file = (attr.size - 1) / BLOCK;
+            let ra = self.readahead(path, offset, offset + size as u64, last_block_of_file + 1);
 
             let mut stale = false;
             let mut idx = first;
@@ -255,16 +284,20 @@ impl Core {
                     idx += 1;
                     continue;
                 }
-                // 找出从 idx 开始连续缺失的一段 [idx, stop]
+                // 从 idx 开始，取一段连续缺失的块 [start, stop]。
+                // 上限是“请求末尾”与“预读窗口末尾”的较大者，但在遇到第一个已缓存的块时停止，
+                // 避免把已缓存的块重复拉取。
                 let start = idx;
-                let mut stop = idx;
-                while stop + 1 <= last && self.cache.lock().unwrap().block(path, stop + 1).is_none()
+                let fetch_end = (start + ra - 1).max(last).min(last_block_of_file);
+                let mut stop = start;
+                while stop + 1 <= fetch_end
+                    && self.cache.lock().unwrap().block(path, stop + 1).is_none()
                 {
                     stop += 1;
                 }
-                let fetch_last = (stop + READAHEAD).min(last_block_of_file).max(stop);
-                let len = ((fetch_last - start + 1) * BLOCK) as u32;
+                let len = ((stop - start + 1) * BLOCK) as u32;
                 let op = Op::Read { path: path.to_string(), offset: start * BLOCK, len };
+                debug!("read rpc path={} off={} len={}", path, start * BLOCK, len);
                 match self.query(op).await? {
                     Reply::Data { data, mtime_ns } => {
                         let mut c = self.cache.lock().unwrap();
