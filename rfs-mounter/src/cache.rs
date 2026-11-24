@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 pub const BLOCK: u64 = 128 * 1024;
 pub const TTL: Duration = Duration::from_secs(1);
-const CAP_BYTES: usize = 256 * 1024 * 1024;
+/// 默认块缓存上限（256MB）。低内存机器可用环境变量 RFS_CACHE_MB 调小，见 main.rs。
+pub const DEFAULT_CAP_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn join(parent: &str, name: &str) -> String {
     if parent == "/" {
@@ -36,6 +37,7 @@ pub struct Cache {
     /// 键：(路径, 该路径的代数, 块号)。让某个文件的缓存失效只需把代数加一。
     blocks: LruCache<(String, u64, u64), Arc<Vec<u8>>>,
     block_bytes: usize,
+    cap_bytes: usize,
     gens: HashMap<String, u64>,
     /// 文件的基准版本：你打开这个文件时、或我们上一次成功写入后，文件所处的版本。
     /// 写入时带给本地端做冲突检测。重连不会清掉它，这样断线期间你在本地的修改也能被发现。
@@ -45,11 +47,17 @@ pub struct Cache {
 
 impl Cache {
     pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_CAP_BYTES)
+    }
+
+    /// 指定块缓存的字节上限。
+    pub fn with_capacity(cap_bytes: usize) -> Self {
         Self {
             attrs: HashMap::new(),
             dirs: HashMap::new(),
             blocks: LruCache::unbounded(),
             block_bytes: 0,
+            cap_bytes,
             gens: HashMap::new(),
             versions: HashMap::new(),
             opens: HashMap::new(),
@@ -135,7 +143,7 @@ impl Cache {
             self.block_bytes = self.block_bytes.saturating_sub(old.len());
         }
         self.block_bytes += len;
-        while self.block_bytes > CAP_BYTES {
+        while self.block_bytes > self.cap_bytes {
             match self.blocks.pop_lru() {
                 Some((_, v)) => self.block_bytes = self.block_bytes.saturating_sub(v.len()),
                 None => {

@@ -154,10 +154,10 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(net: Arc<Net>) -> Self {
+    pub fn new(net: Arc<Net>, cache_bytes: usize) -> Self {
         Self {
             net,
-            cache: Mutex::new(Cache::new()),
+            cache: Mutex::new(Cache::with_capacity(cache_bytes)),
             inodes: Mutex::new(Inodes::new()),
             ra: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             fetch_locks: Mutex::new(HashMap::new()),

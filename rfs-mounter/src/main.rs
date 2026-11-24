@@ -109,8 +109,15 @@ async fn main() -> Result<()> {
     let bind: SocketAddr = args.next().ok_or_else(|| anyhow!(usage))?.parse()?;
     let mountpoint = PathBuf::from(args.next().ok_or_else(|| anyhow!(usage))?);
 
+    // 块缓存上限（MB），默认 256。内存很小的机器（如 286MB 可用的 Alpine）可设为 32–64。
+    let cache_bytes = match std::env::var("RFS_CACHE_MB") {
+        Ok(v) => v.trim().parse::<usize>().map_err(|_| anyhow!("RFS_CACHE_MB 必须是整数（MB）"))? * 1024 * 1024,
+        Err(_) => cache::DEFAULT_CAP_BYTES,
+    };
+    info!("block cache limit {} MB", cache_bytes / 1024 / 1024);
+
     let net = Arc::new(Net::new());
-    let core = Arc::new(Core::new(net.clone()));
+    let core = Arc::new(Core::new(net.clone(), cache_bytes));
 
     // 先挂载：目录马上出现，本地端还没连上时，访问会等待一段时间再报错
     let fs = RfsFs::new(core.clone(), tokio::runtime::Handle::current());
