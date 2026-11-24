@@ -51,7 +51,7 @@ now(){ date +%s%3N; }
 rm -rf /tmp/export /tmp/state; mkdir -p /tmp/export /tmp/state /mnt/rfs
 ./target/release/rfs-mounter 127.0.0.1:7000 /mnt/rfs > /tmp/m.log 2>&1 & MPID=$!; sleep 2
 ./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state > /tmp/p.log 2>&1 & PPID2=$!; sleep 3
-echo "fuse max_write:"; for f in /sys/fs/fuse/connections/*/max_write; do echo "  $f=$(cat $f)"; done
+sleep 1; echo "fuse max_write (from mounter log):"; sed 's/\x1b\[[0-9;]*m//g' /tmp/m.log | grep -o "fuse max_write set to [0-9]*" | sed 's/^/  /'
 dd if=/dev/urandom of=/tmp/d5.bin bs=1M count=5 status=none
 
 # run <场景名> <dd块大小> <netem 参数...>：设置网络条件，写 5MB，输出耗时，然后清除规则

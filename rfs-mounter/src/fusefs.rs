@@ -7,8 +7,8 @@
 use crate::cache::{join, parent_of, Cache, BLOCK, TTL};
 use crate::net::{Net, NetErr};
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
 use rfs_proto::{Code, Entry, Op, Reply};
 use std::collections::{BTreeMap, HashMap};
@@ -444,7 +444,19 @@ impl RfsFs {
     }
 }
 
+/// 单次写请求的上限。fuser 默认值是 16MB，但内核实际按 4KB 拆分写入，
+/// 所以这里显式协商一个较大的值，让大写入以更少的请求到达。
+const MAX_WRITE: u32 = 1024 * 1024;
+
 impl Filesystem for RfsFs {
+    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        match config.set_max_write(MAX_WRITE) {
+            Ok(prev) => tracing::info!("fuse max_write set to {MAX_WRITE} (was {prev})"),
+            Err(nearest) => warn!("fuse max_write {MAX_WRITE} rejected, nearest allowed {nearest}"),
+        }
+        Ok(())
+    }
+
     fn lookup(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let core = self.core.clone();
         let (uid, gid) = (req.uid(), req.gid());
