@@ -21,3 +21,14 @@ lru = { workspace = true }
 # fuser 0.14 的构建脚本在非 Linux 上没有 libfuse 时会直接 panic，所以不能在 macOS 上依赖它。
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.14", default-features = false, features = ["abi-7-28"] }
+
+# ---------------------------------------------------------------------------
+# Windows：用 WinFsp 挂载（需要先安装 WinFsp：https://winfsp.dev ，构建机还需要 LLVM/clang）。
+# ⚠️ 下面两个版本号没有实际编译验证过。windows 的版本必须和 winfsp 依赖的完全一致，
+#    用 `cargo tree -i windows` 查看后修改。
+[target.'cfg(windows)'.dependencies]
+winfsp = "0.12"
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.12", features = ["delayload"] }

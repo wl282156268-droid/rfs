@@ -46,10 +46,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CAP_BYTES)
-    }
-
     /// 指定块缓存的字节上限。
     pub fn with_capacity(cap_bytes: usize) -> Self {
         Self {

@@ -129,6 +129,80 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// Windows 文件名规则。服务器端传来的名字来自 Linux，在 Windows 上可能有特殊含义：
+/// `:` 会打开 NTFS 备用数据流，`CON`、`NUL` 等是设备名，`\` 是路径分隔符，
+/// 结尾的点和空格会被系统悄悄去掉（两个不同的名字变成同一个文件）。一律拒绝。
+/// 这个函数本身与平台无关，方便在任何系统上跑测试；只有 Windows 上才会用它过滤。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn win_name_ok(s: &str) -> bool {
+    if s.is_empty() || s.ends_with('.') || s.ends_with(' ') {
+        return false;
+    }
+    if s.chars().any(|c| {
+        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return false;
+    }
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return false;
+    }
+    let b = stem.as_bytes();
+    if b.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && b[3].is_ascii_digit()
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn name_ok(n: &std::ffi::OsStr) -> bool {
+    n.to_str().map(win_name_ok).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn name_ok(_: &std::ffi::OsStr) -> bool {
+    true
+}
+
+/// 等待“用户要我们退出”的信号。
+/// Windows 上除了 Ctrl-C，还要处理 Ctrl-Break、关闭控制台窗口、注销和关机：
+/// 否则直接点叉关掉窗口时，服务器只会当成掉线并继续等重连，而不是立刻锁住访问。
+async fn shutdown_signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        match (
+            windows::ctrl_break(),
+            windows::ctrl_close(),
+            windows::ctrl_logoff(),
+            windows::ctrl_shutdown(),
+        ) {
+            (Ok(mut brk), Ok(mut close), Ok(mut logoff), Ok(mut down)) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = brk.recv() => {}
+                    _ = close.recv() => {}
+                    _ = logoff.recv() => {}
+                    _ = down.recv() => {}
+                }
+            }
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 // ------------------------------------------------------------------ Provider
 
 struct Provider {
@@ -194,7 +268,12 @@ impl Provider {
         let rel = rel.trim_start_matches('/');
         for c in Path::new(rel).components() {
             match c {
-                Component::Normal(_) | Component::CurDir => {}
+                Component::Normal(name) => {
+                    if !name_ok(name) {
+                        return Err(Fail::new(Code::Invalid, "file name not allowed on Windows"));
+                    }
+                }
+                Component::CurDir => {}
                 _ => return Err(Fail::new(Code::Denied, "path escapes export root")),
             }
         }
@@ -506,7 +585,7 @@ async fn session(
 ) -> Result<bool> {
     let conn = tokio::select! {
         c = async { Ok::<quinn::Connection, anyhow::Error>(endpoint.connect(addr, "rfs")?.await?) } => c?,
-        _ = tokio::signal::ctrl_c() => return Ok(true),
+        _ = shutdown_signal() => return Ok(true),
     };
     *delay = Duration::from_secs(1); // 连上了，退避时间复位
     info!("connected to {addr}");
@@ -550,7 +629,7 @@ async fn session(
                     }
                 });
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 info!("leaving on purpose; telling the server to lock down");
                 conn.close(BYE_CODE.into(), b"bye");
                 endpoint.wait_idle().await;
@@ -561,8 +640,11 @@ async fn session(
 }
 
 fn default_state_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    // Windows 上优先 USERPROFILE：在 Git Bash 里 HOME 是 /c/Users/xx 这种 POSIX 风格路径，Windows 不认。
+    let vars = if cfg!(windows) { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] };
+    let home = vars
+        .iter()
+        .find_map(|v| std::env::var_os(v))
         .ok_or_else(|| anyhow!("cannot find the home directory; pass a state-dir argument"))?;
     Ok(PathBuf::from(home).join(".rfs"))
 }
@@ -585,7 +667,8 @@ async fn main() -> Result<()> {
         provider.read().unwrap().applied_seq
     );
 
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
+    let local: SocketAddr = if addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
+    let mut endpoint = quinn::Endpoint::client(local)?;
     endpoint.set_default_client_config(client_config()?);
 
     // 指数退避加抖动：1 秒起步，每次翻倍，上限 60 秒；连上之后在 session 里复位
@@ -603,7 +686,7 @@ async fn main() -> Result<()> {
             % (delay.as_millis() as u64 / 5 + 1);
         tokio::select! {
             _ = tokio::time::sleep(delay + Duration::from_millis(jitter_ms)) => {}
-            _ = tokio::signal::ctrl_c() => break,
+            _ = shutdown_signal() => break,
         }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
@@ -631,6 +714,16 @@ mod tests {
         let state = tmp("state");
         let p = Provider::new(root.to_str().unwrap(), &state).unwrap();
         (p, root, state)
+    }
+
+    #[test]
+    fn windows_name_rules() {
+        for bad in ["a:b", "CON", "nul.txt", "com1", "LPT9.log", "x.", "x ", "a\\b", "a*b", ""] {
+            assert!(!win_name_ok(bad), "{bad:?} should be rejected");
+        }
+        for good in ["a.txt", "Console.rs", "com10", "comma", "报告 v2.md", ".gitignore"] {
+            assert!(win_name_ok(good), "{good:?} should be accepted");
+        }
     }
 
     #[test]
