@@ -1,0 +1,118 @@
+# 流水线：检查 → 三个系统各开一个 job 打包 → 打 tag 时发布 Release
+#
+# 触发：
+#   - push 到 main/master、提交 PR：跑“检查”和“打包”，产物以 artifact 形式保留 14 天
+#   - 推送形如 v0.3.0 的 tag：额外创建 GitHub Release，附上所有平台的二进制和校验和
+#   - 手动触发（workflow_dispatch）
+#
+# 打包全部委托给 scripts/build.sh：它在哪个系统上运行，就编译该系统能产出的平台。
+#   ubuntu  → dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Docker + Alpine，静态链接）
+#   macOS   → dist/macos-arm64/ 或 macos-x86_64/   rfs-provider
+#   windows → dist/windows-x86_64/      rfs-provider.exe
+#
+# 前提：仓库根目录要有 workspace 的 Cargo.toml，并建议提交 Cargo.lock
+# （Linux 打包时源码以只读方式挂进容器，没有 Cargo.lock 的话 cargo 无法生成它）。
+
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  # --------------------------------------------------------------------------
+  # 检查：单元测试 + 服务端/本地端能否编译
+  # --------------------------------------------------------------------------
+  check:
+    name: 检查 (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # 单元测试：协议里的名字校验、本地端的路径逃逸/符号链接逃逸/幂等/冲突/序号落盘、命令行解析
+      - name: 单元测试
+        run: cargo test -p rfs-proto -p rfs-provider
+      # rfs-mounter 的 fuser 关闭了默认特性，不需要 libfuse 开发包，直接编译即可
+      - name: 编译 rfs-mounter / rfs-provider
+        run: cargo build --release -p rfs-mounter -p rfs-provider
+
+  # --------------------------------------------------------------------------
+  # 打包：每个系统各开一个 job，都执行 `bash scripts/build.sh`
+  # --------------------------------------------------------------------------
+  package:
+    name: 打包 (${{ matrix.name }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64-musl
+            os: ubuntu-latest
+          - name: macos-arm64
+            os: macos-latest
+          - name: macos-x86_64
+            os: macos-15-intel
+          - name: windows-x86_64
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash # Windows 上用 Git Bash，build.sh 靠 uname 识别 MINGW
+    env:
+      # build.sh 默认使用国内镜像站；GitHub 的机器在境外，直接用官方镜像
+      RUST_IMAGE: rust:alpine
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 打包
+        run: bash scripts/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rfs-${{ matrix.name }}
+          path: dist/${{ matrix.name }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  # --------------------------------------------------------------------------
+  # 发布：只在推送 v* tag 时执行
+  # --------------------------------------------------------------------------
+  release:
+    name: 发布 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # 创建 Release 需要
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: 压缩并生成校验和
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          for d in artifacts/*/; do
+            n="$(basename "$d")"
+            tar -C "$d" -czf "release/${n}-${GITHUB_REF_NAME}.tar.gz" .
+          done
+          (cd release && sha256sum * > SHA256SUMS)
+          ls -l release
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
