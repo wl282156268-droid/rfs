@@ -1,11 +1,17 @@
 //! rfs-mounter：运行在服务器上（Linux 用 FUSE 挂载，Windows 用 WinFsp 挂载）。
 //! 监听端口，等本地端连进来；同时把文件系统挂载出来，让 Claude Code 之类的程序像读写本地磁盘一样使用你的文件。
-//! 按 Ctrl-C（Windows 上还包括关闭窗口、注销、关机）：先锁住访问并清空缓存，再卸载。
+//!
+//! 多用户（Linux）：每个本地端连上时用 `--name` 指定自己的名字，服务器把它挂载到 `<mount-root>/<名字>`。
+//! 不同名字各自拥有独立的连接、缓存和锁定状态，互不影响。名字在第一次连接时才创建挂载点。
+//! Windows 上只有一个盘符，因此同一时间只服务第一个连上的名字。
+//!
+//! 按 Ctrl-C（Windows 上还包括关闭窗口、注销、关机）：先锁住所有用户的访问并清空缓存，再逐个卸载。
 
 mod cache;
 mod fscore;
 #[cfg(target_os = "linux")]
 mod fusefs;
+mod hub;
 mod net;
 #[cfg(windows)]
 mod winfs;
@@ -15,9 +21,12 @@ use anyhow::{anyhow, Result};
 #[cfg(any(target_os = "linux", windows))]
 use fscore::Core;
 #[cfg(any(target_os = "linux", windows))]
-use net::Net;
+use hub::Hub;
 #[cfg(any(target_os = "linux", windows))]
-use rfs_proto::{read_frame, Hello, BYE_CODE, PROTO_VERSION};
+use rfs_proto::{
+    check_mount_name, read_frame, Hello, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
+    VERSION_CODE,
+};
 #[cfg(any(target_os = "linux", windows))]
 use std::net::SocketAddr;
 #[cfg(any(target_os = "linux", windows))]
@@ -42,7 +51,7 @@ fn server_config() -> Result<quinn::ServerConfig> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-async fn handle_connection(net: Arc<Net>, core: Arc<Core>, incoming: quinn::Incoming) -> Result<()> {
+async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<()> {
     let conn = incoming.await?;
 
     // 握手限时，防止陌生连接一直占着
@@ -55,21 +64,40 @@ async fn handle_connection(net: Arc<Net>, core: Arc<Core>, incoming: quinn::Inco
     .map_err(|_| anyhow!("hello timed out"))??;
 
     if hello.version != PROTO_VERSION {
-        conn.close(2u32.into(), b"protocol version mismatch");
+        conn.close(VERSION_CODE.into(), b"protocol version mismatch");
         return Err(anyhow!(
             "protocol version mismatch: provider {} vs mounter {}",
             hello.version,
             PROTO_VERSION
         ));
     }
-    info!("provider connected, applied_seq={}", hello.applied_seq);
+
+    // 名字来自对端，不能信任：先检查再用（它会变成目录名）
+    let name = hello.mount.clone();
+    if let Err(why) = check_mount_name(&name) {
+        conn.close(
+            REFUSED_CODE.into(),
+            format!("挂载名不合法：{why}").as_bytes(),
+        );
+        return Err(anyhow!("refused invalid mount name {name:?}: {why}"));
+    }
+
+    let slot = match hub.slot_for(&name).await {
+        Ok(s) => s,
+        Err(r) => {
+            conn.close(REFUSED_CODE.into(), r.to_string().as_bytes());
+            return Err(anyhow!("[{name}] refused: {r:?}"));
+        }
+    };
+    let (net, core) = (&slot.net, &slot.core);
+    info!("[{name}] provider connected, applied_seq={}", hello.applied_seq);
 
     // 新连接取代旧连接。断线期间本地文件可能变过，所以先清空可重新获取的缓存。
     core.reset_caches();
     net.bump_seq(hello.applied_seq);
     net.set_locked(false);
     if let Some(old) = net.replace_conn(Some(conn.clone())) {
-        old.close(3u32.into(), b"replaced");
+        old.close(REPLACED_CODE.into(), b"replaced by a new connection with the same name");
     }
 
     let reason = conn.closed().await;
@@ -83,9 +111,9 @@ async fn handle_connection(net: Arc<Net>, core: Arc<Core>, incoming: quinn::Inco
         if deliberate {
             // 本地端主动离开：先上锁，正在等待的请求会立刻失败，而不是白等
             net.set_locked(true);
-            info!("provider left on purpose; access is locked until it reconnects");
+            info!("[{name}] provider left on purpose; access is locked until it reconnects");
         } else {
-            warn!("provider connection lost ({reason}); waiting for it to reconnect");
+            warn!("[{name}] provider connection lost ({reason}); waiting for it to reconnect");
         }
         net.replace_conn(None);
         core.reset_caches();
@@ -93,15 +121,50 @@ async fn handle_connection(net: Arc<Net>, core: Arc<Core>, incoming: quinn::Inco
     Ok(())
 }
 
-/// 块缓存上限（MB），默认 256。内存很小的机器（如 286MB 可用的 Alpine）可设为 32–64。
+/// 每个名字各自的块缓存上限（MB），默认 256。内存很小的机器（如 286MB 可用的 Alpine）可设为 32–64。
+/// 多用户时总占用 = 上限 × 同时使用的名字数，名字多的话请相应调小。
 #[cfg(any(target_os = "linux", windows))]
 fn cache_bytes() -> Result<usize> {
     let bytes = match std::env::var("RFS_CACHE_MB") {
         Ok(v) => v.trim().parse::<usize>().map_err(|_| anyhow!("RFS_CACHE_MB 必须是整数（MB）"))? * 1024 * 1024,
         Err(_) => cache::DEFAULT_CAP_BYTES,
     };
-    info!("block cache limit {} MB", bytes / 1024 / 1024);
+    info!("block cache limit {} MB (per user)", bytes / 1024 / 1024);
     Ok(bytes)
+}
+
+/// 名字数量上限，默认 16。环境变量 RFS_MAX_MOUNTS。
+#[cfg(target_os = "linux")]
+fn max_mounts() -> Result<usize> {
+    let n = match std::env::var("RFS_MAX_MOUNTS") {
+        Ok(v) => v.trim().parse::<usize>().map_err(|_| anyhow!("RFS_MAX_MOUNTS 必须是正整数"))?,
+        Err(_) => 16,
+    };
+    if n == 0 {
+        return Err(anyhow!("RFS_MAX_MOUNTS 必须大于 0"));
+    }
+    Ok(n)
+}
+
+/// 名字白名单：环境变量 RFS_ALLOW=alice,bob。不设置则允许任何合法的名字。
+/// 在加上身份认证之前，这是限制“谁能在服务器上创建挂载点”的唯一手段。
+#[cfg(target_os = "linux")]
+fn allow_list() -> Result<Option<std::collections::HashSet<String>>> {
+    let Ok(v) = std::env::var("RFS_ALLOW") else {
+        return Ok(None);
+    };
+    let mut set = std::collections::HashSet::new();
+    for n in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        check_mount_name(n).map_err(|e| anyhow!("RFS_ALLOW 里的名字 {n:?} 不合法：{e}"))?;
+        set.insert(n.to_string());
+    }
+    if set.is_empty() {
+        return Err(anyhow!("RFS_ALLOW 已设置但没有任何名字"));
+    }
+    let mut names: Vec<&String> = set.iter().collect();
+    names.sort();
+    info!("only these names are allowed: {names:?}");
+    Ok(Some(set))
 }
 
 /// 等待“用户要我们退出”的信号。
@@ -138,20 +201,20 @@ async fn shutdown_signal() {
     }
 }
 
-/// 监听 QUIC、接受本地端连接，直到收到退出信号；退出前先锁住访问并清空缓存。
+/// 监听 QUIC、接受本地端连接，直到收到退出信号；退出前先锁住所有用户的访问并清空缓存。
 /// 挂载/卸载由各平台的 main 负责。
 #[cfg(any(target_os = "linux", windows))]
-async fn serve(net: Arc<Net>, core: Arc<Core>, bind: SocketAddr) -> Result<()> {
+async fn serve(hub: Arc<Hub>, bind: SocketAddr) -> Result<()> {
     let endpoint = quinn::Endpoint::server(server_config()?, bind)?;
-    info!("QUIC listening on {bind}; waiting for the provider to connect");
+    info!("QUIC listening on {bind}; waiting for providers to connect");
 
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                let (net, core) = (net.clone(), core.clone());
+                let hub = hub.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(net, core, incoming).await {
+                    if let Err(e) = handle_connection(hub, incoming).await {
                         warn!("connection ended: {e}");
                     }
                 });
@@ -163,14 +226,60 @@ async fn serve(net: Arc<Net>, core: Arc<Core>, bind: SocketAddr) -> Result<()> {
         }
     }
 
-    // 一键断开：先锁住并清空缓存，再关连接
-    net.set_locked(true);
-    if let Some(c) = net.replace_conn(None) {
-        c.close(0u32.into(), b"mounter exit");
-    }
-    core.reset_caches();
+    // 一键断开：先锁住所有用户并清空缓存、关掉他们的连接，再关端点
+    hub.lock_all().await;
     endpoint.close(0u32.into(), b"mounter exit");
     Ok(())
+}
+
+/// Linux 的挂载句柄：丢弃时先卸载 FUSE，再删掉我们创建的空目录。
+#[cfg(target_os = "linux")]
+struct LinuxMount {
+    session: Option<fuser::BackgroundSession>,
+    path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxMount {
+    fn drop(&mut self) {
+        drop(self.session.take()); // 丢弃会话 = 卸载
+        let _ = std::fs::remove_dir(&self.path); // 只会删掉空目录；失败就留着
+    }
+}
+
+/// 在 `<root>/<name>` 上挂载一个 FUSE 文件系统。`name` 已经通过 `check_mount_name`，所以只是单层的安全目录名。
+#[cfg(target_os = "linux")]
+fn linux_mount(
+    root: &std::path::Path,
+    name: &str,
+    core: Arc<Core>,
+    rt: tokio::runtime::Handle,
+) -> Result<hub::Guard> {
+    let path = root.join(name);
+    std::fs::create_dir_all(&path).map_err(|e| {
+        anyhow!(
+            "cannot create mount point {}: {e} (如果提示 Transport endpoint is not connected，\
+             说明上次异常退出留下了残留挂载，请先执行 fusermount3 -u {})",
+            path.display(),
+            path.display()
+        )
+    })?;
+    let fs = fusefs::RfsFs::new(core, rt);
+    let options = vec![
+        fuser::MountOption::FSName("rfs".to_string()),
+        fuser::MountOption::DefaultPermissions,
+        // 允许非挂载者（如 alpine 用户）访问；需要 /etc/fuse.conf 中 user_allow_other（或以 root 运行）
+        fuser::MountOption::AllowOther,
+    ];
+    let session = match fuser::spawn_mount2(fs, &path, &options) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&path);
+            return Err(anyhow!("mount at {} failed: {e}", path.display()));
+        }
+    };
+    info!("[{name}] mounted at {}", path.display());
+    Ok(Box::new(LinuxMount { session: Some(session), path }))
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -188,26 +297,30 @@ async fn main() -> Result<()> {
 
     tracing_subscriber::fmt::init();
     let mut args = std::env::args().skip(1);
-    let usage = "usage: rfs-mounter <listen-addr:port> <mountpoint>";
+    let usage = "usage: rfs-mounter <listen-addr:port> <mount-root>\n\
+                 每个本地端用 --name <名字> 连上来后，会被挂载到 <mount-root>/<名字>\n\
+                 环境变量：RFS_ALLOW=a,b 只允许这些名字；RFS_MAX_MOUNTS=16 名字数量上限；\
+                 RFS_CACHE_MB=256 每个名字的块缓存上限";
     let bind: SocketAddr = args.next().ok_or_else(|| anyhow!(usage))?.parse()?;
-    let mountpoint = PathBuf::from(args.next().ok_or_else(|| anyhow!(usage))?);
+    let root = PathBuf::from(args.next().ok_or_else(|| anyhow!(usage))?);
+    if args.next().is_some() {
+        return Err(anyhow!(usage));
+    }
+    std::fs::create_dir_all(&root)?;
+    let root = std::fs::canonicalize(&root)?;
+    info!("mount root: {}", root.display());
 
-    let net = Arc::new(Net::new());
-    let core = Arc::new(Core::new(net.clone(), cache_bytes()?));
+    // 各个名字的挂载点在第一次有本地端用这个名字连上来时才创建
+    let rt = tokio::runtime::Handle::current();
+    let mounter: hub::Mounter = {
+        let root = root.clone();
+        Arc::new(move |name: &str, core: Arc<Core>| linux_mount(&root, name, core, rt.clone()))
+    };
+    let hub = Arc::new(Hub::multi(mounter, cache_bytes()?, max_mounts()?, allow_list()?));
 
-    // 先挂载：目录马上出现，本地端还没连上时，访问会等待一段时间再报错
-    let fs = fusefs::RfsFs::new(core.clone(), tokio::runtime::Handle::current());
-    let options = vec![
-        fuser::MountOption::FSName("rfs".to_string()),
-        fuser::MountOption::DefaultPermissions,
-        // 允许非挂载者（如 alpine 用户）访问；需要 /etc/fuse.conf 中 user_allow_other（或以 root 运行）
-        fuser::MountOption::AllowOther,
-    ];
-    let session = fuser::spawn_mount2(fs, &mountpoint, &options)?;
-    info!("mounted at {}", mountpoint.display());
-
-    let res = serve(net, core, bind).await;
-    tokio::task::spawn_blocking(move || drop(session)).await?; // 丢弃会话 = 卸载
+    let res = serve(hub.clone(), bind).await;
+    let slots = hub.lock_all().await; // serve 出错提前返回时，也要保证先锁住再卸载
+    hub::unmount_all(slots).await;
     info!("unmounted, cache wiped");
     res
 }
@@ -215,9 +328,12 @@ async fn main() -> Result<()> {
 #[cfg(windows)]
 #[tokio::main]
 async fn main() -> Result<()> {
+    use net::Net;
+
     tracing_subscriber::fmt::init();
     let mut args = std::env::args().skip(1);
-    let usage = "usage: rfs-mounter.exe <listen-addr:port> <drive-letter, e.g. X:>";
+    let usage = "usage: rfs-mounter.exe <listen-addr:port> <drive-letter, e.g. X:>\n\
+                 Windows 上同一时间只服务一个名字（第一个连上来的本地端），其他名字会被拒绝";
     let bind: SocketAddr = args.next().ok_or_else(|| anyhow!(usage))?.parse()?;
     let mountpoint = args.next().ok_or_else(|| anyhow!(usage))?;
 
@@ -229,7 +345,11 @@ async fn main() -> Result<()> {
 
     let mounted = winfs::mount(core.clone(), tokio::runtime::Handle::current(), &mountpoint)?;
 
-    let res = serve(net, core, bind).await;
+    // 固定单槽：挂载已经在上面做好，卸载由这里负责（Hub 不持有挂载句柄）
+    let hub = Arc::new(Hub::fixed(Arc::new(hub::Slot::new("windows", net, core, None))));
+
+    let res = serve(hub.clone(), bind).await;
+    hub.lock_all().await;
     tokio::task::block_in_place(|| mounted.unmount());
     info!("unmounted, cache wiped");
     res

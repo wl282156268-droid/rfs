@@ -4,9 +4,11 @@
 
 ```
 你的电脑                              Linux 服务器
-rfs-provider  ── 主动连出 (QUIC) ──▶  rfs-mounter ──FUSE──▶ ~/project
+rfs-provider  ── 主动连出 (QUIC) ──▶  rfs-mounter ──FUSE──▶ ~/rfs/<你的名字>
 (真正读写磁盘)                         (监听端口，发请求)     (Claude Code 在这里工作)
 ```
+
+一台服务器可以同时服务多个用户：每个本地端用 `--name` 指定自己的目录名，互不影响（见下面的“多用户”一节）。
 
 连接方向：本地端连服务器，所以你的电脑不需要公网 IP、不需要开放端口。
 连上之后角色对调：服务器端发请求，本地端应答。
@@ -15,6 +17,11 @@ rfs-provider  ── 主动连出 (QUIC) ──▶  rfs-mounter ──FUSE──
 
 **没有经过编译验证。** 这份代码是在一个没有外网的环境里写的，只做了括号配平之类的静态检查，没有 `cargo build` 过。
 第一次编译很可能要修几处小错误，请把报错贴给我。
+
+v0.3（多用户支持、`--name` 参数、协议升到 v2）同样是在没有 Rust 工具链的环境里改的，**没有编译、没有运行过**，
+只做了括号配平和 shell/YAML 语法检查。请先跑 `cargo test -p rfs-proto -p rfs-provider`，
+再用 `scripts/verify-multiuser.sh` 验证服务端行为。
+**v0.3 与旧版本的协议不兼容**：服务器端和本地端要一起升级。
 
 ## 构建
 
@@ -29,35 +36,75 @@ cargo test -p rfs-provider     # 本地端的单元测试：路径逃逸、符�
 
 ## 运行
 
-服务器（先启动）：
+服务器（先启动）。第二个参数是“挂载根目录”，不存在会自动创建，不需要为每个用户提前建目录：
 
 ```
-mkdir -p ~/project
-./target/release/rfs-mounter 127.0.0.1:7000 ~/project
+./target/release/rfs-mounter 127.0.0.1:7000 ~/rfs
 ```
 
-你的电脑：
+你的电脑。`--name` 是你的目录在服务器上的名字（必填，也可以用环境变量 `RFS_NAME`）：
 
 ```
-./target/release/rfs-provider 服务器地址:7000 /要共享的/项目目录
+./target/release/rfs-provider 服务器地址:7000 /要共享的/项目目录 --name alice
 ```
 
-之后服务器上的 `~/project` 就是你电脑上那个目录。试试：
+连上之后，服务器上的 `~/rfs/alice` 就是你电脑上那个目录。试试：
 
 ```
-ls ~/project
-cat ~/project/某个文件
-echo hi > ~/project/new.txt        # 你电脑上应该立刻出现 new.txt
+ls ~/rfs/alice
+cat ~/rfs/alice/某个文件
+echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 ```
 
-不用时：在你电脑上按 Ctrl-C。服务器端会立即清空缓存，之后对挂载目录的访问全部失败（ENOTCONN），直到你再次连上。
-在服务器上按 Ctrl-C 则会清缓存并卸载。如果服务器端进程被 `kill -9`，挂载点会卡住，用 `fusermount3 -u ~/project` 手动卸载。
+注意：`~/rfs/alice` 是在你的本地端**第一次连上来时才创建并挂载**的，所以要先启动本地端，再在服务器上进入这个目录工作。
+
+不用时：在你电脑上按 Ctrl-C。服务器端会立即清空**你这个名字**的缓存，之后对 `~/rfs/alice` 的访问全部失败（ENOTCONN），直到你再次连上；别人的目录不受影响。
+在服务器上按 Ctrl-C 则会锁住所有人、清缓存，并逐个卸载（卸载后会删掉自己创建的空目录）。
+如果服务器端进程被 `kill -9`，挂载点会卡住，用 `fusermount3 -u ~/rfs/alice` 逐个手动卸载；残留时再次启动会报 `Transport endpoint is not connected`，处理方式相同。
+
+## 多用户
+
+服务端（Linux）支持多个用户同时使用，每个用户的“配置路径”由客户端指定：
+
+```
+# 服务器（监听地址请按上面的安全建议选择，例如 Tailscale 地址）
+./rfs-mounter 100.x.y.z:7000 /srv/rfs
+
+# Alice 的电脑                                    # Bob 的电脑
+./rfs-provider host:7000 ~/work/app --name alice   ./rfs-provider host:7000 ~/code/site --name bob
+```
+
+得到 `/srv/rfs/alice` 和 `/srv/rfs/bob`，各自独立：连接、块缓存、写序号、锁定状态都是分开的，
+一个人断开、Ctrl-C 或网络抖动不会影响另一个人。同一个名字重连会复用原来的挂载点，正在里面工作的程序不会被打断。
+
+名字规则（两端都会检查）：1–64 个字符，只能含字母、数字、`-`、`_`、`.`，且以字母或数字开头。
+刻意限制为**单层名字**：它会被直接当作 `<mount-root>/<名字>` 的目录名，这样不可能出现 `..` 之类的路径穿越，也不会出现“一个挂载点嵌套在另一个里面”的情况。
+
+服务端的环境变量：
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `RFS_ALLOW` | 不限制 | 名字白名单，逗号分隔，例如 `alice,bob`。名单外的名字会被拒绝，且不会创建挂载点 |
+| `RFS_MAX_MOUNTS` | 16 | 名字数量上限，防止被灌满挂载点 |
+| `RFS_CACHE_MB` | 256 | **每个名字**的块缓存上限。总占用 = 上限 × 同时使用的名字数，内存小的机器请调小 |
+
+被服务器拒绝时（名字不在白名单、数量超限、协议版本不一致、被同名的另一个本地端顶掉），本地端会打印原因并**退出**，不会无限重连。
+
+Windows 服务端（WinFsp 只有一个盘符）目前仍是单用户：第一个连上来的名字占用它，其他名字会被拒绝。
+
+**多用户安全须知（请读）：**
+
+- 名字只是目录名，**不是身份**。目前没有认证，谁都可以用任何名字连进来；同名的新连接会顶掉旧连接。
+  在加上认证之前，请用 `RFS_ALLOW` 加防火墙/Tailscale/SSH 转发限制谁能连上来，并且只让互相信任的人共用一台服务器。
+- 挂载使用了 `AllowOther`，服务器上**所有**系统用户都能访问 `<mount-root>` 下的所有名字目录（受文件权限位约束，但权限位来自各自的本地文件）。
+  这套机制隔离的是“各个本地端的连接和缓存”，不是服务器上的系统账号。需要账号级隔离的话，请为每个用户单独运行一个 rfs-mounter（不同端口、不同挂载根目录、不同系统账号）。
 
 ## 安全：请先读这一段
 
 - **当前没有身份认证。** 链路是 QUIC（TLS 1.3）加密的，但本地端不校验服务器证书，服务器也不校验谁连进来。
   任何能连到监听端口的人，都能冒充你的电脑，给服务器喂假文件。
   所以：监听地址请绑定到 `127.0.0.1`（配合 SSH 端口转发）、Tailscale 地址，或用防火墙只允许你自己的 IP，**不要直接暴露到公网**。
+  多用户时尤其如此：任何能连上端口的人都可以用任意名字创建挂载点（`RFS_ALLOW` 只能限制名字，不能证明对方是谁）。
   认证是下一步（最省事的做法是证书指纹固定）。
 - 本地端只导出你指定的目录。含 `..` 的路径、以及解析后跑到导出目录之外的符号链接，一律拒绝；指向目录之外的符号链接在目录列表里直接隐藏。
 - 已知限制：检查路径和实际打开文件之间有一个极小的时间窗口（符号链接竞态）。要彻底解决需要改用 `openat` 一类的接口，目前没做。
@@ -82,9 +129,30 @@ echo hi > ~/project/new.txt        # 你电脑上应该立刻出现 new.txt
 
 ## 还没做的事
 
-- 身份认证（证书指纹固定或双向认证）。
+- 身份认证（证书指纹固定或双向认证），并把“名字”和身份绑定起来（现在名字只是目录名）。
+- Windows 服务端的多用户（需要每个用户一个盘符或挂载到目录）。
 - 本地文件变化主动推送缓存失效。
 - 写入合并与可选的异步回写。
 - macOS / Windows 的挂载端（本地端 provider 在三个平台上都能编译运行）。
 - 把导出目录的真实容量传给 `statfs`。
 - 用 `openat` 彻底消除符号链接竞态。
+
+## 打包与流水线
+
+`scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台（Linux musl 需要 Docker；macOS、Windows 只编译 rfs-provider）。
+
+`.github/workflows/build.yml` 是对应的 GitHub Actions 流水线：
+
+1. **检查**（Linux）：`cargo test -p rfs-proto -p rfs-provider`，并编译 rfs-mounter / rfs-provider。
+2. **打包**：Linux、macOS（arm64 和 x86_64）、Windows 各开一个 job，都执行 `bash scripts/build.sh`，产物作为 artifact 保留 14 天。
+   在境外的 GitHub 机器上用 `RUST_IMAGE=rust:alpine`，本地默认仍走国内镜像站（`build.sh` 里可用同名环境变量覆盖）。
+3. **发布**：推送 `v*` 形式的 tag 时，把所有平台的产物压缩、生成 `SHA256SUMS`，创建 GitHub Release。
+
+流水线要求仓库根目录有 workspace 的 `Cargo.toml`，并且建议提交 `Cargo.lock`
+（Linux 打包时源码以只读方式挂进容器，没有 `Cargo.lock` 的话 cargo 没法在容器里生成它）。
+
+## 测试脚本
+
+`scripts/` 下的 `verify-conflicts.sh`、`net-perf.sh`、`bench-cold-read.sh`、`diag-write-latency.sh` 都在装有 cargo 并能使用 FUSE 的 Linux 里运行
+（它们以 `mounter ... /mnt` + `provider ... --name rfs` 启动，所以挂载点仍是 `/mnt/rfs`）。
+新增的 `verify-multiuser.sh` 验证多用户隔离、同名顶替、白名单和名字校验。

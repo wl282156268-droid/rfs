@@ -4,8 +4,8 @@
 
 use anyhow::{anyhow, Result};
 use rfs_proto::{
-    read_frame, write_frame, Code, Entry, Hello, Op, Reply, Request, Response, BYE_CODE, MAX_READ,
-    PROTO_VERSION,
+    check_mount_name, read_frame, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
+    BYE_CODE, MAX_READ, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -576,10 +576,24 @@ fn client_config() -> Result<quinn::ClientConfig> {
     Ok(cfg)
 }
 
+/// 服务器明确拒绝了我们（协议版本不对、名字被拒、被同名连接顶掉）。
+/// 这种情况重试没有意义（还可能和另一个同名的本地端互相顶来顶去），所以直接退出。
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// 单次连接。返回 Ok(true) 表示用户按了 Ctrl-C，应该退出。
 async fn session(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
+    name: &str,
     p: Arc<RwLock<Provider>>,
     delay: &mut Duration,
 ) -> Result<bool> {
@@ -588,13 +602,13 @@ async fn session(
         _ = shutdown_signal() => return Ok(true),
     };
     *delay = Duration::from_secs(1); // 连上了，退避时间复位
-    info!("connected to {addr}");
+    info!("connected to {addr} as {name:?}");
 
     let applied_seq = p.read().unwrap().applied_seq;
     let mut hello_tx = conn.open_uni().await?;
     write_frame(
         &mut hello_tx,
-        &Hello { version: PROTO_VERSION, applied_seq },
+        &Hello { version: PROTO_VERSION, applied_seq, mount: name.to_string() },
     )
     .await?;
     hello_tx.finish()?;
@@ -602,8 +616,23 @@ async fn session(
     loop {
         tokio::select! {
             acc = conn.accept_bi() => {
-                // 连接断开时这里返回错误，上层会触发重连
-                let (mut tx, mut rx) = acc?;
+                // 连接断开时这里返回错误，上层会触发重连；
+                // 但服务器明确拒绝我们时（见 Refused）不重连，直接把原因告诉用户
+                let (mut tx, mut rx) = match acc {
+                    Ok(s) => s,
+                    Err(quinn::ConnectionError::ApplicationClosed(ac)) => {
+                        let code = ac.error_code.into_inner();
+                        let fatal = [VERSION_CODE, REPLACED_CODE, REFUSED_CODE]
+                            .iter()
+                            .any(|c| u64::from(*c) == code);
+                        if fatal {
+                            let why = String::from_utf8_lossy(&ac.reason).into_owned();
+                            return Err(Refused(format!("服务器关闭了连接：{why}（代码 {code}）")).into());
+                        }
+                        return Err(quinn::ConnectionError::ApplicationClosed(ac).into());
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 let p = p.clone();
                 tokio::spawn(async move {
                     let res: Result<()> = async {
@@ -639,6 +668,49 @@ async fn session(
     }
 }
 
+const USAGE: &str = "usage: rfs-provider <server-host:port> <export-root> --name <名字> [state-dir]\n\
+  --name   你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以用环境变量 RFS_NAME 代替\n\
+           只允许字母、数字、-、_、.，且以字母或数字开头。多个人共用一台服务器时请各用各的名字";
+
+/// 命令行参数。
+#[derive(Debug)]
+struct Cli {
+    addr: SocketAddr,
+    root: String,
+    state_dir: Option<PathBuf>,
+    name: String,
+}
+
+/// 解析命令行。`--name`（或 `-n`、`--name=x`）可以出现在任意位置；其余按位置：服务器地址、导出目录、可选的状态目录。
+/// `env_name` 是环境变量 RFS_NAME 的值，命令行没给 `--name` 时使用。
+fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
+    let mut name: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--name" || a == "-n" {
+            name = Some(it.next().ok_or_else(|| anyhow!("--name 后面需要一个名字\n{USAGE}"))?);
+        } else if let Some(v) = a.strip_prefix("--name=") {
+            name = Some(v.to_string());
+        } else {
+            pos.push(a);
+        }
+    }
+    if pos.len() < 2 || pos.len() > 3 {
+        return Err(anyhow!(USAGE));
+    }
+    let name = name
+        .or(env_name)
+        .ok_or_else(|| anyhow!("缺少 --name（也可以设置环境变量 RFS_NAME）\n{USAGE}"))?;
+    check_mount_name(&name).map_err(|e| anyhow!("--name {name:?} 不合法：{e}"))?;
+
+    let mut pos = pos.into_iter();
+    let addr: SocketAddr = pos.next().unwrap().parse()?;
+    let root = pos.next().unwrap();
+    let state_dir = pos.next().map(PathBuf::from);
+    Ok(Cli { addr, root, state_dir, name })
+}
+
 fn default_state_dir() -> Result<PathBuf> {
     // Windows 上优先 USERPROFILE：在 Git Bash 里 HOME 是 /c/Users/xx 这种 POSIX 风格路径，Windows 不认。
     let vars = if cfg!(windows) { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] };
@@ -652,32 +724,37 @@ fn default_state_dir() -> Result<PathBuf> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let mut args = std::env::args().skip(1);
-    let usage = "usage: rfs-provider <server-host:port> <export-root> [state-dir]";
-    let addr: SocketAddr = args.next().ok_or_else(|| anyhow!(usage))?.parse()?;
-    let root = args.next().ok_or_else(|| anyhow!(usage))?;
-    let state_dir = match args.next() {
-        Some(d) => PathBuf::from(d),
+    let cli = parse_cli(std::env::args().skip(1).collect(), std::env::var("RFS_NAME").ok())?;
+    let state_dir = match cli.state_dir {
+        Some(d) => d,
         None => default_state_dir()?,
     };
-    let provider = Arc::new(RwLock::new(Provider::new(&root, &state_dir)?));
+    let provider = Arc::new(RwLock::new(Provider::new(&cli.root, &state_dir)?));
     info!(
-        "exporting {root}; state in {}; applied_seq={}",
+        "exporting {} as {:?}; state in {}; applied_seq={}",
+        cli.root,
+        cli.name,
         state_dir.display(),
         provider.read().unwrap().applied_seq
     );
 
-    let local: SocketAddr = if addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
+    let local: SocketAddr = if cli.addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
     let mut endpoint = quinn::Endpoint::client(local)?;
     endpoint.set_default_client_config(client_config()?);
 
     // 指数退避加抖动：1 秒起步，每次翻倍，上限 60 秒；连上之后在 session 里复位
     let mut delay = Duration::from_secs(1);
     loop {
-        match session(&endpoint, addr, provider.clone(), &mut delay).await {
+        match session(&endpoint, cli.addr, &cli.name, provider.clone(), &mut delay).await {
             Ok(true) => break,
             Ok(false) => {}
-            Err(e) => warn!("session ended: {e}"),
+            Err(e) => {
+                // 服务器明确拒绝：重试没有意义，带着原因退出
+                if e.downcast_ref::<Refused>().is_some() {
+                    return Err(e);
+                }
+                warn!("session ended: {e}");
+            }
         }
         let jitter_ms = (std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -804,5 +881,38 @@ mod tests {
         // 再来一次（序号更大，模拟应答丢失后以新序号重试的最坏情况）：删除不存在的文件也应成功
         let r = p.handle_mut(Op::Unlink { path: "/y.txt".into(), seq: 3 });
         assert!(matches!(r, Reply::Done { .. }));
+    }
+
+    #[test]
+    fn cli_name_anywhere() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let c = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name", "alice"]), None).unwrap();
+        assert_eq!((c.name.as_str(), c.root.as_str()), ("alice", "/proj"));
+        assert!(c.state_dir.is_none());
+        let c = parse_cli(v(&["-n", "bob", "1.2.3.4:7000", "/proj", "/st"]), None).unwrap();
+        assert_eq!(c.name, "bob");
+        assert_eq!(c.state_dir, Some(PathBuf::from("/st")));
+        let c = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name=carol"]), None).unwrap();
+        assert_eq!(c.name, "carol");
+        // 命令行优先于环境变量；没有命令行时用环境变量
+        let c = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name", "x1"]), Some("envname".into())).unwrap();
+        assert_eq!(c.name, "x1");
+        let c = parse_cli(v(&["1.2.3.4:7000", "/proj"]), Some("envname".into())).unwrap();
+        assert_eq!(c.name, "envname");
+    }
+
+    #[test]
+    fn cli_rejects_bad_input() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // 缺名字
+        assert!(parse_cli(v(&["1.2.3.4:7000", "/proj"]), None).is_err());
+        // 名字不合法（路径穿越、含斜杠、空）
+        assert!(parse_cli(v(&["1.2.3.4:7000", "/proj", "--name", "../x"]), None).is_err());
+        assert!(parse_cli(v(&["1.2.3.4:7000", "/proj", "--name", "a/b"]), None).is_err());
+        assert!(parse_cli(v(&["1.2.3.4:7000", "/proj", "--name="]), None).is_err());
+        // --name 后面没有值；位置参数个数不对
+        assert!(parse_cli(v(&["1.2.3.4:7000", "/proj", "--name"]), None).is_err());
+        assert!(parse_cli(v(&["--name", "a"]), None).is_err());
+        assert!(parse_cli(v(&["1.2.3.4:7000", "/p", "/s", "/extra", "--name", "a"]), None).is_err());
     }
 }

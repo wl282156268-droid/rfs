@@ -51,8 +51,8 @@ apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq fuse3 libfuse3-dev pk
 cargo build --release -p rfs-mounter -p rfs-provider 2>&1 | grep -E "^error|Finished"
 now(){ date +%s%3N; }
 rm -rf /tmp/export /tmp/state; mkdir -p /tmp/export /tmp/state /mnt/rfs
-./target/release/rfs-mounter 127.0.0.1:7000 /mnt/rfs > /tmp/m.log 2>&1 & MPID=$!; sleep 2
-./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state > /tmp/p.log 2>&1 & PPID2=$!; sleep 3
+./target/release/rfs-mounter 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; sleep 2
+./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3
 sleep 1; echo "fuse max_write (from mounter log):"; sed 's/\x1b\[[0-9;]*m//g' /tmp/m.log | grep -o "fuse max_write set to [0-9]*" | sed 's/^/  /'
 dd if=/dev/urandom of=/tmp/d5.bin bs=1M count=5 status=none
 

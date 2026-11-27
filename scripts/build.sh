@@ -19,6 +19,9 @@
 # ============================================================================
 set -euo pipefail
 
+# 编译 linux-musl 用的镜像。默认走国内镜像站；在 GitHub Actions 等境外环境里设置 RUST_IMAGE=rust:alpine 即可。
+RUST_IMAGE="${RUST_IMAGE:-docker.m.daocloud.io/library/rust:alpine}"
+
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 DIST="$ROOT/dist"
@@ -50,7 +53,7 @@ build_linux_musl() {
     -v rfs-musl-target:/tgt \
     -v "$out":/out \
     -w /src \
-    docker.m.daocloud.io/library/rust:alpine sh -c '
+    "$RUST_IMAGE" sh -c '
       set -e
       apk add --no-cache musl-dev >/dev/null
       CARGO_TARGET_DIR=/tgt cargo build --release -p rfs-mounter -p rfs-provider

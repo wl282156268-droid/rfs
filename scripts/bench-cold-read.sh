@@ -29,8 +29,8 @@ mn(){ sort -n | head -1; }
 mx(){ sort -n | tail -1; }
 
 rm -rf /tmp/export /tmp/state; mkdir -p /tmp/export /tmp/state /mnt/rfs
-RUST_LOG=rfs_mounter=debug ./target/release/rfs-mounter 127.0.0.1:7000 /mnt/rfs > /tmp/m.log 2>&1 & MPID=$!; sleep 2
-./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state > /tmp/p.log 2>&1 & PPID2=$!; sleep 3
+RUST_LOG=rfs_mounter=debug ./target/release/rfs-mounter 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; sleep 2
+./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3
 
 echo "fuse max_write: $(sed 's/\x1b\[[0-9;]*m//g' /tmp/m.log | grep -o 'fuse max_write set to [0-9]*')"
 echo "scenario,size,run,ms,rpcs,bytes"

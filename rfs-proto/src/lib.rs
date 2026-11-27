@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const PROTO_VERSION: u32 = 1;
+/// 协议版本。v2：Hello 增加 `mount`（本地端指定的名字），支持一台服务器同时服务多个用户。
+pub const PROTO_VERSION: u32 = 2;
 /// 单帧上限，防止对端发巨大的帧耗尽内存。
 pub const MAX_FRAME: u32 = 64 * 1024 * 1024;
 /// 单次读取上限。
@@ -17,6 +18,37 @@ pub const MAX_READ: u32 = 8 * 1024 * 1024;
 /// 本地端主动退出（比如按 Ctrl-C）时使用的 QUIC 应用层关闭码。
 /// 服务器端看到这个码，会立刻清空缓存并拒绝所有访问，而不是等待重连。
 pub const BYE_CODE: u32 = 1;
+/// 服务器端因为协议版本不一致而关闭连接。本地端看到后不再重试。
+pub const VERSION_CODE: u32 = 2;
+/// 另一个使用同一名字的连接顶掉了这条连接。本地端看到后不再重试，
+/// 否则两个人用了同一个名字时会不停地互相顶掉。
+pub const REPLACED_CODE: u32 = 3;
+/// 服务器端拒绝了这个名字（不合法、不在白名单、数量超限、挂载失败……）。原因写在关闭信息里。
+pub const REFUSED_CODE: u32 = 4;
+/// 挂载名的最大长度（字节）。
+pub const MAX_NAME_LEN: usize = 64;
+
+/// 检查本地端指定的挂载名。服务器会把它直接当作 `<mount-root>/<名字>` 的目录名，
+/// 所以只允许单层、简单的名字：不含 `/`、`\\`、空格、`..`，也不能以 `.` 或 `-` 开头。
+/// 两端都用这个函数：本地端启动时先检查，服务器端收到后再检查一次（不信任对端）。
+pub fn check_mount_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("名字不能为空".into());
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err(format!("名字不能超过 {MAX_NAME_LEN} 个字符"));
+    }
+    if !name.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Err("名字必须以字母或数字开头".into());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("名字只能包含字母、数字、-、_、.（不能含 / 空格或中文）".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
@@ -105,6 +137,9 @@ pub struct Hello {
     pub version: u32,
     /// 本地端已处理的最大写序号（从磁盘恢复），服务器端据此让自己的序号继续往后走。
     pub applied_seq: u64,
+    /// 本地端指定的名字（`rfs-provider --name`）。服务器端把这个本地端挂载到 `<mount-root>/<名字>`，
+    /// 不同名字互不影响（各自独立的连接、缓存和序号）。规则见 [`check_mount_name`]。
+    pub mount: String,
 }
 
 pub async fn write_frame<W, T>(w: &mut W, msg: &T) -> Result<()>
@@ -136,4 +171,35 @@ where
     let mut buf = vec![0u8; n as usize];
     r.read_exact(&mut buf).await?;
     Ok(bincode::deserialize(&buf)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn good_names() {
+        for n in ["alice", "Bob-2", "proj_1", "a.b", "0", "x".repeat(MAX_NAME_LEN).as_str()] {
+            assert!(check_mount_name(n).is_ok(), "{n} 应该合法");
+        }
+    }
+
+    #[test]
+    fn bad_names() {
+        let long = "x".repeat(MAX_NAME_LEN + 1);
+        for n in [
+            "", ".", "..", "../x", "a/b", "a\\b", ".hidden", "-rf", "a b", "中文", "a\0b", "a\nb",
+            long.as_str(),
+        ] {
+            assert!(check_mount_name(n).is_err(), "{n:?} 应该被拒绝");
+        }
+    }
+
+    #[test]
+    fn hello_roundtrip() {
+        let h = Hello { version: PROTO_VERSION, applied_seq: 7, mount: "alice".into() };
+        let bytes = bincode::serialize(&h).unwrap();
+        let back: Hello = bincode::deserialize(&bytes).unwrap();
+        assert_eq!((back.version, back.applied_seq, back.mount.as_str()), (PROTO_VERSION, 7, "alice"));
+    }
 }

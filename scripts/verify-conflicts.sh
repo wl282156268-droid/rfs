@@ -5,8 +5,8 @@ cargo build --release -p rfs-mounter -p rfs-provider 2>&1 | grep -E "^error|Fini
 cargo test -p rfs-provider 2>&1 | grep "test result"
 strip_ansi(){ sed 's/\x1b\[[0-9;]*m//g'; }
 start(){ rm -rf /tmp/export /tmp/state; mkdir -p /tmp/export /tmp/state /mnt/rfs; echo original > /tmp/export/a.txt
-  ./target/release/rfs-mounter 127.0.0.1:7000 /mnt/rfs > /tmp/m.log 2>&1 & MPID=$!; sleep 2
-  ./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state > /tmp/p.log 2>&1 & PPID2=$!; sleep 3; }
+  ./target/release/rfs-mounter 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; sleep 2
+  ./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3; }
 stop(){ kill -INT $PPID2; sleep 1; kill -INT $MPID; sleep 2; }
 
 echo "===== A: close-then-local-edit-then-write (was silent overwrite) ====="
