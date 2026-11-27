@@ -5,12 +5,15 @@
 # 产物（每个平台一个目录，互不覆盖）：
 #   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Alpine / 服务器用，静态链接）
 #   dist/macos-<arch>/        rfs-provider（arch = arm64 或 x86_64）
-#   dist/windows-x86_64/      rfs-provider.exe
+#   dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
 #
 # 各平台的编译条件：
 #   linux-x86_64-musl  需要 Docker（任何宿主都走同一个容器，保证产物一致）
 #   macos-<arch>       需要在 macOS 上运行（rfs-mounter 依赖 FUSE，只编译 rfs-provider）
-#   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）
+#   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）。
+#                      编译 rfs-mounter.exe 还需要：已安装 WinFsp、LLVM（libclang）、MSVC 生成工具。
+#                      Windows 服务端编译失败时默认只警告并继续产出 rfs-provider.exe；
+#                      设置 RFS_REQUIRE_WINDOWS_MOUNTER=1 则编译失败直接报错退出。
 #
 # 因此：Mac 上出 linux + macos，Windows 上出 windows，Linux 上出 linux（需要 Docker）。
 # 流水线里给每个系统各开一个 agent，都执行 `bash scripts/build.sh` 即可。
@@ -97,11 +100,30 @@ build_macos() {
 # ---------------------------------------------------------------------------
 build_windows() {
   local out="$DIST/windows-x86_64"
-  log "编译 windows-x86_64（本机原生）"
-  cargo build --release -p rfs-provider
   mkdir -p "$out"
+
+  # 本地端：必须成功
+  log "编译 windows-x86_64 rfs-provider（本机原生）"
+  cargo build --release -p rfs-provider
   cp "$ROOT/target/release/rfs-provider.exe" "$out/"
-  (cd "$out" && sha rfs-provider.exe)
+
+  # 服务端：依赖 WinFsp + libclang。winfs.rs 还没有在真实 Windows 上完整验证过，
+  # 所以默认失败时只警告，不拖累 rfs-provider.exe 的产出；要强制成功就设 RFS_REQUIRE_WINDOWS_MOUNTER=1。
+  log "编译 windows-x86_64 rfs-mounter（WinFsp 服务端）"
+  if cargo build --release -p rfs-mounter; then
+    cp "$ROOT/target/release/rfs-mounter.exe" "$out/"
+  elif [[ "${RFS_REQUIRE_WINDOWS_MOUNTER:-0}" == "1" ]]; then
+    echo "rfs-mounter.exe 编译失败，且 RFS_REQUIRE_WINDOWS_MOUNTER=1，终止" >&2
+    exit 1
+  else
+    echo "##vso[task.logissue type=warning]rfs-mounter.exe 编译失败（Windows 服务端），本次只产出 rfs-provider.exe，请查看上面的编译错误"
+    skip "windows-x86_64 rfs-mounter：编译失败（见上方 cargo 报错）"
+  fi
+
+  # 随包附带 Windows 使用说明
+  [[ -f "$ROOT/BUILD-WINDOWS.md" ]] && cp "$ROOT/BUILD-WINDOWS.md" "$out/README-WINDOWS.md"
+
+  (cd "$out" && sha rfs-provider.exe $( [[ -f rfs-mounter.exe ]] && echo rfs-mounter.exe ))
   BUILT=$((BUILT + 1))
 }
 

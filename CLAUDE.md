@@ -6,16 +6,18 @@
 - 产物按平台分目录：`dist/linux-x86_64-musl/`、`dist/macos-<arch>/`、`dist/windows-x86_64/`。`dist/` 已加入 `.gitignore`，不提交二进制。
 - 平台能力边界：
   - Linux x86_64 musl 产物只能通过 Docker 生成（`rust:alpine`，`--platform linux/amd64`），任何宿主都走同一个容器。
-  - `rfs-mounter` 依赖 FUSE（`fuser` 只在 `target_os = "linux"` 下声明），只编译 Linux 版，macOS / Windows 上会直接报错退出。
+  - `rfs-mounter` 在 Linux 上用 FUSE（`fuser` 只在 `target_os = "linux"` 下声明），在 Windows 上用 WinFsp（`winfs.rs`）；macOS 上直接报错退出，不编译。
+  - Windows 服务端编译需要已安装 WinFsp + LLVM(libclang)；`build.sh` 默认在它编译失败时只警告并继续产出 `rfs-provider.exe`，设 `RFS_REQUIRE_WINDOWS_MOUNTER=1` 则失败即报错。
   - `rfs-provider` 可在 macOS 和 Windows 上原生编译。
-  - Windows 分支（`rfs-provider.exe`）尚未在真实 Windows 上验证过。
+  - Windows 分支（`rfs-provider.exe`、`rfs-mounter.exe`）尚未在真实 Windows 上验证过；`winfs.rs` 是对照 winfsp-rs 写的，第一次编译可能要按报错微调。
+  - Windows 服务端只有一个盘符，同一时间只服务一个名字。
 - 不能在 macOS 上交叉编译 Windows 产物，必须在 Windows 宿主（Git Bash / MSYS2）上运行。
 
 ## 流水线
 
-- 用户计划使用微软流水线（Azure DevOps 或 GitHub Actions 待定）。
+- 使用微软流水线 Azure Pipelines，配置文件是仓库根目录的 `azure-pipelines.yml`。
 - 流水线约定：每个系统各开一个 agent，都执行 `bash scripts/build.sh`，再收集各自的 `dist/` 子目录。
-- 流水线配置文件尚未编写，等确定 CI 服务后再写。
+- Linux 打包时源码以只读方式挂进容器，`build.sh` 会先复制到容器内再编译；建议提交 `Cargo.lock`。
 
 ## 运行注意
 

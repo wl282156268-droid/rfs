@@ -1,0 +1,203 @@
+# Azure Pipelines 流水线：检查 → 各系统各开一个 agent 打包 → 打 tag 时汇总发布
+#
+# 触发：
+#   - push 到 main/master、提交 PR：跑“检查”和“打包”，产物发布为流水线 artifact
+#   - 推送形如 v0.3.0 的 tag：额外执行“发布”阶段，生成各平台压缩包和 SHA256SUMS
+#
+# 打包全部委托给 scripts/build.sh：它在哪个系统上运行，就编译该系统能产出的平台。
+#   ubuntu  → dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Docker + Alpine，静态链接）
+#   macOS   → dist/macos-x86_64/        rfs-provider（Microsoft 托管池的 macOS 镜像是 Intel）
+#   windows → dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
+#   macOS Apple 芯片（macos-arm64）：只在付费的 “GitHub-hosted Agents” 池里提供，
+#                                    需要先在组织里开通该池；开通后把下面的参数 buildMacArm 改成 true
+#
+# Windows 服务端（rfs-mounter.exe）的构建条件：
+#   - 构建机要装 WinFsp（winfsp-sys 编译时需要），要有 LLVM（bindgen 需要 libclang）。
+#     下面 Windows job 里会用 choco 安装，windows-latest 镜像自带 LLVM。
+#   - winfs.rs 还没有在真实 Windows 上完整验证过。默认编译失败时只警告、仍然产出 rfs-provider.exe；
+#     把下面的变量 RFS_REQUIRE_WINDOWS_MOUNTER 改成 '1'，则 Windows 服务端编译失败会让流水线失败。
+#
+# 前提：仓库根目录要有 workspace 的 Cargo.toml，并建议提交 Cargo.lock
+# （Linux 打包时源码以只读方式挂进容器，build.sh 会先复制到容器内再编译，没有 Cargo.lock 也能构建，
+#  但提交 Cargo.lock 才能保证每次依赖版本一致）。
+# Microsoft 托管的 agent 已预装 Rust（rustup）和 Docker（仅 Linux）。
+
+trigger:
+  branches:
+    include:
+      - main
+      - master
+  tags:
+    include:
+      - v*
+
+pr:
+  branches:
+    include:
+      - "*"
+
+parameters:
+  - name: buildMacArm
+    displayName: 同时打包 macOS Apple 芯片（需要 GitHub-hosted Agents 池）
+    type: boolean
+    default: false
+
+variables:
+  CARGO_TERM_COLOR: always
+  # build.sh 默认使用国内镜像站；Microsoft 的 agent 在境外，直接用官方镜像
+  RUST_IMAGE: rust:alpine
+  # '1' = Windows 服务端（rfs-mounter.exe）编译失败时让流水线失败；'0' = 只警告
+  RFS_REQUIRE_WINDOWS_MOUNTER: '0'
+
+stages:
+  # --------------------------------------------------------------------------
+  # 检查：单元测试 + 服务端/本地端能否编译
+  # --------------------------------------------------------------------------
+  - stage: Check
+    displayName: 检查
+    jobs:
+      - job: Check
+        displayName: 检查 (linux)
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+          - bash: |
+              rustup update stable
+              rustup default stable
+              rustc --version && cargo --version
+            displayName: 更新 Rust 工具链
+          # 单元测试：协议里的名字校验、本地端的路径逃逸/符号链接逃逸/幂等/冲突/序号落盘、命令行解析，
+          # 以及服务端里与平台无关的部分（含 Windows 后端用的路径/通配符/时间转换 winutil）
+          - bash: cargo test -p rfs-proto -p rfs-provider -p rfs-mounter
+            displayName: 单元测试
+          # rfs-mounter 的 fuser 关闭了默认特性，不需要 libfuse 开发包，直接编译即可
+          - bash: cargo build --release -p rfs-mounter -p rfs-provider
+            displayName: 编译 rfs-mounter / rfs-provider
+
+  # --------------------------------------------------------------------------
+  # 打包：每个系统各开一个 agent，都执行 `bash scripts/build.sh`
+  # --------------------------------------------------------------------------
+  - stage: Package
+    displayName: 打包
+    dependsOn: Check
+    jobs:
+      - job: Package
+        displayName: 打包
+        strategy:
+          matrix:
+            linux:
+              vmImage: ubuntu-latest
+              target: linux-x86_64-musl
+            macos_x86_64:
+              vmImage: macOS-15
+              target: macos-x86_64
+            windows:
+              vmImage: windows-latest
+              target: windows-x86_64
+        pool:
+          vmImage: $(vmImage)
+        steps:
+          - checkout: self
+          - bash: |
+              rustup update stable
+              rustup default stable
+              rustc --version && cargo --version
+            displayName: 更新 Rust 工具链
+          # 仅 Windows：编译 rfs-mounter.exe 需要 WinFsp 和 libclang
+          #   - choco 返回 3010 表示“需要重启”，对构建没有影响，按成功处理
+          #   - LIBCLANG_PATH 指向 LLVM，供 bindgen 使用；镜像里没有 LLVM 时先装
+          - script: |
+              if not exist "C:\Program Files\LLVM\bin\libclang.dll" (
+                choco install llvm -y --no-progress
+                if errorlevel 1 if not errorlevel 3010 exit /b 1
+              )
+              choco install winfsp -y --no-progress
+              if errorlevel 1 if not errorlevel 3010 exit /b 1
+              echo ##vso[task.setvariable variable=LIBCLANG_PATH]C:\Program Files\LLVM\bin
+              exit /b 0
+            displayName: 安装 WinFsp 与 LLVM（windows）
+            condition: eq(variables['Agent.OS'], 'Windows_NT')
+          # Windows agent 上 bash 是 Git Bash，build.sh 靠 uname 识别 MINGW
+          - bash: bash scripts/build.sh
+            displayName: 打包 ($(target))
+          - task: PublishPipelineArtifact@1
+            displayName: 上传产物
+            inputs:
+              targetPath: dist/$(target)
+              artifact: rfs-$(target)
+
+      # 可选：macOS Apple 芯片。只在 “GitHub-hosted Agents” 池里提供（按分钟计费）。
+      - ${{ if eq(parameters.buildMacArm, true) }}:
+          - job: PackageMacArm
+            displayName: 打包 (macos-arm64)
+            pool:
+              name: GitHub-hosted Agents
+              vmImage: macos-26-arm64
+            steps:
+              - checkout: self
+              - bash: |
+                  rustup update stable
+                  rustup default stable
+                displayName: 更新 Rust 工具链
+              - bash: bash scripts/build.sh
+                displayName: 打包 (macos-arm64)
+              - task: PublishPipelineArtifact@1
+                displayName: 上传产物
+                inputs:
+                  targetPath: dist/macos-arm64
+                  artifact: rfs-macos-arm64
+
+  # --------------------------------------------------------------------------
+  # 发布：只在推送 v* tag 时执行
+  # --------------------------------------------------------------------------
+  - stage: Release
+    displayName: 发布
+    dependsOn: Package
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/v'))
+    jobs:
+      - job: Release
+        displayName: 汇总并生成校验和
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: none
+          - task: DownloadPipelineArtifact@2
+            displayName: 下载各平台产物
+            inputs:
+              buildType: current
+              targetPath: $(Pipeline.Workspace)/artifacts
+          # Windows 用 .zip（双击就能解压），其余平台用 .tar.gz
+          - bash: |
+              set -euo pipefail
+              cd "$(Pipeline.Workspace)"
+              mkdir -p release
+              for d in artifacts/*/; do
+                n="$(basename "$d")"
+                case "$n" in
+                  rfs-windows*)
+                    (cd "$d" && zip -qr "$(Pipeline.Workspace)/release/${n}-$(Build.SourceBranchName).zip" .)
+                    ;;
+                  *)
+                    tar -C "$d" -czf "release/${n}-$(Build.SourceBranchName).tar.gz" .
+                    ;;
+                esac
+              done
+              (cd release && sha256sum * > SHA256SUMS)
+              ls -l release
+            displayName: 压缩并生成校验和
+          - task: PublishPipelineArtifact@1
+            displayName: 上传发布包
+            inputs:
+              targetPath: $(Pipeline.Workspace)/release
+              artifact: release
+          # 如果代码托管在 GitHub 并希望自动创建 Release：先在项目里建一个 GitHub 服务连接，
+          # 然后取消下面的注释，把 gitHubConnection 改成连接名。
+          # - task: GitHubRelease@1
+          #   inputs:
+          #     gitHubConnection: <你的 GitHub 服务连接名>
+          #     repositoryName: $(Build.Repository.Name)
+          #     action: create
+          #     tagSource: gitTag
+          #     assets: $(Pipeline.Workspace)/release/*
+          #     addChangeLog: true

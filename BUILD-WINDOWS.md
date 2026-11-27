@@ -7,7 +7,7 @@
    cargo build --release -p rfs-provider
    ```
    产物：`target\release\rfs-provider.exe`
-3. 或者推到 GitHub，`.github/workflows/build.yml` 会自动构建并上传 Windows / macOS / Linux 的可执行文件。
+3. 或者用仓库根目录的 `azure-pipelines.yml`（Azure Pipelines）：Windows agent 会执行 `bash scripts/build.sh`，产物在 `dist/windows-x86_64/`（`rfs-provider.exe`，以及 `rfs-mounter.exe` 和本说明）。打 `v*` tag 时会生成 `.zip` 和 `SHA256SUMS`。
 
 ## 运行
 ```
@@ -24,12 +24,12 @@ Windows 防火墙只涉及出站 UDP，一般不用额外设置。
 - 文件被其他程序独占打开时，写入或删除会失败（服务器端看到 EIO）。
 
 ## 服务器端（rfs-mounter）在 Windows 上
-> ⚠️ 这是新加的后端，**还没有被编译或运行验证过**。公共逻辑（缓存、预读、冲突检测）和 Linux 共用同一份代码，
+> ⚠️ 这是新加的后端，**还没有在真实 Windows 上完整编译或运行验证过**。公共逻辑（缓存、预读、冲突检测）和 Linux 共用同一份代码，
 > 只有 `winfs.rs` 里对 WinFsp 的调用是新的，第一次编译很可能要按报错微调。
 
 ### 准备
 1. 安装 WinFsp：https://winfsp.dev （运行时必须）。
-2. 构建机需要 Rust（MSVC）和 LLVM/clang（winfsp-sys 生成绑定时用）：`winget install LLVM.LLVM`。
+2. 构建机需要 Rust（MSVC）、**已安装的 WinFsp**（winfsp-sys 编译时要用）和 LLVM/clang（生成绑定时用）：`winget install LLVM.LLVM`。流水线里由 `azure-pipelines.yml` 用 choco 安装。
 3. 构建：
    ```
    cargo build --release -p rfs-mounter
@@ -41,6 +41,10 @@ Windows 防火墙只涉及出站 UDP，一般不用额外设置。
 rfs-mounter.exe 0.0.0.0:4433 X:
 ```
 `X:` 是要挂载成的盘符。可用环境变量 `RFS_CACHE_MB` 调整块缓存（默认 256）。
+
+**防火墙**：服务端要放行入站 UDP（上面例子是 4433）。云服务器还要在安全组里放行同一个 UDP 端口；SSH/RDP 的 TCP 转发代替不了，QUIC 走 UDP。
+
+**多用户**：Windows 服务端同一时间只有一个盘符，只服务第一个连上来的名字，其他名字会被拒绝（Linux 服务端才支持多个名字各挂一个目录）。
 Ctrl-C、关闭窗口、注销、关机都会先锁住访问、清空缓存，再卸载。
 
 ### 与 Linux 版的差异
