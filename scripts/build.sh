@@ -19,7 +19,7 @@
 # ============================================================================
 set -euo pipefail
 
-# 编译 linux-musl 用的镜像。默认走国内镜像站；在 GitHub Actions 等境外环境里设置 RUST_IMAGE=rust:alpine 即可。
+# 编译 linux-musl 用的镜像。默认走国内镜像站；在 Azure Pipelines / GitHub Actions 等境外环境里设置 RUST_IMAGE=rust:alpine 即可。
 RUST_IMAGE="${RUST_IMAGE:-docker.m.daocloud.io/library/rust:alpine}"
 
 cd "$(dirname "$0")/.."
@@ -47,15 +47,27 @@ build_linux_musl() {
   log "编译 linux-x86_64-musl（Docker，amd64 模拟）"
   mkdir -p "$out"
 
+  # 源码以只读方式挂到 /src，容器内先复制到可写的 /work 再编译：
+  #   - 仓库里没有提交 Cargo.lock 时，cargo 需要在源码目录里生成它，
+  #     直接在只读的 /src 里编译会报 "failed to write /src/Cargo.lock"
+  #   - 编译过程不会改动宿主上的源码目录
+  # 复制时排除 target / dist / .git，避免把宿主上的编译缓存和历史带进去。
   docker rm -f rfs-musl >/dev/null 2>&1 || true
   docker run --name rfs-musl --platform linux/amd64 \
     -v "$ROOT":/src:ro \
     -v rfs-musl-target:/tgt \
     -v "$out":/out \
-    -w /src \
     "$RUST_IMAGE" sh -c '
       set -e
       apk add --no-cache musl-dev >/dev/null
+
+      mkdir -p /work
+      cd /src
+      for f in $(ls -A | grep -v -x -e target -e dist -e .git); do
+        cp -a "/src/$f" /work/
+      done
+
+      cd /work
       CARGO_TARGET_DIR=/tgt cargo build --release -p rfs-mounter -p rfs-provider
       cp /tgt/release/rfs-mounter /tgt/release/rfs-provider /out/
     '
