@@ -133,23 +133,22 @@ Windows 服务端（WinFsp 只有一个盘符）目前仍是单用户：第一�
 - Windows 服务端的多用户（需要每个用户一个盘符或挂载到目录）。
 - 本地文件变化主动推送缓存失效。
 - 写入合并与可选的异步回写。
-- macOS / Windows 的挂载端（本地端 provider 在三个平台上都能编译运行）。
+- macOS 的挂载端（Windows 挂载端 rfs-mounter.exe 已写好但尚未在真实 Windows 上验证；本地端 provider 三个平台都能编译运行）。
 - 把导出目录的真实容量传给 `statfs`。
 - 用 `openat` 彻底消除符号链接竞态。
 
 ## 打包与流水线
 
-`scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台（Linux musl 需要 Docker；macOS、Windows 只编译 rfs-provider）。
+`scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台（Linux musl 需要 Docker；macOS 只编译 rfs-provider；Windows 编译 rfs-provider.exe 和 rfs-mounter.exe）。
 
-`.github/workflows/build.yml` 是对应的 GitHub Actions 流水线：
+`azure-pipelines.yml` 是对应的 Azure Pipelines 流水线：
 
-1. **检查**（Linux）：`cargo test -p rfs-proto -p rfs-provider`，并编译 rfs-mounter / rfs-provider。
-2. **打包**：Linux、macOS（arm64 和 x86_64）、Windows 各开一个 job，都执行 `bash scripts/build.sh`，产物作为 artifact 保留 14 天。
-   在境外的 GitHub 机器上用 `RUST_IMAGE=rust:alpine`，本地默认仍走国内镜像站（`build.sh` 里可用同名环境变量覆盖）。
-3. **发布**：推送 `v*` 形式的 tag 时，把所有平台的产物压缩、生成 `SHA256SUMS`，创建 GitHub Release。
+1. **检查**（Linux）：`cargo test -p rfs-proto -p rfs-provider -p rfs-mounter`，并编译 rfs-mounter / rfs-provider。
+2. **打包**：Linux、macOS、Windows 各开一个 agent，都执行 `bash scripts/build.sh`，产物作为流水线 artifact。
+   Windows 默认要求 rfs-mounter.exe 必须编过（`RFS_REQUIRE_WINDOWS_MOUNTER=1`），完整编译输出 `rfs-mounter-build.log` 始终随产物上传。
+3. **发布**：推送 `v*` tag 时，汇总各平台产物、压缩并生成 `SHA256SUMS`。
 
-流水线要求仓库根目录有 workspace 的 `Cargo.toml`，并且建议提交 `Cargo.lock`
-（Linux 打包时源码以只读方式挂进容器，没有 `Cargo.lock` 的话 cargo 没法在容器里生成它）。
+流水线要求仓库根目录有 workspace 的 `Cargo.toml`，并建议提交 `Cargo.lock`。Windows 构建细节见 `BUILD-WINDOWS.md`。
 
 ## 测试脚本
 

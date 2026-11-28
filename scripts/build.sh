@@ -11,9 +11,12 @@
 #   linux-x86_64-musl  需要 Docker（任何宿主都走同一个容器，保证产物一致）
 #   macos-<arch>       需要在 macOS 上运行（rfs-mounter 依赖 FUSE，只编译 rfs-provider）
 #   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）。
-#                      编译 rfs-mounter.exe 还需要：已安装 WinFsp、LLVM（libclang）、MSVC 生成工具。
+#                      编译 rfs-mounter.exe 需要：MSVC 生成工具、LLVM（libclang，winfsp-sys 的 bindgen 要用）。
+#                      不需要提前安装 WinFsp（winfsp-rs 默认使用自带的导入库）；
+#                      但运行 rfs-mounter.exe 的机器要装 WinFsp，且 winfsp-x64.dll 要在 exe 旁边（本脚本会放进产物目录）。
+#                      完整编译输出会写进 dist/windows-x86_64/rfs-mounter-build.log（失败时也在）。
 #                      Windows 服务端编译失败时默认只警告并继续产出 rfs-provider.exe；
-#                      设置 RFS_REQUIRE_WINDOWS_MOUNTER=1 则编译失败直接报错退出。
+#                      设置 RFS_REQUIRE_WINDOWS_MOUNTER=1 则编译失败直接报错退出（流水线里默认这样）。
 #
 # 因此：Mac 上出 linux + macos，Windows 上出 windows，Linux 上出 linux（需要 Docker）。
 # 流水线里给每个系统各开一个 agent，都执行 `bash scripts/build.sh` 即可。
@@ -28,7 +31,7 @@ RUST_IMAGE="${RUST_IMAGE:-docker.m.daocloud.io/library/rust:alpine}"
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 DIST="$ROOT/dist"
-HOST="$(uname -s)"
+HOST="${RFS_HOST_OS:-$(uname -s)}"  # RFS_HOST_OS 仅用于脚本自测
 ARCH="$(uname -m)"
 BUILT=0
 
@@ -98,32 +101,94 @@ build_macos() {
 }
 
 # ---------------------------------------------------------------------------
+# 把 winfsp-x64.dll 放到产物目录里（rfs-mounter.exe 运行时需要它，且 WinFsp 驱动要装在本机）。
+# winfsp-rs 默认模式下由构建脚本复制（WINFSP_DLL_OUTPUT_PATH）；没复制出来就到常见位置找。
+ensure_winfsp_dll() {
+  local out="$1" f=""
+  [[ -f "$out/winfsp-x64.dll" ]] && return 0
+  for f in "$ROOT/target/release/winfsp-x64.dll" \
+           "/c/Program Files (x86)/WinFsp/bin/winfsp-x64.dll" \
+           "/c/Program Files/WinFsp/bin/winfsp-x64.dll"; do
+    if [[ -f "$f" ]]; then
+      cp "$f" "$out/" && echo "winfsp-x64.dll 取自 $f"
+      return 0
+    fi
+  done
+  f="$(find "$ROOT/target/release" "${CARGO_HOME:-$HOME/.cargo}/registry/src" -name 'winfsp-x64.dll' -print -quit 2>/dev/null || true)"
+  if [[ -n "$f" ]]; then
+    cp "$f" "$out/" && echo "winfsp-x64.dll 取自 $f"
+    return 0
+  fi
+  # 最后的兜底：有 choco 就装一份 WinFsp 再取（本机没有管理员权限时会失败，不影响构建）
+  if command -v choco >/dev/null 2>&1; then
+    echo "尝试用 choco 安装 WinFsp 以取得 winfsp-x64.dll ..."
+    choco install winfsp -y --no-progress || true
+    for f in "/c/Program Files (x86)/WinFsp/bin/winfsp-x64.dll" "/c/Program Files/WinFsp/bin/winfsp-x64.dll"; do
+      if [[ -f "$f" ]]; then
+        cp "$f" "$out/" && echo "winfsp-x64.dll 取自 $f"
+        return 0
+      fi
+    done
+  fi
+  echo "##vso[task.logissue type=warning]没有找到 winfsp-x64.dll；运行 rfs-mounter.exe 前请把 WinFsp 安装目录 bin\\winfsp-x64.dll 复制到 exe 旁边"
+  echo "!! 没有找到 winfsp-x64.dll（见上一行）"
+}
+
+# 从完整编译输出里挑出 error 段落，方便在流水线日志里直接看到原因
+show_compile_errors() {
+  local f="$1"
+  echo "---------------- rfs-mounter 编译错误摘要（完整输出：$f）----------------" >&2
+  grep -E -A8 '^error(\[E[0-9]+\])?:' "$f" 2>/dev/null | head -n 120 >&2 || true
+  echo "---------------------------------------------------------------------------" >&2
+}
+
 build_windows() {
   local out="$DIST/windows-x86_64"
+  local mlog="$out/rfs-mounter-build.log"
   mkdir -p "$out"
+
+  log "工具链：$(rustc -V) / $(cargo -V)"
+
+  # winfsp-sys 的构建脚本用 bindgen 生成绑定，需要 libclang（LLVM）。
+  # 编译 rfs-mounter 不需要提前安装 WinFsp（winfsp-rs 默认使用自带的导入库）。
+  if [[ -z "${LIBCLANG_PATH:-}" ]]; then
+    local d
+    for d in "C:/Program Files/LLVM/bin" "C:/Program Files (x86)/LLVM/bin"; do
+      if [[ -f "$d/libclang.dll" ]]; then export LIBCLANG_PATH="$d"; break; fi
+    done
+  fi
+  echo "LIBCLANG_PATH=${LIBCLANG_PATH:-（未设置：若稍后报 libclang 找不到，请安装 LLVM）}"
 
   # 本地端：必须成功
   log "编译 windows-x86_64 rfs-provider（本机原生）"
   cargo build --release -p rfs-provider
   cp "$ROOT/target/release/rfs-provider.exe" "$out/"
 
-  # 服务端：依赖 WinFsp + libclang。winfs.rs 还没有在真实 Windows 上完整验证过，
-  # 所以默认失败时只警告，不拖累 rfs-provider.exe 的产出；要强制成功就设 RFS_REQUIRE_WINDOWS_MOUNTER=1。
+  # 服务端：完整编译输出同时写进 rfs-mounter-build.log（会随产物一起上传，失败了也在）
   log "编译 windows-x86_64 rfs-mounter（WinFsp 服务端）"
-  if cargo build --release -p rfs-mounter; then
+  local dll_dir="$out"
+  command -v cygpath >/dev/null 2>&1 && dll_dir="$(cygpath -m "$out")"
+  if WINFSP_DLL_OUTPUT_PATH="$dll_dir" cargo build --release -p rfs-mounter 2>&1 | tee "$mlog"; then
     cp "$ROOT/target/release/rfs-mounter.exe" "$out/"
-  elif [[ "${RFS_REQUIRE_WINDOWS_MOUNTER:-0}" == "1" ]]; then
-    echo "rfs-mounter.exe 编译失败，且 RFS_REQUIRE_WINDOWS_MOUNTER=1，终止" >&2
-    exit 1
+    ensure_winfsp_dll "$out"
   else
-    echo "##vso[task.logissue type=warning]rfs-mounter.exe 编译失败（Windows 服务端），本次只产出 rfs-provider.exe，请查看上面的编译错误"
-    skip "windows-x86_64 rfs-mounter：编译失败（见上方 cargo 报错）"
+    show_compile_errors "$mlog"
+    if [[ "${RFS_REQUIRE_WINDOWS_MOUNTER:-0}" == "1" ]]; then
+      echo "##vso[task.logissue type=error]rfs-mounter.exe 编译失败，完整编译输出见产物里的 rfs-mounter-build.log"
+      echo "rfs-mounter.exe 编译失败，且 RFS_REQUIRE_WINDOWS_MOUNTER=1，终止" >&2
+      exit 1
+    fi
+    echo "##vso[task.logissue type=warning]rfs-mounter.exe 编译失败（Windows 服务端），本次只产出 rfs-provider.exe；完整输出见 rfs-mounter-build.log"
+    skip "windows-x86_64 rfs-mounter：编译失败（见上方错误摘要）"
   fi
 
   # 随包附带 Windows 使用说明
   [[ -f "$ROOT/BUILD-WINDOWS.md" ]] && cp "$ROOT/BUILD-WINDOWS.md" "$out/README-WINDOWS.md"
 
-  (cd "$out" && sha rfs-provider.exe $( [[ -f rfs-mounter.exe ]] && echo rfs-mounter.exe ))
+  local files="rfs-provider.exe"
+  [[ -f "$out/rfs-mounter.exe" ]] && files="$files rfs-mounter.exe"
+  [[ -f "$out/winfsp-x64.dll" ]] && files="$files winfsp-x64.dll"
+  (cd "$out" && sha $files)
   BUILT=$((BUILT + 1))
 }
 

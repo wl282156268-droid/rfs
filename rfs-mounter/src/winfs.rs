@@ -1,34 +1,37 @@
 //! Windows 文件系统后端：基于 WinFsp（https://winfsp.dev），对应 Linux 上的 fusefs.rs。
 //!
-//! ⚠️ 状态：这份代码是对照 winfsp-rs 的接口写的，**还没有编译过**。
-//! winfsp-rs 的 trait 方法签名在不同版本之间有出入（见各方法上方的“版本相关”注释），
-//! 第一次编译时很可能需要按报错微调签名。所有业务逻辑都在 fscore.rs（已被 Linux 验证过），
-//! 这里只是薄薄一层翻译，改起来是局部的。
+//! 接口已按 winfsp-rs **0.12.6** 的真实源码逐项核对（docs.rs 上 `winfsp/filesystem/context.rs`）：
+//! - `FILE_ACCESS_RIGHTS` / `FILE_FLAGS_AND_ATTRIBUTES` 在 winfsp-sys 里就是 `u32`，
+//!   所以这里直接写 `u32`，不再依赖 `windows` crate（之前用 windows crate 的同名结构体会类型不匹配）。
+//! - `get_security_by_name` 的第二个参数是 `Option<&mut [c_void]>`，没有 `descriptor_len`。
+//! - `read` / `write` 直接返回 `Result<u32>`（已处理的字节数），没有 `IoResult`。
+//! - `FspError::NTSTATUS` 接受 `i32`。
 //!
+//! 业务逻辑全部在 fscore.rs（Linux 上验证过），这里只是薄薄一层翻译。
 //! WinFsp 的回调跑在它自己的线程池里（不是 tokio 线程），所以直接用 `Handle::block_on`
 //! 等待异步的 Core，不需要像 FUSE 那样把 reply 搬进任务里。
+//!
+//! 升级 winfsp 大版本（0.13 起）时，trait 签名可能再变，请对照 docs.rs 重新核对。
 
 use crate::fscore::{Core, FsErr};
 use crate::winutil::{alloc_size, filetime_from_ns, split_path, to_rfs_path, wild_match};
 use anyhow::anyhow;
 use rfs_proto::Entry;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tracing::{debug, info, warn};
-use windows::Win32::Security::PSECURITY_DESCRIPTOR;
-use windows::Win32::Storage::FileSystem::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 use winfsp::filesystem::{
-    DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, IoResult,
-    OpenFileInfo, VolumeInfo, WideNameInfo,
+    DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
+    VolumeInfo, WideNameInfo,
 };
 use winfsp::host::{FileSystemHost, VolumeParams};
 use winfsp::{FspError, U16CStr};
 
 type FspResult<T> = std::result::Result<T, FspError>;
 
-// ---- NTSTATUS（用数字写死，避免依赖 windows crate 的版本细节）----
+// ---- NTSTATUS（用数字写死，避免依赖 windows crate）----
 const STATUS_END_OF_FILE: i32 = 0xC000_0011u32 as i32;
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
@@ -121,18 +124,17 @@ impl RfsContext {
 impl FileSystemContext for RfsContext {
     type FileContext = RfsFile;
 
-    // 版本相关：较新的 winfsp-rs 多一个 resolve_reparse_points 参数；较旧的没有，删掉即可。
     fn get_security_by_name(
         &self,
         file_name: &U16CStr,
-        _security_descriptor: PSECURITY_DESCRIPTOR,
-        _descriptor_len: Option<u64>,
-        _resolve_reparse_points: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+        _security_descriptor: Option<&mut [c_void]>,
+        _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> FspResult<FileSecurity> {
         let path = to_rfs_path(&file_name.to_string_lossy());
         let e = self.stat(&path)?;
         Ok(FileSecurity {
             reparse: false,
+            // 不做 ACL（persistent_acls = false），安全描述符为空
             sz_security_descriptor: 0,
             attributes: if e.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_ARCHIVE },
         })
@@ -142,7 +144,7 @@ impl FileSystemContext for RfsContext {
         &self,
         file_name: &U16CStr,
         create_options: u32,
-        _granted_access: FILE_ACCESS_RIGHTS,
+        _granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> FspResult<RfsFile> {
         let path = to_rfs_path(&file_name.to_string_lossy());
@@ -161,7 +163,7 @@ impl FileSystemContext for RfsContext {
             path: Mutex::new(path),
             is_dir: e.is_dir,
             opened: !e.is_dir,
-            dir_buffer: DirBuffer::new(),
+            dir_buffer: DirBuffer::default(),
         })
     }
 
@@ -171,7 +173,6 @@ impl FileSystemContext for RfsContext {
         }
     }
 
-    // 版本相关：有的版本里 context 是 &mut。
     fn cleanup(&self, context: &RfsFile, _file_name: Option<&U16CStr>, flags: u32) {
         if flags & FSP_CLEANUP_DELETE == 0 {
             return;
@@ -203,7 +204,7 @@ impl FileSystemContext for RfsContext {
         self.info_for(&context.path(), file_info)
     }
 
-    // 版本相关：只回传 Windows 不会因此出错的“已处理”。时间、属性我们不支持修改，原样返回当前值。
+    // 时间、属性我们不支持修改：原样返回当前值（不报错，免得程序以为失败）。
     fn set_basic_info(
         &self,
         context: &RfsFile,
@@ -211,7 +212,7 @@ impl FileSystemContext for RfsContext {
         _creation_time: u64,
         _last_access_time: u64,
         _last_write_time: u64,
-        _change_time: u64,
+        _last_change_time: u64,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
         self.info_for(&context.path(), file_info)
@@ -232,11 +233,11 @@ impl FileSystemContext for RfsContext {
         self.info_for(&path, file_info)
     }
 
-    // 版本相关：O_TRUNC 语义（CREATE_ALWAYS / TRUNCATE_EXISTING）。
+    // O_TRUNC 语义（CREATE_ALWAYS / TRUNCATE_EXISTING）。
     fn overwrite(
         &self,
         context: &RfsFile,
-        _file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _file_attributes: u32,
         _replace_file_attributes: bool,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
@@ -247,8 +248,7 @@ impl FileSystemContext for RfsContext {
         self.info_for(&path, file_info)
     }
 
-    // 版本相关：返回值有的版本是 Result<u32>，较新的是 Result<IoResult>。
-    fn read(&self, context: &RfsFile, buffer: &mut [u8], offset: u64) -> FspResult<IoResult> {
+    fn read(&self, context: &RfsFile, buffer: &mut [u8], offset: u64) -> FspResult<u32> {
         let path = context.path();
         let data = self
             .run(self.core.read(&path, offset, buffer.len() as u32))
@@ -258,7 +258,7 @@ impl FileSystemContext for RfsContext {
         }
         let n = data.len().min(buffer.len());
         buffer[..n].copy_from_slice(&data[..n]);
-        Ok(IoResult { bytes_transferred: n as u32, io_pending: false })
+        Ok(n as u32)
     }
 
     fn write(
@@ -269,7 +269,7 @@ impl FileSystemContext for RfsContext {
         write_to_eof: bool,
         constrained_io: bool,
         file_info: &mut FileInfo,
-    ) -> FspResult<IoResult> {
+    ) -> FspResult<u32> {
         let path = context.path();
         let mut off = offset;
         let mut data = buffer;
@@ -279,7 +279,7 @@ impl FileSystemContext for RfsContext {
                 // 受限写：不能超出当前文件大小
                 if off >= size {
                     self.info_for(&path, file_info)?;
-                    return Ok(IoResult { bytes_transferred: 0, io_pending: false });
+                    return Ok(0);
                 }
                 let room = (size - off) as usize;
                 data = &buffer[..buffer.len().min(room)];
@@ -293,7 +293,7 @@ impl FileSystemContext for RfsContext {
             self.run(self.core.write(&path, off, data.to_vec())).map_err(nt)?
         };
         self.info_for(&path, file_info)?;
-        Ok(IoResult { bytes_transferred: n as u32, io_pending: false })
+        Ok(n as u32)
     }
 
     fn flush(&self, context: Option<&RfsFile>, file_info: &mut FileInfo) -> FspResult<()> {
@@ -311,8 +311,8 @@ impl FileSystemContext for RfsContext {
         &self,
         file_name: &U16CStr,
         create_options: u32,
-        _granted_access: FILE_ACCESS_RIGHTS,
-        _file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _granted_access: u32,
+        _file_attributes: u32,
         _security_descriptor: Option<&[c_void]>,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
@@ -335,7 +335,7 @@ impl FileSystemContext for RfsContext {
             path: Mutex::new(path),
             is_dir,
             opened: !is_dir, // Core::create 已登记了“打开”
-            dir_buffer: DirBuffer::new(),
+            dir_buffer: DirBuffer::default(),
         })
     }
 
@@ -358,7 +358,6 @@ impl FileSystemContext for RfsContext {
         Ok(())
     }
 
-    // 版本相关：有的版本 context 是 &mut，pattern 的类型也可能是泛型。
     fn read_directory(
         &self,
         context: &RfsFile,
@@ -366,17 +365,19 @@ impl FileSystemContext for RfsContext {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> FspResult<u32> {
-        if let Ok(mut lock) = context.dir_buffer.acquire(marker.is_none(), None) {
+        // 只在第一次（没有 marker）时把目录内容填进句柄自带的缓冲区；
+        // 后面的分页请求直接从缓冲区读。
+        if let Ok(lock) = context.dir_buffer.acquire(marker.is_none(), None) {
             let path = context.path();
             let entries = self.run(self.core.list(&path)).map_err(nt)?;
             let pat = pattern.map(|p| p.to_string_lossy());
-            let mut add = |name: &str, e: &Entry, id: u64| -> FspResult<()> {
+            let add = |name: &str, e: &Entry, id: u64| -> FspResult<()> {
                 if let Some(p) = &pat {
                     if !wild_match(p, name) {
                         return Ok(());
                     }
                 }
-                let mut di = DirInfo::<255>::new();
+                let mut di: DirInfo<255> = DirInfo::new();
                 fill(di.file_info_mut(), e, id);
                 di.set_name(name)?;
                 lock.write(&mut di)
@@ -391,17 +392,16 @@ impl FileSystemContext for RfsContext {
             }
             for (name, e) in entries.iter() {
                 let child = if path == "/" { format!("/{name}") } else { format!("{path}/{name}") };
-                add(name, e, self.core.ino_for(&child))?;
+                add(name.as_str(), e, self.core.ino_for(&child))?;
             }
         }
         Ok(context.dir_buffer.read(marker, buffer))
     }
 
-    // 版本相关：本地端磁盘的真实容量还没传过来，先报一个很大的假值，免得程序因为“没有空间”拒绝写入。
+    // 本地端磁盘的真实容量还没传过来，先报一个很大的假值，免得程序因为“没有空间”拒绝写入。
     fn get_volume_info(&self, out: &mut VolumeInfo) -> FspResult<()> {
         out.total_size = 1 << 40;
         out.free_size = 1 << 39;
-        out.set_volume_label("rfs");
         Ok(())
     }
 }
@@ -413,14 +413,13 @@ pub struct Mounted {
 }
 
 impl Mounted {
-    /// 先停止分发请求，再卸载。
-    pub fn unmount(mut self) {
-        self.host.stop();
-        self.host.unmount();
+    /// 丢弃 host 就是停止分发请求并卸载（winfsp-rs 的 Drop 负责）。
+    pub fn unmount(self) {
+        drop(self.host);
     }
 }
 
-/// `mountpoint` 是盘符（如 `X:`）。调用前要先 `winfsp::winfsp_init_or_die()`。
+/// `mountpoint` 是盘符（如 `X:`）或一个不存在的目录。调用前要先 `winfsp::winfsp_init_or_die()`。
 pub fn mount(core: Arc<Core>, rt: Handle, mountpoint: &str) -> anyhow::Result<Mounted> {
     let mut p = VolumeParams::new();
     p.filesystem_name("rfs")
@@ -439,9 +438,9 @@ pub fn mount(core: Arc<Core>, rt: Handle, mountpoint: &str) -> anyhow::Result<Mo
     debug!("volume params ready");
 
     let ctx = RfsContext { core, rt };
-    // 版本相关：有的版本是 FileSystemHost::new(params, ctx)，有的要先包成 FileSystemParams。
     let mut host = FileSystemHost::new(p, ctx).map_err(|e| anyhow!("create filesystem: {e:?}"))?;
-    host.mount(mountpoint).map_err(|e| anyhow!("mount {mountpoint}: {e:?}"))?;
+    host.mount(OsStr::new(mountpoint))
+        .map_err(|e| anyhow!("mount {mountpoint}: {e:?}"))?;
     host.start().map_err(|e| anyhow!("start dispatcher: {e:?}"))?;
     info!("mounted at {mountpoint}");
     Ok(Mounted { host })

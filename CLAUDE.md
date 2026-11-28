@@ -7,9 +7,9 @@
 - 平台能力边界：
   - Linux x86_64 musl 产物只能通过 Docker 生成（`rust:alpine`，`--platform linux/amd64`），任何宿主都走同一个容器。
   - `rfs-mounter` 在 Linux 上用 FUSE（`fuser` 只在 `target_os = "linux"` 下声明），在 Windows 上用 WinFsp（`winfs.rs`）；macOS 上直接报错退出，不编译。
-  - Windows 服务端编译需要已安装 WinFsp + LLVM(libclang)；`build.sh` 默认在它编译失败时只警告并继续产出 `rfs-provider.exe`，设 `RFS_REQUIRE_WINDOWS_MOUNTER=1` 则失败即报错。
-  - `rfs-provider` 可在 macOS 和 Windows 上原生编译。
-  - Windows 分支（`rfs-provider.exe`、`rfs-mounter.exe`）尚未在真实 Windows 上验证过；`winfs.rs` 是对照 winfsp-rs 写的，第一次编译可能要按报错微调。
+  - Windows 服务端（rfs-mounter.exe）编译需要 MSVC + LLVM(libclang)；**不需要**预装 WinFsp（winfsp-rs 默认自带导入库）。运行时要装 WinFsp，且 `winfsp-x64.dll` 在 exe 旁边（build.sh 会放进产物）。
+  - `RFS_REQUIRE_WINDOWS_MOUNTER=1`：mounter 编译失败即报错（流水线默认）；`0`：只警告并继续产出 `rfs-provider.exe`。完整编译输出写进 `dist/windows-x86_64/rfs-mounter-build.log`。
+  - `winfs.rs` 已按 winfsp 0.12.6 真实 trait 核对（`read/write` 返回 `u32`，`FILE_ACCESS_RIGHTS` 等是 `u32`，不依赖 `windows` crate）；仍未在真实 Windows 上验证，升级 winfsp 大版本要重新核对。
   - Windows 服务端只有一个盘符，同一时间只服务一个名字。
 - 不能在 macOS 上交叉编译 Windows 产物，必须在 Windows 宿主（Git Bash / MSYS2）上运行。
 

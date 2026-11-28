@@ -325,6 +325,30 @@ async fn main() -> Result<()> {
     res
 }
 
+/// 把 WinFsp 的安装目录（…\\WinFsp\\bin）临时加到本进程的 PATH 前面：
+/// 这样即使 winfsp-x64.dll 没有放在 exe 旁边，只要本机装了 WinFsp，也有机会按名字找到它。
+#[cfg(windows)]
+fn add_winfsp_to_path() {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(pf) = std::env::var_os(var) {
+            let bin = PathBuf::from(pf).join("WinFsp").join("bin");
+            if bin.is_dir() {
+                dirs.push(bin);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return;
+    }
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    dirs.extend(std::env::split_paths(&old));
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        std::env::set_var("PATH", joined);
+    }
+}
+
 #[cfg(windows)]
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -338,6 +362,7 @@ async fn main() -> Result<()> {
     let mountpoint = args.next().ok_or_else(|| anyhow!(usage))?;
 
     // 没装 WinFsp 时给出明确提示后退出
+    add_winfsp_to_path();
     let _init = winfsp::winfsp_init_or_die();
 
     let net = Arc::new(Net::new());

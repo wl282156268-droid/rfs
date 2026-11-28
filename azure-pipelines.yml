@@ -12,10 +12,11 @@
 #                                    需要先在组织里开通该池；开通后把下面的参数 buildMacArm 改成 true
 #
 # Windows 服务端（rfs-mounter.exe）的构建条件：
-#   - 构建机要装 WinFsp（winfsp-sys 编译时需要），要有 LLVM（bindgen 需要 libclang）。
-#     下面 Windows job 里会用 choco 安装，windows-latest 镜像自带 LLVM。
-#   - winfs.rs 还没有在真实 Windows 上完整验证过。默认编译失败时只警告、仍然产出 rfs-provider.exe；
-#     把下面的变量 RFS_REQUIRE_WINDOWS_MOUNTER 改成 '1'，则 Windows 服务端编译失败会让流水线失败。
+#   - 构建机要有 LLVM（winfsp-sys 用 bindgen 生成绑定，需要 libclang）；下面 Windows job 里会检查，缺了用 choco 装。
+#   - 不需要在构建机上安装 WinFsp：winfsp-rs 默认使用自带的导入库，构建脚本会把 winfsp-x64.dll 复制进产物目录。
+#   - 默认要求 rfs-mounter.exe 必须编译成功（RFS_REQUIRE_WINDOWS_MOUNTER='1'）：失败就让 Windows job 变红，
+#     而不是悄悄只产出 rfs-provider.exe。完整编译输出始终在产物里的 rfs-mounter-build.log（失败时也会上传）。
+#   - 本地调试想放宽时，把下面的变量改成 '0'：编译失败只警告，仍产出 rfs-provider.exe。
 #
 # 前提：仓库根目录要有 workspace 的 Cargo.toml，并建议提交 Cargo.lock
 # （Linux 打包时源码以只读方式挂进容器，build.sh 会先复制到容器内再编译，没有 Cargo.lock 也能构建，
@@ -47,7 +48,7 @@ variables:
   # build.sh 默认使用国内镜像站；Microsoft 的 agent 在境外，直接用官方镜像
   RUST_IMAGE: rust:alpine
   # '1' = Windows 服务端（rfs-mounter.exe）编译失败时让流水线失败；'0' = 只警告
-  RFS_REQUIRE_WINDOWS_MOUNTER: '0'
+  RFS_REQUIRE_WINDOWS_MOUNTER: '1'
 
 stages:
   # --------------------------------------------------------------------------
@@ -104,25 +105,29 @@ stages:
               rustup default stable
               rustc --version && cargo --version
             displayName: 更新 Rust 工具链
-          # 仅 Windows：编译 rfs-mounter.exe 需要 WinFsp 和 libclang
+          # 仅 Windows：编译 rfs-mounter.exe 需要 libclang（winfsp-sys 的 bindgen 用）。
+          #   - windows-latest 镜像自带 LLVM；没有时才用 choco 装
           #   - choco 返回 3010 表示“需要重启”，对构建没有影响，按成功处理
-          #   - LIBCLANG_PATH 指向 LLVM，供 bindgen 使用；镜像里没有 LLVM 时先装
-          - script: |
-              if not exist "C:\Program Files\LLVM\bin\libclang.dll" (
+          #   - LIBCLANG_PATH 供 bindgen 使用
+          #   - WinFsp 不用提前装；万一构建后找不到 winfsp-x64.dll，build.sh 会再尝试用 choco 装一份来取
+          - powershell: |
+              $clang = 'C:\Program Files\LLVM\bin\libclang.dll'
+              if (-not (Test-Path $clang)) {
+                Write-Host 'libclang.dll 不存在，安装 LLVM ...'
                 choco install llvm -y --no-progress
-                if errorlevel 1 if not errorlevel 3010 exit /b 1
-              )
-              choco install winfsp -y --no-progress
-              if errorlevel 1 if not errorlevel 3010 exit /b 1
-              echo ##vso[task.setvariable variable=LIBCLANG_PATH]C:\Program Files\LLVM\bin
-              exit /b 0
-            displayName: 安装 WinFsp 与 LLVM（windows）
+                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { throw "安装 LLVM 失败（exit $LASTEXITCODE）" }
+              }
+              if (-not (Test-Path $clang)) { throw "仍然找不到 $clang" }
+              Write-Host "##vso[task.setvariable variable=LIBCLANG_PATH]C:\Program Files\LLVM\bin"
+            displayName: 准备 LLVM / libclang（windows）
             condition: eq(variables['Agent.OS'], 'Windows_NT')
           # Windows agent 上 bash 是 Git Bash，build.sh 靠 uname 识别 MINGW
           - bash: bash scripts/build.sh
             displayName: 打包 ($(target))
+          # 失败时也上传：产物目录里有 rfs-mounter-build.log（完整编译输出）
           - task: PublishPipelineArtifact@1
             displayName: 上传产物
+            condition: succeededOrFailed()
             inputs:
               targetPath: dist/$(target)
               artifact: rfs-$(target)

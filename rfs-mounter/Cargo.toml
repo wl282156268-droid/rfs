@@ -23,12 +23,13 @@ lru = { workspace = true }
 fuser = { version = "0.14", default-features = false, features = ["abi-7-28"] }
 
 # ---------------------------------------------------------------------------
-# Windows：用 WinFsp 挂载（需要先安装 WinFsp：https://winfsp.dev ，构建机还需要 LLVM/clang）。
-# ⚠️ 下面两个版本号没有实际编译验证过。windows 的版本必须和 winfsp 依赖的完全一致，
-#    用 `cargo tree -i windows` 查看后修改。
+# Windows：用 WinFsp 挂载。接口按 winfsp 0.12.6 的真实源码核对过（见 src/winfs.rs 开头）。
+#  - 不需要 `windows` crate：winfsp-sys 里的 FILE_ACCESS_RIGHTS 等类型就是 u32。
+#  - 默认模式下 winfsp-rs 自带导入库，构建机不需要安装 WinFsp；但构建需要 LLVM（libclang，bindgen 用）。
+#  - 运行时需要本机装有 WinFsp，并且 winfsp-x64.dll 要在 exe 旁边（scripts/build.sh 会放进产物目录）。
+#  - 下限写 0.12.6：我核对接口用的就是这个版本；0.13 起的签名没核对过，所以上限仍是 <0.13。
 [target.'cfg(windows)'.dependencies]
-winfsp = "0.12"
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
+winfsp = "0.12.6"
 
 [target.'cfg(windows)'.build-dependencies]
-winfsp = { version = "0.12", features = ["delayload"] }
+winfsp = { version = "0.12.6", features = ["delayload"] }
