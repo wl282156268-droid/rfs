@@ -2,10 +2,10 @@
 //! Linux 的 FUSE 后端（fusefs.rs）和 Windows 的 WinFsp 后端（winfs.rs）都建立在它之上。
 #![allow(dead_code)]
 
-use crate::cache::{join, Cache, BLOCK};
+use crate::cache::{join, parent_of, Cache, BLOCK};
 use crate::net::{Net, NetErr};
 use lru::LruCache;
-use rfs_proto::{Code, Entry, Op, Reply};
+use rfs_proto::{Code, Entry, Op, Reply, SetTime};
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -200,8 +200,8 @@ impl Core {
             Ok(Reply::Done { entry, .. }) => Ok(entry),
             Ok(Reply::Conflict { current_mtime_ns }) => {
                 warn!(
-                    "write rejected: the file was changed on your computer (version {current_mtime_ns}); \
-                     the rejected data is kept on the provider side in its conflicts folder"
+                    "change rejected: the file was changed on your computer (version {current_mtime_ns}); \
+                     rejected write data is kept on the provider side in its conflicts folder"
                 );
                 Err(FsErr::Stale)
             }
@@ -398,6 +398,73 @@ impl Core {
         c.put_attr(path, e.clone());
         c.set_version(path, e.mtime_ns);
         Ok(e)
+    }
+
+    /// chmod。权限位不改变修改时间，所以**不动基准版本**：
+    /// 如果你在本地改过这个文件（本地修改时间已经不是基准版本），之后的写入照样会被发现是冲突。
+    pub async fn set_mode(&self, path: &str, mode: u32) -> Result<Entry, FsErr> {
+        let p = path.to_string();
+        let e = self
+            .mutate_entry(move |seq| Op::SetMode { path: p, mode, seq })
+            .await?
+            .ok_or(FsErr::Io)?;
+        let mut c = self.cache.lock().unwrap();
+        c.put_attr(path, e.clone());
+        c.drop_dir(&parent_of(path)); // 目录列表里的权限位也过期了
+        Ok(e)
+    }
+
+    /// 改时间戳。修改时间同时是冲突检测的“版本号”，所以：
+    /// - 要改修改时间时，带上基准版本让本地端检查（你在本地改过就拒绝，报 ESTALE）；
+    /// - 改成功后把基准版本更新成新的修改时间，否则下一次写入会被误判为冲突；
+    /// - 只改访问时间不影响版本，基准版本不动。
+    pub async fn set_times(&self, path: &str, atime: SetTime, mtime: SetTime) -> Result<Entry, FsErr> {
+        let sets_mtime = !matches!(mtime, SetTime::Omit);
+        let base = if sets_mtime { self.cache.lock().unwrap().version(path) } else { None };
+        let p = path.to_string();
+        let r = self
+            .mutate_entry(move |seq| Op::SetTimes { path: p, atime, mtime, base_mtime_ns: base, seq })
+            .await;
+        match r {
+            Ok(Some(e)) => {
+                let mut c = self.cache.lock().unwrap();
+                // 修改时间变了，put_attr 会让已缓存的内容块作废（内容没变，但读路径靠修改时间核对版本）
+                c.put_attr(path, e.clone());
+                if sets_mtime && !e.is_dir {
+                    c.set_version(path, e.mtime_ns);
+                }
+                c.drop_dir(&parent_of(path));
+                Ok(e)
+            }
+            Ok(None) => Err(FsErr::Io),
+            Err(en) => {
+                if en == FsErr::Stale {
+                    self.cache.lock().unwrap().drop_attr(path);
+                }
+                Err(en)
+            }
+        }
+    }
+
+    /// 创建符号链接 `parent/name -> target`。
+    pub async fn symlink(&self, parent: &str, name: &str, target: &str) -> Result<(u64, Entry), FsErr> {
+        let path = join(parent, name);
+        let (p, t) = (path.clone(), target.to_string());
+        let e = self
+            .mutate_entry(move |seq| Op::Symlink { path: p, target: t, seq })
+            .await?
+            .ok_or(FsErr::Io)?;
+        {
+            let mut c = self.cache.lock().unwrap();
+            c.drop_dir(parent);
+            c.put_attr(&path, e.clone());
+        }
+        Ok((self.ino_for(&path), e))
+    }
+
+    /// 读符号链接的目标。目标在属性里（走属性缓存），不需要额外的请求。
+    pub async fn readlink(&self, path: &str) -> Result<String, FsErr> {
+        self.stat(path).await?.link_target.ok_or(FsErr::Invalid)
     }
 
     pub async fn create(&self, parent: &str, name: &str, mode: u32) -> Result<(u64, Entry), FsErr> {

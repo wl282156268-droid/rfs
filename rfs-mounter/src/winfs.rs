@@ -14,9 +14,11 @@
 //! 升级 winfsp 大版本（0.13 起）时，trait 签名可能再变，请对照 docs.rs 重新核对。
 
 use crate::fscore::{Core, FsErr};
-use crate::winutil::{alloc_size, filetime_from_ns, split_path, to_rfs_path, wild_match};
+use crate::winutil::{
+    alloc_size, filetime_from_ns, split_path, to_rfs_path, unix_ns_from_filetime, wild_match,
+};
 use anyhow::anyhow;
-use rfs_proto::Entry;
+use rfs_proto::{Entry, SetTime};
 use std::ffi::{c_void, OsStr};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -110,8 +112,14 @@ impl RfsContext {
         self.rt.block_on(f)
     }
 
+    /// Windows 服务端看不到符号链接（把它当作不存在）：Windows 没有可以直接对应的语义，
+    /// 硬把它显示成普通文件会让大小和内容对不上。
     fn stat(&self, path: &str) -> FspResult<Entry> {
-        self.run(self.core.stat(path)).map_err(nt)
+        let e = self.run(self.core.stat(path)).map_err(nt)?;
+        if e.is_symlink() {
+            return Err(status(STATUS_OBJECT_NAME_NOT_FOUND));
+        }
+        Ok(e)
     }
 
     fn info_for(&self, path: &str, out: &mut FileInfo) -> FspResult<()> {
@@ -204,18 +212,27 @@ impl FileSystemContext for RfsContext {
         self.info_for(&context.path(), file_info)
     }
 
-    // 时间、属性我们不支持修改：原样返回当前值（不报错，免得程序以为失败）。
+    // 支持改访问时间和修改时间（WinFsp 传 0 表示不改）；属性、创建时间忽略，不报错。
     fn set_basic_info(
         &self,
         context: &RfsFile,
         _file_attributes: u32,
         _creation_time: u64,
-        _last_access_time: u64,
-        _last_write_time: u64,
+        last_access_time: u64,
+        last_write_time: u64,
         _last_change_time: u64,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        self.info_for(&context.path(), file_info)
+        let to_set = |ft: u64| match unix_ns_from_filetime(ft) {
+            Some(ns) => SetTime::At(ns),
+            None => SetTime::Omit,
+        };
+        let (atime, mtime) = (to_set(last_access_time), to_set(last_write_time));
+        let path = context.path();
+        if !matches!(atime, SetTime::Omit) || !matches!(mtime, SetTime::Omit) {
+            self.run(self.core.set_times(&path, atime, mtime)).map_err(nt)?;
+        }
+        self.info_for(&path, file_info)
     }
 
     fn set_file_size(
@@ -391,6 +408,9 @@ impl FileSystemContext for RfsContext {
                 add("..", &up, self.core.ino_for(&parent))?;
             }
             for (name, e) in entries.iter() {
+                if e.is_symlink() {
+                    continue; // 见 stat() 的说明
+                }
                 let child = if path == "/" { format!("/{name}") } else { format!("{path}/{name}") };
                 add(name.as_str(), e, self.core.ino_for(&child))?;
             }

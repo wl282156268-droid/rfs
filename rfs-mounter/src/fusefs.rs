@@ -10,8 +10,9 @@ use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
-use rfs_proto::Entry;
+use rfs_proto::{Entry, SetTime};
 use std::ffi::OsStr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
@@ -31,6 +32,28 @@ fn errno(e: FsErr) -> i32 {
     }
 }
 
+fn file_type(e: &Entry) -> FileType {
+    if e.is_symlink() {
+        FileType::Symlink
+    } else if e.is_dir {
+        FileType::Directory
+    } else {
+        FileType::RegularFile
+    }
+}
+
+/// 内核给的时间 → 协议里的取法。`Now` 交给本地端取，避免服务器和你的电脑时钟不一致。
+fn to_set_time(t: Option<TimeOrNow>) -> SetTime {
+    match t {
+        None => SetTime::Omit,
+        Some(TimeOrNow::Now) => SetTime::Now,
+        Some(TimeOrNow::SpecificTime(st)) => SetTime::At(match st.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i64,
+            Err(e) => -(e.duration().as_nanos() as i64),
+        }),
+    }
+}
+
 fn to_attr(ino: u64, e: &Entry, uid: u32, gid: u32) -> FileAttr {
     let t = UNIX_EPOCH + Duration::from_nanos(e.mtime_ns.max(0) as u64);
     FileAttr {
@@ -41,8 +64,8 @@ fn to_attr(ino: u64, e: &Entry, uid: u32, gid: u32) -> FileAttr {
         mtime: t,
         ctime: t,
         crtime: t,
-        kind: if e.is_dir { FileType::Directory } else { FileType::RegularFile },
-        perm: (e.mode & 0o7777) as u16,
+        kind: file_type(e),
+        perm: if e.is_symlink() { 0o777 } else { (e.mode & 0o7777) as u16 },
         nlink: if e.is_dir { 2 } else { 1 },
         uid,
         gid,
@@ -117,12 +140,12 @@ impl Filesystem for RfsFs {
         &mut self,
         req: &Request<'_>,
         ino: u64,
-        _mode: Option<u32>,
+        mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
         _fh: Option<u64>,
         _crtime: Option<SystemTime>,
@@ -131,20 +154,79 @@ impl Filesystem for RfsFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        // 目前只支持截断（O_TRUNC、truncate）。改权限、改时间戳先忽略，返回当前属性。
+        // 支持：截断、chmod、改访问/修改时间。chown（uid/gid）忽略：所有文件在这里都显示为访问者所有。
+        // 顺序：先截断，再改权限，最后改时间——这样 `cp -p` / `tar` 设好的修改时间不会被截断冲掉。
         let core = self.core.clone();
         let (uid, gid) = (req.uid(), req.gid());
+        let (atime, mtime) = (to_set_time(atime), to_set_time(mtime));
         self.rt.spawn(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
             };
-            let res = match size {
-                Some(len) => core.set_len(&path, len).await,
-                None => core.stat(&path).await,
+            let mut entry: Option<Entry> = None;
+            if let Some(len) = size {
+                match core.set_len(&path, len).await {
+                    Ok(e) => entry = Some(e),
+                    Err(en) => return reply.error(errno(en)),
+                }
+            }
+            if let Some(m) = mode {
+                match core.set_mode(&path, m & 0o7777).await {
+                    Ok(e) => entry = Some(e),
+                    Err(en) => return reply.error(errno(en)),
+                }
+            }
+            if !matches!(atime, SetTime::Omit) || !matches!(mtime, SetTime::Omit) {
+                match core.set_times(&path, atime, mtime).await {
+                    Ok(e) => entry = Some(e),
+                    Err(en) => return reply.error(errno(en)),
+                }
+            }
+            let e = match entry {
+                Some(e) => e,
+                None => match core.stat(&path).await {
+                    Ok(e) => e,
+                    Err(en) => return reply.error(errno(en)),
+                },
             };
-            match res {
-                Ok(e) => reply.attr(&TTL, &to_attr(ino, &e, uid, gid)),
+            reply.attr(&TTL, &to_attr(ino, &e, uid, gid));
+        });
+    }
+
+    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        let core = self.core.clone();
+        self.rt.spawn(async move {
+            let Some(path) = core.path_of(ino) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match core.readlink(&path).await {
+                Ok(target) => reply.data(target.as_bytes()),
+                Err(en) => reply.error(errno(en)),
+            }
+        });
+    }
+
+    fn symlink(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let core = self.core.clone();
+        let (uid, gid) = (req.uid(), req.gid());
+        let name = link_name.to_string_lossy().into_owned();
+        let target = target.to_string_lossy().into_owned();
+        self.rt.spawn(async move {
+            let Some(pp) = core.path_of(parent) else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            match core.symlink(&pp, &name, &target).await {
+                Ok((ino, e)) => reply.entry(&TTL, &to_attr(ino, &e, uid, gid), 0),
                 Err(en) => reply.error(errno(en)),
             }
         });
@@ -285,7 +367,7 @@ impl Filesystem for RfsFs {
                         (parent_ino, FileType::Directory, "..".to_string()),
                     ];
                     for (name, e) in entries.iter() {
-                        let kind = if e.is_dir { FileType::Directory } else { FileType::RegularFile };
+                        let kind = file_type(e);
                         items.push((core.ino_for(&join(&path, name)), kind, name.clone()));
                     }
                     for (i, (cino, kind, name)) in

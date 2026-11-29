@@ -5,7 +5,7 @@
 use anyhow::{anyhow, Result};
 use rfs_proto::{
     check_mount_name, read_frame, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
-    BYE_CODE, MAX_READ, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
+    SetTime, BYE_CODE, MAX_READ, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -16,7 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 // ------------------------------------------------------------------ 错误
@@ -87,6 +87,18 @@ fn entry_from(md: &std::fs::Metadata) -> Entry {
         mtime_ns: mtime_ns(md),
         is_dir: md.is_dir(),
         mode: mode_of(md),
+        link_target: None,
+    }
+}
+
+/// 符号链接自身的属性（不跟随）。大小是目标字符串的字节数，权限位按惯例报 0o777。
+fn entry_from_link(md: &std::fs::Metadata, target: String) -> Entry {
+    Entry {
+        size: md.len(),
+        mtime_ns: mtime_ns(md),
+        is_dir: false,
+        mode: 0o777,
+        link_target: Some(target),
     }
 }
 
@@ -109,6 +121,75 @@ fn create_file(p: &Path, mode: u32) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_file(p: &Path, _mode: u32) -> std::io::Result<()> {
     OpenOptions::new().write(true).create(true).open(p).map(|_| ())
+}
+
+/// chmod：只取低 9 位。setuid / setgid / sticky 一律丢弃：
+/// 服务器上的程序不应该能在你的电脑上造出可提权的文件。非 Unix 没有权限位，接受并忽略。
+#[cfg(unix)]
+fn set_mode_bits(p: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode & 0o777))
+}
+
+#[cfg(not(unix))]
+fn set_mode_bits(_p: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn to_system_time(t: SetTime) -> Option<SystemTime> {
+    match t {
+        SetTime::Omit => None,
+        SetTime::Now => Some(SystemTime::now()),
+        SetTime::At(ns) if ns >= 0 => Some(UNIX_EPOCH + Duration::from_nanos(ns as u64)),
+        SetTime::At(ns) => Some(UNIX_EPOCH - Duration::from_nanos(ns.unsigned_abs())),
+    }
+}
+
+/// 改访问时间 / 修改时间。Unix 上文件和目录都行；Windows 上只改文件（目录接受并忽略）。
+fn apply_times(p: &Path, is_dir: bool, atime: SetTime, mtime: SetTime) -> std::io::Result<()> {
+    let mut times = std::fs::FileTimes::new();
+    let mut any = false;
+    if let Some(t) = to_system_time(atime) {
+        times = times.set_accessed(t);
+        any = true;
+    }
+    if let Some(t) = to_system_time(mtime) {
+        times = times.set_modified(t);
+        any = true;
+    }
+    if !any {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let _ = is_dir;
+        File::open(p)?.set_times(times)
+    }
+    #[cfg(not(unix))]
+    {
+        if is_dir {
+            return Ok(());
+        }
+        OpenOptions::new().write(true).open(p)?.set_times(times)
+    }
+}
+
+/// 创建符号链接。已经存在同样的链接（同一个目标）就当作成功，所以重放是安全的。
+#[cfg(unix)]
+fn make_symlink(target: &str, p: &Path) -> std::io::Result<()> {
+    match std::os::unix::fs::symlink(target, p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::read_link(p) {
+            Ok(t) if t.as_os_str() == std::ffi::OsStr::new(target) => Ok(()),
+            _ => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn make_symlink(_target: &str, _p: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks are not supported here"))
 }
 
 /// 文件在 offset 处的内容是否已经等于 data。
@@ -318,6 +399,98 @@ impl Provider {
         Ok(parent.join(name))
     }
 
+    // ---- 符号链接与“不跟随”的属性 ----
+
+    /// 符号链接的目标按字面解析后，是否仍然在导出目录之内。
+    /// `link_parent`：链接所在的目录，必须是已经规范化、位于导出目录之内的路径。
+    /// `strict`（创建时用）：只允许开头的 `..`，之后不能再出现 `..`。
+    /// 否则可以先造一个指向根目录的链接 `a/up -> ..`，再造 `s -> a/up/..`，字面上没越界，实际绕出了导出目录，
+    /// 被你电脑上跟随链接的程序带到目录之外。显示已有链接时 `strict = false`：字面解析不越界就行。
+    fn link_target_inside(&self, link_parent: &Path, target: &Path, strict: bool) -> bool {
+        if target.is_absolute() || target.has_root() {
+            return false;
+        }
+        let mut depth: i64 = match link_parent.strip_prefix(&self.root) {
+            Ok(rel) => rel.components().count() as i64,
+            Err(_) => return false,
+        };
+        let mut seen_normal = false;
+        for c in target.components() {
+            match c {
+                Component::Normal(_) => {
+                    depth += 1;
+                    seen_normal = true;
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if strict && seen_normal {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// 创建符号链接前检查目标。
+    fn validate_link_target(&self, link_parent: &Path, target: &str) -> R<()> {
+        if target.is_empty() || target.len() > 4096 || target.contains('\0') {
+            return Err(Fail::new(Code::Invalid, "bad symlink target"));
+        }
+        let t = Path::new(target);
+        if t.is_absolute() || t.has_root() {
+            return Err(Fail::new(Code::Denied, "absolute symlink targets are not allowed"));
+        }
+        if !self.link_target_inside(link_parent, t, true) {
+            return Err(Fail::new(
+                Code::Denied,
+                "symlink target must stay inside the export root (only leading `..` is allowed)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 指向“这一项本身”的路径；导出根目录本身也算（`safe_leaf` 会拒绝根目录）。
+    fn leaf_or_root(&self, rel: &str) -> R<PathBuf> {
+        let joined = self.join_checked(rel)?;
+        if joined == self.root {
+            return Ok(self.root.clone());
+        }
+        self.safe_leaf(rel)
+    }
+
+    /// 不跟随符号链接的属性。目标越界的符号链接当作不存在（隐藏）。
+    /// 绝对路径的链接只要实际解析后还在导出目录里，也照常显示（与之前的行为一致）。
+    fn entry_nofollow(&self, p: &Path) -> R<Entry> {
+        let md = std::fs::symlink_metadata(p)?;
+        if md.file_type().is_symlink() {
+            let target = std::fs::read_link(p)?;
+            let parent = p
+                .parent()
+                .ok_or_else(|| Fail::new(Code::Invalid, "bad path"))?;
+            let inside = self.link_target_inside(parent, &target, false)
+                || (target.is_absolute()
+                    && std::fs::canonicalize(p)
+                        .map(|t| t.starts_with(&self.root))
+                        .unwrap_or(false));
+            if !inside {
+                return Err(Fail::new(Code::NotFound, "no such file"));
+            }
+            return Ok(entry_from_link(&md, target.to_string_lossy().into_owned()));
+        }
+        Ok(entry_from(&md))
+    }
+
+    fn lstat_entry(&self, rel: &str) -> R<Entry> {
+        let p = self.leaf_or_root(rel)?;
+        self.entry_nofollow(&p)
+    }
+
     // ---- 只读操作（可并发，持读锁）----
 
     fn handle_read(&self, op: Op) -> Reply {
@@ -329,25 +502,16 @@ impl Provider {
 
     fn read_inner(&self, op: Op) -> R<Reply> {
         match op {
-            Op::Stat { path } => Ok(Reply::Stat(entry_of(&self.safe(&path)?)?)),
+            Op::Stat { path } => Ok(Reply::Stat(self.lstat_entry(&path)?)),
             Op::ListDir { path } => {
                 let dir = self.safe(&path)?;
                 let mut out = BTreeMap::new();
-                for ent in std::fs::read_dir(dir)? {
+                for ent in std::fs::read_dir(&dir)? {
                     let ent = ent?;
-                    let p = ent.path();
-                    if ent.file_type()?.is_symlink() {
-                        // 指向导出目录之外的符号链接直接隐藏
-                        match std::fs::canonicalize(&p) {
-                            Ok(t) if t.starts_with(&self.root) => {}
-                            _ => continue,
-                        }
+                    // 符号链接按链接本身列出；目标越界的、读不出属性的直接隐藏
+                    if let Ok(e) = self.entry_nofollow(&ent.path()) {
+                        out.insert(ent.file_name().to_string_lossy().into_owned(), e);
                     }
-                    let md = match std::fs::metadata(&p) {
-                        Ok(m) => m,
-                        Err(_) => continue,
-                    };
-                    out.insert(ent.file_name().to_string_lossy().into_owned(), entry_from(&md));
                 }
                 Ok(Reply::Entries(out))
             }
@@ -382,7 +546,7 @@ impl Provider {
 
     /// 序号已处理过：只确认，不再执行。
     fn dup(&self, path: &str) -> R<Reply> {
-        let entry = self.safe(path).ok().and_then(|p| entry_of(&p).ok());
+        let entry = self.lstat_entry(path).ok();
         Ok(Reply::Done { dup: true, entry })
     }
 
@@ -467,7 +631,7 @@ impl Provider {
                     Err(e) => return Err(e.into()),
                 }
                 self.commit(seq);
-                Ok(Reply::Done { dup: false, entry: entry_of(&b).ok() })
+                Ok(Reply::Done { dup: false, entry: self.entry_nofollow(&b).ok() })
             }
             Op::SetLen { path, len, seq } => {
                 if seq <= self.applied_seq {
@@ -502,6 +666,66 @@ impl Provider {
                 drop(f);
                 self.commit(seq);
                 Ok(Reply::Done { dup: false, entry: Some(entry_of(&p)?) })
+            }
+            Op::SetMode { path, mode, seq } => {
+                if seq <= self.applied_seq {
+                    return self.dup(&path);
+                }
+                let p = self.safe_leaf(&path)?;
+                if std::fs::symlink_metadata(&p)?.file_type().is_symlink() {
+                    return Err(Fail::new(Code::Invalid, "cannot change the mode of a symlink"));
+                }
+                set_mode_bits(&p, mode)?;
+                self.commit(seq);
+                Ok(Reply::Done { dup: false, entry: Some(entry_of(&p)?) })
+            }
+            Op::SetTimes { path, atime, mtime, base_mtime_ns, seq } => {
+                if seq <= self.applied_seq {
+                    return self.dup(&path);
+                }
+                let p = self.leaf_or_root(&path)?;
+                let md = std::fs::symlink_metadata(&p)?;
+                if md.file_type().is_symlink() {
+                    return Err(Fail::new(Code::Invalid, "cannot change the times of a symlink"));
+                }
+                let cur = mtime_ns(&md);
+                if !matches!(mtime, SetTime::Omit) {
+                    if let Some(base) = base_mtime_ns {
+                        if cur != base {
+                            // 版本对不上。先看是不是“其实早就设好了，只是序号没来得及保存”：
+                            if let SetTime::At(want) = mtime {
+                                if cur == want {
+                                    self.commit(seq);
+                                    return Ok(Reply::Done { dup: true, entry: Some(entry_of(&p)?) });
+                                }
+                            }
+                            // 否则就是你在本地改过这个文件：不动它
+                            return Ok(Reply::Conflict { current_mtime_ns: cur });
+                        }
+                    }
+                }
+                apply_times(&p, md.is_dir(), atime, mtime)?;
+                self.commit(seq);
+                Ok(Reply::Done { dup: false, entry: Some(entry_of(&p)?) })
+            }
+            Op::Symlink { path, target, seq } => {
+                if seq <= self.applied_seq {
+                    return self.dup(&path);
+                }
+                if cfg!(not(unix)) {
+                    return Err(Fail::new(
+                        Code::Invalid,
+                        "creating symlinks is not supported on this platform",
+                    ));
+                }
+                let p = self.safe_leaf(&path)?;
+                let parent = p
+                    .parent()
+                    .ok_or_else(|| Fail::new(Code::Invalid, "bad path"))?;
+                self.validate_link_target(parent, &target)?;
+                make_symlink(&target, &p)?;
+                self.commit(seq);
+                Ok(Reply::Done { dup: false, entry: Some(self.entry_nofollow(&p)?) })
             }
             _ => Err(Fail::new(Code::Invalid, "not a modifying op")),
         }
@@ -818,6 +1042,147 @@ mod tests {
         std::fs::write(outside.join("secret.txt"), "x").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
         assert!(p.safe("/link/secret.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_strips_special_bits_and_is_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut p, root, _s) = setup();
+        p.handle_mut(Op::Create { path: "/f.sh".into(), mode: 0o644, seq: 1 });
+        let r = p.handle_mut(Op::SetMode { path: "/f.sh".into(), mode: 0o4755, seq: 2 });
+        let Reply::Done { dup: false, entry: Some(e) } = r else { panic!("{r:?}") };
+        assert_eq!(e.mode & 0o7777, 0o755, "setuid 位必须被丢弃");
+        let disk = |root: &PathBuf| {
+            std::fs::metadata(root.join("f.sh")).unwrap().permissions().mode() & 0o7777
+        };
+        assert_eq!(disk(&root), 0o755);
+        // 重放同一个序号：只确认，不重做
+        std::fs::set_permissions(root.join("f.sh"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let r = p.handle_mut(Op::SetMode { path: "/f.sh".into(), mode: 0o755, seq: 2 });
+        assert!(matches!(r, Reply::Done { dup: true, .. }));
+        assert_eq!(disk(&root), 0o600);
+        // 不能改导出根目录的权限
+        let r = p.handle_mut(Op::SetMode { path: "/".into(), mode: 0o000, seq: 3 });
+        assert!(matches!(r, Reply::Failed { .. }));
+    }
+
+    #[test]
+    fn set_times_sets_mtime_checks_base_and_recognises_already_applied() {
+        let (mut p, root, _s) = setup();
+        p.handle_mut(Op::Create { path: "/t.txt".into(), mode: 0o644, seq: 1 });
+        let base = mtime_ns(&std::fs::metadata(root.join("t.txt")).unwrap());
+        let want: i64 = 1_000_000_000_000_000_000; // 整秒，避免文件系统时间精度的影响
+        let set = |mtime: SetTime, seq: u64| Op::SetTimes {
+            path: "/t.txt".into(),
+            atime: SetTime::Omit,
+            mtime,
+            base_mtime_ns: Some(base),
+            seq,
+        };
+        let r = p.handle_mut(set(SetTime::At(want), 2));
+        let Reply::Done { dup: false, entry: Some(e) } = r else { panic!("{r:?}") };
+        assert_eq!(e.mtime_ns, want);
+        // 版本对不上（你在本地改过）：拒绝，文件原样
+        let r = p.handle_mut(set(SetTime::At(want + 1_000_000_000), 3));
+        assert!(matches!(r, Reply::Conflict { .. }), "{r:?}");
+        assert_eq!(mtime_ns(&std::fs::metadata(root.join("t.txt")).unwrap()), want);
+        // “其实早就设好了，只是序号没来得及保存”：当作已完成
+        let r = p.handle_mut(set(SetTime::At(want), 4));
+        assert!(matches!(r, Reply::Done { dup: true, .. }), "{r:?}");
+        // 只改访问时间不检查版本、也不改修改时间
+        let r = p.handle_mut(Op::SetTimes {
+            path: "/t.txt".into(),
+            atime: SetTime::At(want - 1_000_000_000),
+            mtime: SetTime::Omit,
+            base_mtime_ns: Some(base),
+            seq: 5,
+        });
+        let Reply::Done { entry: Some(e), .. } = r else { panic!("{r:?}") };
+        assert_eq!(e.mtime_ns, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_times_works_on_directories() {
+        let (mut p, root, _s) = setup();
+        p.handle_mut(Op::Mkdir { path: "/d".into(), mode: 0o755, seq: 1 });
+        let want: i64 = 1_000_000_000_000_000_000;
+        let r = p.handle_mut(Op::SetTimes {
+            path: "/d".into(),
+            atime: SetTime::At(want),
+            mtime: SetTime::At(want),
+            base_mtime_ns: None,
+            seq: 2,
+        });
+        assert!(matches!(r, Reply::Done { dup: false, .. }), "{r:?}");
+        assert_eq!(mtime_ns(&std::fs::metadata(root.join("d")).unwrap()), want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_create_stat_list_and_rules() {
+        let (mut p, root, _s) = setup();
+        p.handle_mut(Op::Create { path: "/real.txt".into(), mode: 0o644, seq: 1 });
+        p.handle_mut(Op::Mkdir { path: "/d".into(), mode: 0o755, seq: 2 });
+        let mut seq = 10;
+        // 允许：同目录、向下、开头的 ..
+        for (path, target) in [("/l1", "real.txt"), ("/d/l2", "../real.txt"), ("/l4", "d")] {
+            seq += 1;
+            let r = p.handle_mut(Op::Symlink { path: path.into(), target: target.into(), seq });
+            let Reply::Done { entry: Some(e), .. } = r else { panic!("{path}: {r:?}") };
+            assert_eq!(e.link_target.as_deref(), Some(target));
+            assert_eq!(e.size, target.len() as u64);
+            assert!(!e.is_dir);
+        }
+        // 拒绝：绝对路径、越界、先进入再 ..、空目标
+        for (path, target) in [
+            ("/b1", "/etc/passwd"),
+            ("/b2", "../x"),
+            ("/b3", "d/../real.txt"),
+            ("/d/b4", "../../x"),
+            ("/b5", ""),
+        ] {
+            seq += 1;
+            let r = p.handle_mut(Op::Symlink { path: path.into(), target: target.into(), seq });
+            assert!(matches!(r, Reply::Failed { .. }), "{path} -> {target:?} 应被拒绝: {r:?}");
+            assert!(std::fs::symlink_metadata(root.join(path.trim_start_matches('/'))).is_err());
+        }
+        // Stat 不跟随链接
+        let Reply::Stat(e) = p.handle_read(Op::Stat { path: "/l1".into() }) else { panic!() };
+        assert_eq!(e.link_target.as_deref(), Some("real.txt"));
+        // 列目录：链接按链接列出
+        let Reply::Entries(m) = p.handle_read(Op::ListDir { path: "/".into() }) else { panic!() };
+        assert!(m["l1"].is_symlink() && m["l4"].is_symlink() && !m["real.txt"].is_symlink());
+        // 同一个序号重放：只确认；同名同目标再建一次：幂等；同名不同目标：已存在
+        let r = p.handle_mut(Op::Symlink { path: "/l1".into(), target: "real.txt".into(), seq: 11 });
+        assert!(matches!(r, Reply::Done { dup: true, .. }));
+        let r = p.handle_mut(Op::Symlink { path: "/l1".into(), target: "real.txt".into(), seq: 90 });
+        assert!(matches!(r, Reply::Done { dup: false, .. }), "{r:?}");
+        let r = p.handle_mut(Op::Symlink { path: "/l1".into(), target: "d".into(), seq: 91 });
+        assert!(matches!(r, Reply::Failed { code: Code::Exists, .. }), "{r:?}");
+        // 删除链接只删链接本身
+        let r = p.handle_mut(Op::Unlink { path: "/l1".into(), seq: 92 });
+        assert!(matches!(r, Reply::Done { .. }));
+        assert!(root.join("real.txt").exists());
+        assert!(std::fs::symlink_metadata(root.join("l1")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaping_local_symlinks_are_hidden_but_inside_ones_are_shown() {
+        let (p, root, _s) = setup();
+        let outside = tmp("outside2");
+        std::os::unix::fs::symlink(&outside, root.join("evil")).unwrap();
+        std::os::unix::fs::symlink("../../etc", root.join("evil2")).unwrap();
+        std::os::unix::fs::symlink("inside", root.join("ok")).unwrap(); // 悬空，但在目录内
+        let Reply::Entries(m) = p.handle_read(Op::ListDir { path: "/".into() }) else { panic!() };
+        assert!(!m.contains_key("evil") && !m.contains_key("evil2"));
+        assert!(m.contains_key("ok"));
+        for n in ["/evil", "/evil2"] {
+            let r = p.handle_read(Op::Stat { path: n.into() });
+            assert!(matches!(r, Reply::Failed { code: Code::NotFound, .. }), "{n}: {r:?}");
+        }
     }
 
     #[test]

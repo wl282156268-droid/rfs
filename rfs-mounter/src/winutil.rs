@@ -57,6 +57,16 @@ pub fn filetime_from_ns(ns: i64) -> u64 {
     (ns.max(0) as u64) / 100 + 116_444_736_000_000_000
 }
 
+/// Windows FILETIME → Unix 纳秒。WinFsp 用 0（以及全 1）表示“这个时间不要改”，返回 `None`；
+/// 早于 1970 年的时间也当作“不改”（协议用 Unix 纳秒，这里不去处理更早的时间）。
+pub fn unix_ns_from_filetime(ft: u64) -> Option<i64> {
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    if ft == 0 || ft == u64::MAX || ft < EPOCH_DIFF {
+        return None;
+    }
+    Some(((ft - EPOCH_DIFF) as i64).saturating_mul(100))
+}
+
 /// 分配大小：按 4KB 向上取整。
 pub fn alloc_size(size: u64) -> u64 {
     (size + 4095) & !4095
@@ -91,6 +101,14 @@ mod tests {
     fn times_and_sizes() {
         assert_eq!(filetime_from_ns(0), 116_444_736_000_000_000);
         assert_eq!(filetime_from_ns(1_000_000_000), 116_444_736_000_000_000 + 10_000_000);
+        assert_eq!(unix_ns_from_filetime(0), None);
+        assert_eq!(unix_ns_from_filetime(u64::MAX), None);
+        assert_eq!(unix_ns_from_filetime(1), None);
+        assert_eq!(unix_ns_from_filetime(116_444_736_000_000_000), Some(0));
+        assert_eq!(
+            unix_ns_from_filetime(116_444_736_000_000_000 + 10_000_000),
+            Some(1_000_000_000)
+        );
         assert_eq!(alloc_size(0), 0);
         assert_eq!(alloc_size(1), 4096);
         assert_eq!(alloc_size(4096), 4096);
