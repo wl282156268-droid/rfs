@@ -8,7 +8,7 @@
 //! 按 Ctrl-C（Windows 上还包括关闭窗口、注销、关机）：先锁住所有用户的访问并清空缓存，再逐个卸载。
 
 mod cache;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod exec;
 mod fscore;
 #[cfg(target_os = "linux")]
@@ -458,7 +458,19 @@ async fn main() -> Result<()> {
     // 固定单槽：挂载已经在上面做好，卸载由这里负责（Hub 不持有挂载句柄）
     let hub = Arc::new(Hub::fixed(Arc::new(hub::Slot::new("windows", net, core, None))));
 
+    // 命令转发：失败只警告（文件挂载不受影响，只是没法把命令交给本地电脑）
+    let exec_srv = match exec::start(hub.clone(), mountpoint.clone()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn!("命令转发没有启动：{e:#}");
+            None
+        }
+    };
+
     let res = serve(hub.clone(), bind).await;
+    if let Some(s) = exec_srv {
+        s.stop();
+    }
     hub.lock_all().await;
     tokio::task::block_in_place(|| mounted.unmount());
     info!("unmounted, cache wiped");

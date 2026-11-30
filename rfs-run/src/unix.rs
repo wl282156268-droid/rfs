@@ -1,16 +1,12 @@
 //! rfs-run 的实现（Unix）。
 
+use crate::common::{self, SetupArgs};
 use anyhow::{anyhow, Result};
-use rfs_proto::{
-    read_frame, write_frame, ExecIn, ExecOut, ExecSignal, ShimRequest, EXEC_CHUNK, EXEC_ENV_DEFAULT,
-    PROTO_VERSION,
-};
+use rfs_proto::{ExecIn, ExecSignal};
 use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
@@ -167,31 +163,6 @@ fn find_socket() -> Option<PathBuf> {
     socket_candidates().into_iter().find(|p| socket_trusted(p))
 }
 
-fn collect_env() -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = Vec::new();
-    for k in EXEC_ENV_DEFAULT {
-        if let Ok(val) = std::env::var(k) {
-            v.push((k.to_string(), val));
-        }
-    }
-    if let Ok(extra) = std::env::var("RFS_RUN_ENV") {
-        for k in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(val) = std::env::var(k) {
-                v.push((k.to_string(), val));
-            }
-        }
-    }
-    // 你在终端里敲命令时，本地命令的输出是管道，工具默认会关掉颜色：这里替你打开
-    if is_tty(1) && std::env::var_os("NO_COLOR").is_none() {
-        for (k, val) in [("CARGO_TERM_COLOR", "always"), ("FORCE_COLOR", "1"), ("CLICOLOR_FORCE", "1")] {
-            if !v.iter().any(|(kk, _)| kk == k) {
-                v.push((k.to_string(), val.to_string()));
-            }
-        }
-    }
-    v
-}
-
 /// 返回 `Ok(Some(退出码))`：命令已在本地执行完；`Ok(None)`：不走本地，请在服务器上照常运行。
 async fn remote(name: &str, args: Vec<String>) -> Result<Option<i32>> {
     let Some(sock_path) = find_socket() else {
@@ -205,123 +176,35 @@ async fn remote(name: &str, args: Vec<String>) -> Result<Option<i32>> {
         Some(c) => c,
         None => return Ok(None),
     };
-    let (mut sr, mut sw) = stream.into_split();
-    let mut argv = vec![name.to_string()];
-    argv.extend(args);
-    let req = ShimRequest { version: PROTO_VERSION, cwd, argv, env: collect_env() };
-    if write_frame(&mut sw, &req).await.is_err() {
-        return Ok(None);
-    }
+    common::session(stream, name, args, cwd, spawn_signals).await
+}
 
-    // 第一条消息一定是 Accepted（已接手）或 Fallback（不走本地）。
-    // 在收到 Accepted 之前不碰 stdin，免得退回服务器时把输入吃掉。
-    let first: ExecOut = match tokio::time::timeout(Duration::from_secs(20), read_frame(&mut sr)).await {
-        Ok(Ok(m)) => m,
-        _ => return Ok(None),
-    };
-    match first {
-        ExecOut::Accepted => {}
-        ExecOut::Fallback(_) => return Ok(None),
-        ExecOut::Error(msg) => {
-            eprintln!("rfs: {msg}");
-            return Ok(Some(1));
-        }
-        _ => return Err(anyhow!("收到意料之外的消息，rfs-run 与 rfs-mounter 的版本可能不一致")),
-    }
-
-    // 所有要发给本地电脑的消息（stdin、信号）汇到一个写任务
-    let (wtx, mut wrx) = mpsc::unbounded_channel::<ExecIn>();
+/// Ctrl-C / kill：转发给本地的命令。连按三次 Ctrl-C 直接放弃等待。
+fn spawn_signals(wtx: mpsc::UnboundedSender<ExecIn>) {
     tokio::spawn(async move {
-        while let Some(m) = wrx.recv().await {
-            if write_frame(&mut sw, &m).await.is_err() {
-                break;
-            }
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        let mut count = 0;
+        loop {
+            let sig = tokio::select! {
+                _ = int.recv() => {
+                    count += 1;
+                    if count >= 3 {
+                        std::process::exit(130);
+                    }
+                    if count == 1 { ExecSignal::Int } else { ExecSignal::Term }
+                }
+                _ = term.recv() => ExecSignal::Term,
+                _ = hup.recv() => ExecSignal::Term,
+            };
+            let _ = wtx.send(ExecIn::Signal(sig));
         }
     });
-
-    // stdin
-    {
-        let wtx = wtx.clone();
-        tokio::spawn(async move {
-            let mut si = tokio::io::stdin();
-            let mut buf = vec![0u8; EXEC_CHUNK];
-            loop {
-                match si.read(&mut buf).await {
-                    Ok(0) | Err(_) => {
-                        let _ = wtx.send(ExecIn::StdinEof);
-                        break;
-                    }
-                    Ok(n) => {
-                        if wtx.send(ExecIn::Stdin(buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    // Ctrl-C / kill：转发给本地的命令。连按三次 Ctrl-C 直接放弃等待。
-    {
-        let wtx = wtx.clone();
-        tokio::spawn(async move {
-            let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-                signal(SignalKind::interrupt()),
-                signal(SignalKind::terminate()),
-                signal(SignalKind::hangup()),
-            ) else {
-                return;
-            };
-            let mut count = 0;
-            loop {
-                let sig = tokio::select! {
-                    _ = int.recv() => {
-                        count += 1;
-                        if count >= 3 {
-                            std::process::exit(130);
-                        }
-                        if count == 1 { ExecSignal::Int } else { ExecSignal::Term }
-                    }
-                    _ = term.recv() => ExecSignal::Term,
-                    _ = hup.recv() => ExecSignal::Term,
-                };
-                let _ = wtx.send(ExecIn::Signal(sig));
-            }
-        });
-    }
-
-    let mut so = tokio::io::stdout();
-    let mut se = tokio::io::stderr();
-    let mut told_stop = false;
-    loop {
-        let m: ExecOut = match read_frame(&mut sr).await {
-            Ok(m) => m,
-            Err(_) => {
-                eprintln!("rfs: 与 rfs-mounter 的连接中断，命令可能没有执行完");
-                return Ok(Some(1));
-            }
-        };
-        match m {
-            ExecOut::Stdout(d) => {
-                let failed = so.write_all(&d).await.is_err() | so.flush().await.is_err();
-                if failed && !told_stop {
-                    // 下游关了（比如 `| head`）：让本地的命令也停下来
-                    told_stop = true;
-                    let _ = wtx.send(ExecIn::Signal(ExecSignal::Int));
-                }
-            }
-            ExecOut::Stderr(d) => {
-                let _ = se.write_all(&d).await;
-                let _ = se.flush().await;
-            }
-            ExecOut::Exit(c) => return Ok(Some(c)),
-            ExecOut::Error(msg) => {
-                eprintln!("rfs: {msg}");
-                return Ok(Some(1));
-            }
-            ExecOut::Accepted | ExecOut::Fallback(_) => {}
-        }
-    }
 }
 
 // ------------------------------------------------------------------ 在服务器上运行真正的命令
@@ -390,54 +273,8 @@ fn home() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("找不到 HOME"))
 }
 
-struct SetupArgs {
-    dir: PathBuf,
-    cmds: Vec<String>,
-    rc: bool,
-}
-
 fn parse_setup(args: &[OsString]) -> Result<SetupArgs> {
-    let mut dir: Option<PathBuf> = None;
-    let mut add: Vec<String> = Vec::new();
-    let mut only: Option<Vec<String>> = None;
-    let mut rc = true;
-    let split = |v: &str| -> Vec<String> {
-        v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
-    };
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let a = a.to_string_lossy().into_owned();
-        let mut value = |it: &mut std::slice::Iter<OsString>| -> Result<String> {
-            it.next()
-                .map(|v| v.to_string_lossy().into_owned())
-                .ok_or_else(|| anyhow!("{a} 后面需要一个值"))
-        };
-        match a.as_str() {
-            "--dir" => dir = Some(PathBuf::from(value(&mut it)?)),
-            "--add" => add.extend(split(&value(&mut it)?)),
-            "--only" => only = Some(split(&value(&mut it)?)),
-            "--no-rc" => rc = false,
-            other => return Err(anyhow!("不认识的参数 {other}\n{USAGE}")),
-        }
-    }
-    let mut cmds: Vec<String> = match only {
-        Some(o) => o,
-        None => DEFAULT_CMDS.iter().map(|s| s.to_string()).collect(),
-    };
-    cmds.extend(add);
-    cmds.sort();
-    cmds.dedup();
-    for c in &cmds {
-        rfs_proto::check_exec_cmd(c).map_err(|e| anyhow!("命令名 {c:?} 不合法：{e}"))?;
-        if c == "rfs-run" {
-            return Err(anyhow!("不能代理 rfs-run 自己"));
-        }
-    }
-    let dir = match dir {
-        Some(d) => d,
-        None => default_dir()?,
-    };
-    Ok(SetupArgs { dir, cmds, rc })
+    common::parse_setup(args, DEFAULT_CMDS, default_dir, USAGE)
 }
 
 fn is_our_link(p: &Path) -> bool {

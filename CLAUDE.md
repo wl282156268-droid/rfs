@@ -26,6 +26,9 @@
 - 能不能在本地执行，只由本地端握手里的 `exec_allow`（`--exec-allow`）决定；服务器端和 `rfs-run` 都不做授权，本地端对每个请求自己再校验（白名单、工作目录、环境变量）。
 - **开启 `--exec-allow` 必须同时有 `--pin`**（本地端启动时检查）。不要放宽这条：没有它，冒充服务器的人就能在用户的电脑上执行命令。
 - `rfs-run` 在“不在挂载目录 / 没开启 / 不在白名单 / socket 不可用”时必须退回服务器上运行真正的命令（`Fallback`），保证没开这个功能时和以前完全一样。收到 `Accepted` 之前不要读 stdin。
+- Windows 服务端也支持：`rfs-run.exe` ↔ `rfs-mounter.exe` 用命名管道（`rfs_proto::exec_pipe_name`），代理是 rfs-run.exe 的同名副本（硬链接），程序按自己的文件名决定身份；
+  `ExecSpec.server_win` 让本地端按 `X:\...` 的写法做路径替换（不区分大小写、反斜杠）。服务器的 PATH 里系统目录在用户目录之前，所以 setup 优先写系统 PATH。
+- `exec.rs`（mounter）里的转发逻辑是平台无关的泛型（`handle` / `run`），只有“监听”部分分 unix socket / 命名管道；`rfs-run` 同理，会话逻辑在 `common.rs`。
 - 不要在 `rfs-run` 里直接丢弃 tokio 运行时（会等阻塞的 stdin 读取线程）；用 `shutdown_background()`。
 
 ## 运行注意

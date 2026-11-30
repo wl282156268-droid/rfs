@@ -184,6 +184,11 @@ impl Hub {
         Ok(slot)
     }
 
+    /// Windows 固定单槽：返回那个唯一的槽位（Linux 上没有，返回 None）。
+    pub fn fixed_slot(&self) -> Option<Arc<Slot>> {
+        self.fixed.clone()
+    }
+
     /// 只查询，不创建：这个名字现在有没有挂载。
     pub async fn existing(&self, name: &str) -> Option<Arc<Slot>> {
         self.slots.lock().await.get(name).cloned()

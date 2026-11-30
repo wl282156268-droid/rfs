@@ -13,9 +13,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// v2：Hello 增加 `mount`（本地端指定的名字），支持一台服务器同时服务多个用户。
 /// v3：`Entry` 增加 `link_target`；新增 `SetMode`（chmod）、`SetTimes`（改时间戳）、`Symlink`（创建符号链接）。
 ///     与旧版本不兼容：服务器端和本地端要一起升级。
+/// v5：`ExecSpec` 增加 `server_win`（服务器是 Windows：挂载路径是 `X:` 这种盘符、用反斜杠、不区分大小写）。
 /// v4：`Hello` 增加 `exec_allow`（本地端允许服务器在本地执行的命令白名单）；新增 `Op::Exec`（在本地电脑上执行命令，
 ///     输出实时回传）以及配套的 `ExecIn` / `ExecOut`；`rfs-run` 与 `rfs-mounter` 之间的 `ShimRequest`。
-pub const PROTO_VERSION: u32 = 4;
+pub const PROTO_VERSION: u32 = 5;
 /// 命令输出每一帧的最大字节数。
 pub const EXEC_CHUNK: usize = 32 * 1024;
 /// 本地端默认放行的环境变量（其余一律丢弃，PATH、LD_PRELOAD、NODE_OPTIONS 这类能改变程序行为的绝不在内）。
@@ -260,6 +261,57 @@ pub struct ExecSpec {
     /// 这个名字在服务器上的挂载路径（如 `/srv/rfs/alice`，不带结尾的 `/`）。
     /// 本地端据此把参数里的服务器路径换成本地路径，并把输出里的本地路径换回服务器路径。
     pub server_prefix: String,
+    /// 服务器是 Windows：`server_prefix` 形如 `X:`，路径用反斜杠，比较时不区分大小写。
+    pub server_win: bool,
+}
+
+/// Windows 服务端：判断 `cwd`（`rfs-run.exe` 报上来的当前目录）是否在挂载点 `mountpoint`（`X:` 或某个目录）之内，
+/// 是的话返回相对挂载点的路径（以 `/` 开头，挂载点本身是 `/`）。盘符和目录名不区分大小写，`/` 和 `\\` 都认。
+pub fn locate_windows(mountpoint: &str, cwd: &str) -> Option<String> {
+    let mp = mountpoint.trim_end_matches(['/', '\\']);
+    if mp.is_empty() {
+        return None;
+    }
+    let cwd = cwd.strip_prefix(r"\\?\").unwrap_or(cwd);
+    if cwd.len() < mp.len() || !cwd.is_char_boundary(mp.len()) {
+        return None;
+    }
+    let (head, rest) = cwd.split_at(mp.len());
+    if !head.eq_ignore_ascii_case(mp) {
+        return None;
+    }
+    // 只是前缀相同（X:foo、C:\\mnt\\rfs2）不算
+    if !(rest.is_empty() || rest.starts_with(['/', '\\'])) {
+        return None;
+    }
+    let mut rel = String::new();
+    for part in rest.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+        if part == ".." {
+            return None;
+        }
+        rel.push('/');
+        rel.push_str(part);
+    }
+    if rel.is_empty() {
+        rel.push('/');
+    }
+    Some(rel)
+}
+
+/// Windows 上 `rfs-run.exe` 和 `rfs-mounter.exe` 之间的命名管道名。环境变量 `RFS_EXEC_PIPE` 可以改。
+/// 默认带上用户名；管道的默认权限只允许创建者、管理员和 SYSTEM 写入，别的用户连不进来。
+pub fn exec_pipe_name() -> String {
+    if let Ok(n) = std::env::var("RFS_EXEC_PIPE") {
+        if !n.is_empty() {
+            return n;
+        }
+    }
+    let user: String = std::env::var("USERNAME")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    format!(r"\\.\pipe\rfs-exec-{}", if user.is_empty() { "default" } else { user.as_str() })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,12 +469,30 @@ mod tests {
     }
 
     #[test]
+    fn locates_windows_mount() {
+        assert_eq!(locate_windows("X:", r"X:\"), Some("/".into()));
+        assert_eq!(locate_windows("X:", r"X:"), Some("/".into()));
+        assert_eq!(locate_windows("X:", r"x:\src\app"), Some("/src/app".into()));
+        assert_eq!(locate_windows(r"X:\", r"X:\a/b"), Some("/a/b".into()));
+        assert_eq!(locate_windows("X:", r"\\?\X:\a"), Some("/a".into()));
+        assert_eq!(locate_windows(r"C:\mnt\rfs", r"c:\MNT\rfs\p"), Some("/p".into()));
+        // 别的盘符 / 只是前缀相同 / 含 ..
+        assert_eq!(locate_windows("X:", r"Y:\a"), None);
+        assert_eq!(locate_windows("X:", "X:foo"), None);
+        assert_eq!(locate_windows(r"C:\mnt\rfs", r"C:\mnt\rfs2\a"), None);
+        assert_eq!(locate_windows("X:", r"X:\a\..\b"), None);
+        assert_eq!(locate_windows("", r"X:\a"), None);
+        assert!(exec_pipe_name().starts_with(r"\\.\pipe\"));
+    }
+
+    #[test]
     fn exec_messages_roundtrip() {
         let spec = ExecSpec {
             argv: vec!["cargo".into(), "build".into()],
             cwd: "/sub".into(),
             env: vec![("CI".into(), "1".into())],
             server_prefix: "/srv/rfs/alice".into(),
+            server_win: false,
         };
         let op = Op::Exec(spec);
         assert!(!op.is_read_only());

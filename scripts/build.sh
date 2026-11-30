@@ -5,7 +5,7 @@
 # 产物（每个平台一个目录，互不覆盖）：
 #   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider、rfs-run（Alpine / 服务器用，静态链接；rfs-run 是服务器上的命令代理）
 #   dist/macos-<arch>/        rfs-provider（arch = arm64 或 x86_64）
-#   dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
+#   dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe、rfs-run.exe（Windows 服务端，WinFsp；rfs-run.exe 是服务器上的命令代理）
 #
 # 各平台的编译条件：
 #   linux-x86_64-musl  需要 Docker（任何宿主都走同一个容器，保证产物一致）
@@ -164,6 +164,11 @@ build_windows() {
   cargo build --release -p rfs-provider
   cp "$ROOT/target/release/rfs-provider.exe" "$out/"
 
+  # 命令代理（装在 Windows 服务器上，和 rfs-mounter.exe 配合）：必须成功
+  log "编译 windows-x86_64 rfs-run（命令代理）"
+  cargo build --release -p rfs-run
+  cp "$ROOT/target/release/rfs-run.exe" "$out/"
+
   # 服务端：完整编译输出同时写进 rfs-mounter-build.log（会随产物一起上传，失败了也在）
   log "编译 windows-x86_64 rfs-mounter（WinFsp 服务端）"
   local dll_dir="$out"
@@ -185,7 +190,7 @@ build_windows() {
   # 随包附带 Windows 使用说明
   [[ -f "$ROOT/BUILD-WINDOWS.md" ]] && cp "$ROOT/BUILD-WINDOWS.md" "$out/README-WINDOWS.md"
 
-  local files="rfs-provider.exe"
+  local files="rfs-provider.exe rfs-run.exe"
   [[ -f "$out/rfs-mounter.exe" ]] && files="$files rfs-mounter.exe"
   [[ -f "$out/winfsp-x64.dll" ]] && files="$files winfsp-x64.dll"
   (cd "$out" && sha $files)

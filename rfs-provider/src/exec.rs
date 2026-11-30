@@ -97,13 +97,25 @@ fn resolve_cwd(root: &Path, rel: &str) -> std::result::Result<PathBuf, String> {
 }
 
 /// 把一个字符串开头的服务器挂载路径换成本地共享目录路径；不是以挂载路径开头就返回 None。
-fn map_one(s: &str, server_prefix: &str, root: &Path) -> Option<String> {
-    let rest = s.strip_prefix(server_prefix)?;
-    if !(rest.is_empty() || rest.starts_with('/')) {
+/// 服务器是 Windows 时（`server_win`），挂载路径形如 `X:`：不区分大小写，`/` 和 `\` 都算分隔符。
+fn map_one(s: &str, server_prefix: &str, root: &Path, server_win: bool) -> Option<String> {
+    let rest = if server_win {
+        if s.len() < server_prefix.len()
+            || !s.is_char_boundary(server_prefix.len())
+            || !s[..server_prefix.len()].eq_ignore_ascii_case(server_prefix)
+        {
+            return None;
+        }
+        &s[server_prefix.len()..]
+    } else {
+        s.strip_prefix(server_prefix)?
+    };
+    let is_sep = |c: char| c == '/' || (server_win && c == '\\');
+    if !(rest.is_empty() || rest.starts_with(is_sep)) {
         return None; // 例如 /srv/rfs/alice-2：只是前缀相同，不是同一个目录
     }
     let mut p = strip_verbatim(root.to_path_buf());
-    for comp in rest.split('/').filter(|c| !c.is_empty() && *c != ".") {
+    for comp in rest.split(is_sep).filter(|c| !c.is_empty() && *c != ".") {
         if comp == ".." {
             return None;
         }
@@ -113,15 +125,15 @@ fn map_one(s: &str, server_prefix: &str, root: &Path) -> Option<String> {
 }
 
 /// 参数里的服务器路径换成本地路径：整个参数，或者 `--flag=路径` 的等号右边。
-fn map_arg(arg: &str, server_prefix: &str, root: &Path) -> String {
+fn map_arg(arg: &str, server_prefix: &str, root: &Path, server_win: bool) -> String {
     if server_prefix.is_empty() {
         return arg.to_string();
     }
-    if let Some(x) = map_one(arg, server_prefix, root) {
+    if let Some(x) = map_one(arg, server_prefix, root, server_win) {
         return x;
     }
     if let Some((k, v)) = arg.split_once('=') {
-        if let Some(x) = map_one(v, server_prefix, root) {
+        if let Some(x) = map_one(v, server_prefix, root, server_win) {
             return format!("{k}={x}");
         }
     }
@@ -186,7 +198,7 @@ fn prepare(cfg: &ExecCfg, spec: &ExecSpec) -> std::result::Result<Prepared, Stri
     let cwd = resolve_cwd(&cfg.root, &spec.cwd)?;
     let args: Vec<String> = spec.argv[1..]
         .iter()
-        .map(|a| map_arg(a, &spec.server_prefix, &cfg.root))
+        .map(|a| map_arg(a, &spec.server_prefix, &cfg.root, spec.server_win))
         .collect();
     let name = exec_cmd_name(arg0);
     let program = resolve_program(arg0)?;
@@ -201,7 +213,10 @@ fn prepare(cfg: &ExecCfg, spec: &ExecSpec) -> std::result::Result<Prepared, Stri
 pub struct Rewriter {
     pats: Vec<Vec<u8>>,
     prefix: Vec<u8>,
+    /// 本地是 Windows：匹配本地路径时不区分大小写。
     win: bool,
+    /// 服务器是 Windows：换出来的路径用 `X:\...` 的写法（反斜杠）。
+    server_win: bool,
 }
 
 fn is_path_end(c: u8) -> bool {
@@ -213,7 +228,7 @@ fn is_path_end(c: u8) -> bool {
 }
 
 impl Rewriter {
-    pub fn new(root: &Path, server_prefix: &str) -> Self {
+    pub fn new(root: &Path, server_prefix: &str, server_win: bool) -> Self {
         let local = strip_verbatim(root.to_path_buf()).to_string_lossy().into_owned();
         let mut pats = vec![local.as_bytes().to_vec()];
         if cfg!(windows) {
@@ -222,12 +237,12 @@ impl Rewriter {
                 pats.push(fwd.into_bytes());
             }
         }
-        Self::with(pats, server_prefix.as_bytes().to_vec(), cfg!(windows))
+        Self::with(pats, server_prefix.as_bytes().to_vec(), cfg!(windows), server_win)
     }
 
-    pub fn with(pats: Vec<Vec<u8>>, prefix: Vec<u8>, win: bool) -> Self {
+    pub fn with(pats: Vec<Vec<u8>>, prefix: Vec<u8>, win: bool, server_win: bool) -> Self {
         let pats = pats.into_iter().filter(|p| !p.is_empty()).collect();
-        Self { pats, prefix, win }
+        Self { pats, prefix, win, server_win }
     }
 
     fn match_at(&self, d: &[u8], i: usize) -> Option<usize> {
@@ -259,16 +274,25 @@ impl Rewriter {
         }
         let mut out = Vec::with_capacity(data.len() + 64);
         let mut changed = false;
+        // 两边只要有一边是 Windows，路径剩余部分的分隔符就统一成服务器那边的写法
+        let conv = self.win || self.server_win;
+        let out_sep = if self.server_win { b'\\' } else { b'/' };
         let mut i = 0;
         while i < data.len() {
             if let Some(plen) = self.match_at(&data, i) {
                 changed = true;
                 out.extend_from_slice(&self.prefix);
                 i += plen;
+                let mut rem = 0;
                 while i < data.len() && !is_path_end(data[i]) {
                     let c = data[i];
-                    out.push(if self.win && c == b'\\' { b'/' } else { c });
+                    out.push(if conv && (c == b'/' || c == b'\\') { out_sep } else { c });
                     i += 1;
+                    rem += 1;
+                }
+                // 挂载点本身：`X:` 单独出现表示“X 盘的当前目录”，要写成 `X:\`
+                if rem == 0 && self.server_win && self.prefix.ends_with(b":") {
+                    out.push(b'\\');
                 }
             } else {
                 out.push(data[i]);
@@ -461,7 +485,7 @@ pub async fn run(
         let _ = tx.finish();
     });
 
-    let rw = Arc::new(Rewriter::new(&cfg.root, &spec.server_prefix));
+    let rw = Arc::new(Rewriter::new(&cfg.root, &spec.server_prefix, spec.server_win));
     let out_h = tokio::spawn(pump(stdout, false, otx.clone(), rw.clone()));
     let err_h = tokio::spawn(pump(stderr, true, otx.clone(), rw));
 
@@ -524,7 +548,11 @@ mod tests {
     use super::*;
 
     fn rw(root: &str, prefix: &str, win: bool) -> Rewriter {
-        Rewriter::with(vec![root.as_bytes().to_vec()], prefix.as_bytes().to_vec(), win)
+        Rewriter::with(vec![root.as_bytes().to_vec()], prefix.as_bytes().to_vec(), win, false)
+    }
+
+    fn rw_srv_win(root: &str, prefix: &str, win: bool) -> Rewriter {
+        Rewriter::with(vec![root.as_bytes().to_vec()], prefix.as_bytes().to_vec(), win, true)
     }
 
     fn s(v: Vec<u8>) -> String {
@@ -563,13 +591,43 @@ mod tests {
     fn maps_server_paths_in_args() {
         let root = Path::new("/Users/me/proj");
         let p = "/srv/rfs/alice";
-        assert_eq!(map_arg("/srv/rfs/alice/Cargo.toml", p, root), "/Users/me/proj/Cargo.toml");
-        assert_eq!(map_arg("--manifest-path=/srv/rfs/alice/x/Cargo.toml", p, root), "--manifest-path=/Users/me/proj/x/Cargo.toml");
-        assert_eq!(map_arg("/srv/rfs/alice", p, root), "/Users/me/proj");
-        assert_eq!(map_arg("/srv/rfs/alice-2/x", p, root), "/srv/rfs/alice-2/x");
-        assert_eq!(map_arg("/srv/rfs/alice/../etc", p, root), "/srv/rfs/alice/../etc");
-        assert_eq!(map_arg("build", p, root), "build");
-        assert_eq!(map_arg("/srv/rfs/alice/x", "", root), "/srv/rfs/alice/x");
+        assert_eq!(map_arg("/srv/rfs/alice/Cargo.toml", p, root, false), "/Users/me/proj/Cargo.toml");
+        assert_eq!(map_arg("--manifest-path=/srv/rfs/alice/x/Cargo.toml", p, root, false), "--manifest-path=/Users/me/proj/x/Cargo.toml");
+        assert_eq!(map_arg("/srv/rfs/alice", p, root, false), "/Users/me/proj");
+        assert_eq!(map_arg("/srv/rfs/alice-2/x", p, root, false), "/srv/rfs/alice-2/x");
+        assert_eq!(map_arg("/srv/rfs/alice/../etc", p, root, false), "/srv/rfs/alice/../etc");
+        assert_eq!(map_arg("build", p, root, false), "build");
+        assert_eq!(map_arg("/srv/rfs/alice/x", "", root, false), "/srv/rfs/alice/x");
+    }
+
+    #[test]
+    fn maps_windows_server_paths_in_args() {
+        let root = Path::new("/Users/me/proj");
+        // 服务器是 Windows：盘符不区分大小写，反斜杠、正斜杠都行
+        assert_eq!(map_arg(r"X:\src\Cargo.toml", "X:", root, true), "/Users/me/proj/src/Cargo.toml");
+        assert_eq!(map_arg("x:/src/a.rs", "X:", root, true), "/Users/me/proj/src/a.rs");
+        assert_eq!(map_arg(r"--out=X:\target", "X:", root, true), "--out=/Users/me/proj/target");
+        assert_eq!(map_arg("X:", "X:", root, true), "/Users/me/proj");
+        assert_eq!(map_arg("X:other", "X:", root, true), "X:other");
+        assert_eq!(map_arg(r"Y:\a", "X:", root, true), r"Y:\a");
+        assert_eq!(map_arg(r"X:\a\..\b", "X:", root, true), r"X:\a\..\b");
+    }
+
+    #[test]
+    fn rewrites_output_for_windows_server() {
+        // 本地是 Mac/Linux，服务器是 Windows：换成 X:\ 写法，分隔符也换成反斜杠
+        let r = rw_srv_win("/Users/me/proj", "X:", false);
+        let out = s(r.apply(b"error at /Users/me/proj/src/main.rs:10:5\n".to_vec()));
+        assert_eq!(out, "error at X:\\src\\main.rs:10:5\n");
+        // 挂载点本身不能单独写成 X:（那是“X 盘当前目录”）
+        let out = s(r.apply(b"cwd /Users/me/proj done\n".to_vec()));
+        assert_eq!(out, "cwd X:\\ done\n");
+        let out = s(r.apply(b"/Users/me/proj2/x\n".to_vec()));
+        assert_eq!(out, "/Users/me/proj2/x\n");
+        // 本地和服务器都是 Windows：盘符不同也行，大小写不敏感
+        let r = rw_srv_win(r"C:\Users\me\proj", "X:", true);
+        let out = s(r.apply(b"c:\\users\\me\\proj\\a\\b.js:3\n".to_vec()));
+        assert_eq!(out, "X:\\a\\b.js:3\n");
     }
 
     fn tmp(tag: &str) -> PathBuf {
@@ -608,6 +666,7 @@ mod tests {
                 ("MY_FLAG".into(), "yes".into()),
             ],
             server_prefix: "/srv/rfs/alice".into(),
+            server_win: false,
         };
         // 功能关闭
         let off = ExecCfg::new(vec![], vec![], root.clone(), 2);

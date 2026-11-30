@@ -7,7 +7,7 @@
 # 打包全部委托给 scripts/build.sh：它在哪个系统上运行，就编译该系统能产出的平台。
 #   ubuntu  → dist/linux-x86_64-musl/   rfs-mounter、rfs-provider、rfs-run（Docker + Alpine，静态链接）
 #   macOS   → dist/macos-x86_64/        rfs-provider（Microsoft 托管池的 macOS 镜像是 Intel）
-#   windows → dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
+#   windows → dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe、rfs-run.exe（Windows 服务端，WinFsp）
 #   macOS Apple 芯片（macos-arm64）：只在付费的 “GitHub-hosted Agents” 池里提供，
 #                                    需要先在组织里开通该池；开通后把下面的参数 buildMacArm 改成 true
 #

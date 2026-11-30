@@ -23,9 +23,10 @@ v0.3（多用户支持、`--name` 参数、协议升到 v2）同样是在没有 
 再用 `scripts/verify-multiuser.sh` 验证服务端行为。
 **v0.3 与旧版本的协议不兼容**：服务器端和本地端要一起升级。
 
-v0.4（在本地电脑上执行服务器的命令：新增 `rfs-run`、`--exec-allow`、`--pin`，协议升到 v4）也是在没有 Rust 工具链的环境里写的，
+v0.4（在本地电脑上执行服务器的命令：新增 `rfs-run`、`--exec-allow`、`--pin`，协议升到 v5；Linux 和 Windows 服务端都支持）也是在没有 Rust 工具链的环境里写的，
 **没有编译、没有运行过**。请先跑 `cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`，
 再用 `scripts/verify-exec.sh` 做端到端验证（它会逐项检查下面“在本地执行命令”一节里承诺的行为）。
+Windows 服务端的命令转发没有任何自动化测试能在 Linux 上覆盖到命名管道和 PATH 设置的部分，请按 `BUILD-WINDOWS.md` 最后的检查清单在真实的 Windows 上过一遍。
 **v0.4 与旧版本的协议不兼容**，三个程序要一起升级。
 
 ## 构建
@@ -160,7 +161,25 @@ rfs-provider 服务器地址:7000 /项目目录 --name alice \
 - 路径改写按“完整的路径段”匹配；路径里含空格时，Windows 项目路径里空格之后的反斜杠不会换成正斜杠。
 - 本机 socket 默认 `/tmp/rfs-exec-<用户id>.sock`、权限 0600，只有运行 rfs-mounter 的用户（和 root）能用。
   rfs-mounter 以 root 运行、你用别的用户登录时，给 rfs-mounter 设置 `RFS_EXEC_SOCK_MODE=666`（或 660 加合适的组）。
-- Windows 服务端（rfs-mounter.exe）不支持命令转发；本地端可以是 Windows、macOS、Linux。
+- 本地端可以是 Windows、macOS、Linux；服务端可以是 Linux 或 Windows（见下一节）。
+
+### Windows 服务器
+
+```
+rfs-mounter.exe 0.0.0.0:7000 X:     # 启动日志里有指纹；X: 是挂载出来的盘符
+rfs-run.exe setup                   # 建议用管理员身份运行
+```
+
+本地端的命令和 Linux 服务器一样（`--pin`、`--exec-allow`）。之后在 `X:\` 里（cmd、PowerShell、Git Bash、VS Code 终端和任务都行）直接敲 `cargo build`、`dotnet build`，就是在你的电脑上跑。
+
+和 Linux 的不同之处：
+
+- **代理**是 `rfs-run.exe` 的同名副本（`cargo.exe`、`dotnet.exe`……，用硬链接，几乎不占空间），程序按自己的文件名知道自己是哪条命令。
+- **PATH**：Windows 的 PATH 是“系统在前、用户在后”。代理要排在 `C:\Program Files\dotnet`、`nodejs` 这些系统级安装之前，就必须写进**系统 PATH**，所以 `setup` 需要管理员身份；
+  不是管理员时它会退而写用户 PATH，并明确提醒你（那种情况下系统级安装的命令仍会排在前面，代理不生效）。新开的终端、重新连接的 VS Code 才会看到新的 PATH。
+- **路径替换**：服务器路径是 `X:\...`。参数里的 `X:\src\a.rs`、`x:/src/a.rs`（不区分大小写）会换成本地路径；输出里的本地路径会换成 `X:\...`（反斜杠），所以报错点得开。
+- **本机通道**：命名管道 `\\.\pipe\rfs-exec-<用户名>`，只接受本机连接，默认权限下只有同一用户、管理员和 SYSTEM 能写入。
+- **退回服务器**：没开启、不在白名单、不在挂载盘里时，`rfs-run.exe` 会找到 PATH 里真正的命令（跳过代理目录）启动它，等它结束并带回退出码。
 
 ## 安全：请先读这一段
 

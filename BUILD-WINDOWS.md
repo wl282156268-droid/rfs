@@ -52,3 +52,19 @@ Ctrl-C、关闭窗口、注销、关机都会先锁住访问、清空缓存，�
 - 文件名区分大小写，但很多 Windows 程序不区分，`Foo` 和 `foo` 同时存在会混淆；本地端 Linux 上含 `: * ? " < > | \` 的名字在这里无法访问。
 - 重命名一个已被多个句柄打开的文件时，只有发起重命名的句柄会更新路径。
 - 磁盘容量显示为固定的假值。
+
+## 命令转发（rfs-run.exe）在 Windows 上的检查清单
+
+没有自动化测试覆盖命名管道和 PATH 设置，请在装了 WinFsp 的 Windows 上手工过一遍（本地端可以是同一台机器，也可以是另一台 Mac / Linux / Windows）：
+
+1. `rfs-mounter.exe 0.0.0.0:7000 X:`，日志里应有 `server certificate fingerprint` 和 `exec pipe: \\.\pipe\rfs-exec-<用户名>`。
+2. 本地端：`rfs-provider 服务器:7000 <项目目录> --name alice --pin <指纹> --exec-allow cmd,cargo`（`cmd` 只为下面的测试，用完去掉）。
+3. 管理员 PowerShell：`rfs-run.exe setup`，输出应写“已把它加到系统 PATH 的最前面”。新开一个终端，`rfs-run.exe doctor` 应显示：连接 rfs-mounter 成功；`where cargo（第一个）` 是代理，生效。
+4. `cd X:\` 后执行 `rfs-run.exe cmd /c "echo %RFS_EXEC%"`，应输出 `1`（只有本地端启动的命令才有这个变量）。
+5. `cd X:\` 后执行 `rfs-run.exe cmd /c exit 7`，再 `echo %ERRORLEVEL%` 应为 7；`rfs-run.exe cmd /c "echo err 1>&2" 2>NUL` 应当什么都不显示（stderr 是单独回来的）。
+6. 本地端是 Mac/Linux 时：`cd X:\sub` 后 `rfs-run.exe pwd`（需把 pwd 加进 `--exec-allow`），输出应是 `X:\sub` 而不是本地路径。
+7. 本地命令生成的文件，在 `X:\` 里 1～2 秒内能看到。
+8. `cd C:\` 后运行代理命令，应当和没装一样（直接运行服务器上的命令）。
+9. 运行一个长命令（如 `rfs-run.exe ping -n 100 127.0.0.1`，需在白名单里），按 Ctrl-C，本地的进程应当被结束。
+10. 本地端按 Ctrl-C 退出后再运行代理命令，应报“你的电脑已经主动断开”，而不是在服务器上悄悄运行。
+11. `rfs-run.exe remove` 之后 PATH 里不再有代理目录，目录里的代理文件被清掉。
