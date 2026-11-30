@@ -1,5 +1,5 @@
 [workspace]
-members = ["rfs-proto", "rfs-provider", "rfs-mounter"]
+members = ["rfs-proto", "rfs-provider", "rfs-mounter", "rfs-run"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -14,3 +14,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = "0.13"
 libc = "0.2"
 lru = "0.12"
+ring = "0.17"

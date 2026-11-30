@@ -5,7 +5,7 @@
 #   - 推送形如 v0.3.0 的 tag：额外执行“发布”阶段，生成各平台压缩包和 SHA256SUMS
 #
 # 打包全部委托给 scripts/build.sh：它在哪个系统上运行，就编译该系统能产出的平台。
-#   ubuntu  → dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Docker + Alpine，静态链接）
+#   ubuntu  → dist/linux-x86_64-musl/   rfs-mounter、rfs-provider、rfs-run（Docker + Alpine，静态链接）
 #   macOS   → dist/macos-x86_64/        rfs-provider（Microsoft 托管池的 macOS 镜像是 Intel）
 #   windows → dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
 #   macOS Apple 芯片（macos-arm64）：只在付费的 “GitHub-hosted Agents” 池里提供，
@@ -70,11 +70,11 @@ stages:
             displayName: 更新 Rust 工具链
           # 单元测试：协议里的名字校验、本地端的路径逃逸/符号链接逃逸/幂等/冲突/序号落盘、命令行解析，
           # 以及服务端里与平台无关的部分（含 Windows 后端用的路径/通配符/时间转换 winutil）
-          - bash: cargo test -p rfs-proto -p rfs-provider -p rfs-mounter
+          - bash: cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run
             displayName: 单元测试
           # rfs-mounter 的 fuser 关闭了默认特性，不需要 libfuse 开发包，直接编译即可
-          - bash: cargo build --release -p rfs-mounter -p rfs-provider
-            displayName: 编译 rfs-mounter / rfs-provider
+          - bash: cargo build --release -p rfs-mounter -p rfs-provider -p rfs-run
+            displayName: 编译 rfs-mounter / rfs-provider / rfs-run
 
   # --------------------------------------------------------------------------
   # 打包：每个系统各开一个 agent，都执行 `bash scripts/build.sh`

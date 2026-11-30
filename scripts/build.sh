@@ -3,7 +3,7 @@
 # build.sh —— 唯一的构建脚本。在哪个系统上运行，就编译该系统能产出的所有平台。
 #
 # 产物（每个平台一个目录，互不覆盖）：
-#   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Alpine / 服务器用，静态链接）
+#   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider、rfs-run（Alpine / 服务器用，静态链接；rfs-run 是服务器上的命令代理）
 #   dist/macos-<arch>/        rfs-provider（arch = arm64 或 x86_64）
 #   dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
 #
@@ -74,12 +74,12 @@ build_linux_musl() {
       done
 
       cd /work
-      CARGO_TARGET_DIR=/tgt cargo build --release -p rfs-mounter -p rfs-provider
-      cp /tgt/release/rfs-mounter /tgt/release/rfs-provider /out/
+      CARGO_TARGET_DIR=/tgt cargo build --release -p rfs-mounter -p rfs-provider -p rfs-run
+      cp /tgt/release/rfs-mounter /tgt/release/rfs-provider /tgt/release/rfs-run /out/
     '
   docker rm -f rfs-musl >/dev/null 2>&1 || true
 
-  (cd "$out" && sha rfs-mounter rfs-provider)
+  (cd "$out" && sha rfs-mounter rfs-provider rfs-run)
   BUILT=$((BUILT + 1))
 }
 

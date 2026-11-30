@@ -2,9 +2,11 @@
 //! 主动连向服务器，然后应答服务器发来的文件请求。
 //! 按 Ctrl-C 退出时会通知服务器“我是主动离开的”，服务器立刻清空缓存并拒绝访问。
 
+mod exec;
+
 use anyhow::{anyhow, Result};
 use rfs_proto::{
-    check_mount_name, read_frame, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
+    check_exec_cmd, check_mount_name, read_frame, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
     SetTime, BYE_CODE, MAX_READ, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -734,20 +736,53 @@ impl Provider {
 
 // ------------------------------------------------------------------ QUIC 客户端
 
-/// 开发阶段：跳过服务器证书校验（链路仍然是加密的，但没有身份认证）。
-/// 认证做好之后必须删掉这一段，换成证书指纹固定或双向认证。
+/// 服务器证书校验：
+///   - 给了 `--pin`（证书的 SHA-256 指纹）：证书必须与指纹完全一致，握手签名照常校验——
+///     只有持有对应私钥的服务器才能通过，中间人换不了。
+///   - 没给 `--pin`：不校验服务器身份（链路仍然加密）。开启命令执行时不允许这样（见 main）。
 #[derive(Debug)]
-struct SkipVerify(Arc<rustls::crypto::CryptoProvider>);
+struct PinVerify(Arc<rustls::crypto::CryptoProvider>, Option<[u8; 32]>);
 
-impl ServerCertVerifier for SkipVerify {
+/// 解析 `--pin`：64 位十六进制，可以带 `sha256:` 前缀，也可以用冒号分隔（和 openssl 的输出一样）。
+fn parse_pin(s: &str) -> Result<[u8; 32]> {
+    let t = s.trim();
+    let t = t.strip_prefix("sha256:").or_else(|| t.strip_prefix("SHA256:")).unwrap_or(t);
+    let hex: Vec<u8> = t.bytes().filter(|b| *b != b':').collect();
+    if hex.len() != 64 {
+        return Err(anyhow!("--pin 必须是 64 位十六进制（SHA-256 指纹），当前长度 {}", hex.len()));
+    }
+    let val = |c: u8| -> Result<u8> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err(anyhow!("--pin 里有非十六进制字符")),
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = val(hex[2 * i])? * 16 + val(hex[2 * i + 1])?;
+    }
+    Ok(out)
+}
+
+impl ServerCertVerifier for PinVerify {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if let Some(pin) = &self.1 {
+            let got = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+            if got.as_ref() != pin.as_slice() {
+                return Err(rustls::Error::General(
+                    "服务器证书指纹与 --pin 不一致（可能连到了别的机器，或有人在中途冒充服务器）".into(),
+                ));
+            }
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -784,12 +819,12 @@ impl ServerCertVerifier for SkipVerify {
     }
 }
 
-fn client_config() -> Result<quinn::ClientConfig> {
+fn client_config(pin: Option<[u8; 32]>) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipVerify(provider)))
+        .with_custom_certificate_verifier(Arc::new(PinVerify(provider, pin)))
         .with_no_client_auth();
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
@@ -819,6 +854,7 @@ async fn session(
     addr: SocketAddr,
     name: &str,
     p: Arc<RwLock<Provider>>,
+    ex: Arc<exec::ExecCfg>,
     delay: &mut Duration,
 ) -> Result<bool> {
     let conn = tokio::select! {
@@ -832,7 +868,12 @@ async fn session(
     let mut hello_tx = conn.open_uni().await?;
     write_frame(
         &mut hello_tx,
-        &Hello { version: PROTO_VERSION, applied_seq, mount: name.to_string() },
+        &Hello {
+            version: PROTO_VERSION,
+            applied_seq,
+            mount: name.to_string(),
+            exec_allow: ex.allow.clone(),
+        },
     )
     .await?;
     hello_tx.finish()?;
@@ -858,11 +899,18 @@ async fn session(
                     Err(e) => return Err(e.into()),
                 };
                 let p = p.clone();
+                let ex = ex.clone();
                 tokio::spawn(async move {
                     let res: Result<()> = async {
                         let req: Request = read_frame(&mut rx).await?;
                         let id = req.id;
-                        let op = req.op;
+                        // 执行命令是一条长流（持续收发），不走下面“一问一答”的路径
+                        let op = match req.op {
+                            Op::Exec(spec) => {
+                                return exec::run(ex, spec, tx, rx).await;
+                            }
+                            other => other,
+                        };
                         // 磁盘读写是阻塞调用，放到阻塞线程池；只读操作并发，修改操作串行
                         let reply = tokio::task::spawn_blocking(move || {
                             if op.is_read_only() {
@@ -892,9 +940,15 @@ async fn session(
     }
 }
 
-const USAGE: &str = "usage: rfs-provider <server-host:port> <export-root> --name <名字> [state-dir]\n\
-  --name   你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以用环境变量 RFS_NAME 代替\n\
-           只允许字母、数字、-、_、.，且以字母或数字开头。多个人共用一台服务器时请各用各的名字";
+const USAGE: &str = "usage: rfs-provider <server-host:port> <export-root> --name <名字> [state-dir] [选项]\n\
+  --name         你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以用环境变量 RFS_NAME 代替\n\
+                 只允许字母、数字、-、_、.，且以字母或数字开头。多个人共用一台服务器时请各用各的名字\n\
+  --pin          服务器证书的 SHA-256 指纹（rfs-mounter 启动时会打印）；也可以用环境变量 RFS_PIN。\n\
+                 设置后只信任这个证书，防止有人冒充服务器\n\
+  --exec-allow   允许服务器在你的电脑上执行的命令，逗号分隔，例如 cargo,rustc,npm,node。\n\
+                 不设置 = 不允许执行任何命令。设置它时必须同时设置 --pin\n\
+  --exec-env     除默认清单外，额外放行的环境变量名，逗号分隔（默认只放行 CI、NO_COLOR、RUST_BACKTRACE 等）\n\
+  --exec-max     同时执行的命令数上限，默认 4";
 
 /// 命令行参数。
 #[derive(Debug)]
@@ -903,19 +957,56 @@ struct Cli {
     root: String,
     state_dir: Option<PathBuf>,
     name: String,
+    pin: Option<[u8; 32]>,
+    exec_allow: Vec<String>,
+    exec_env: Vec<String>,
+    exec_max: usize,
+}
+
+/// 取选项的值：`--x v`、`-x v`、`--x=v` 三种写法。不是这个选项返回 `Ok(None)`。
+fn opt_value(
+    a: &str,
+    long: &str,
+    short: Option<&str>,
+    it: &mut std::vec::IntoIter<String>,
+) -> Result<Option<String>> {
+    if a == long || short == Some(a) {
+        return it
+            .next()
+            .map(Some)
+            .ok_or_else(|| anyhow!("{long} 后面需要一个值\n{USAGE}"));
+    }
+    if let Some(v) = a.strip_prefix(format!("{long}=").as_str()) {
+        return Ok(Some(v.to_string()));
+    }
+    Ok(None)
+}
+
+fn split_list(v: &str) -> Vec<String> {
+    v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
 /// 解析命令行。`--name`（或 `-n`、`--name=x`）可以出现在任意位置；其余按位置：服务器地址、导出目录、可选的状态目录。
 /// `env_name` 是环境变量 RFS_NAME 的值，命令行没给 `--name` 时使用。
 fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     let mut name: Option<String> = None;
+    let mut pin: Option<String> = None;
+    let mut exec_allow: Option<String> = None;
+    let mut exec_env: Option<String> = None;
+    let mut exec_max: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        if a == "--name" || a == "-n" {
-            name = Some(it.next().ok_or_else(|| anyhow!("--name 后面需要一个名字\n{USAGE}"))?);
-        } else if let Some(v) = a.strip_prefix("--name=") {
-            name = Some(v.to_string());
+        if let Some(v) = opt_value(&a, "--name", Some("-n"), &mut it)? {
+            name = Some(v);
+        } else if let Some(v) = opt_value(&a, "--pin", None, &mut it)? {
+            pin = Some(v);
+        } else if let Some(v) = opt_value(&a, "--exec-allow", None, &mut it)? {
+            exec_allow = Some(v);
+        } else if let Some(v) = opt_value(&a, "--exec-env", None, &mut it)? {
+            exec_env = Some(v);
+        } else if let Some(v) = opt_value(&a, "--exec-max", None, &mut it)? {
+            exec_max = Some(v);
         } else {
             pos.push(a);
         }
@@ -928,11 +1019,35 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
         .ok_or_else(|| anyhow!("缺少 --name（也可以设置环境变量 RFS_NAME）\n{USAGE}"))?;
     check_mount_name(&name).map_err(|e| anyhow!("--name {name:?} 不合法：{e}"))?;
 
+    let pin = pin.as_deref().map(parse_pin).transpose()?;
+    let exec_allow = exec_allow.as_deref().map(split_list).unwrap_or_default();
+    for c in &exec_allow {
+        check_exec_cmd(c).map_err(|e| anyhow!("--exec-allow 里的 {c:?} 不合法：{e}"))?;
+    }
+    let exec_env = exec_env.as_deref().map(split_list).unwrap_or_default();
+    for e in &exec_env {
+        let ok = !e.is_empty()
+            && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !e.starts_with(|c: char| c.is_ascii_digit());
+        if !ok {
+            return Err(anyhow!("--exec-env 里的 {e:?} 不是合法的环境变量名"));
+        }
+    }
+    let exec_max = match exec_max {
+        None => 4,
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| anyhow!("--exec-max 必须是正整数"))?,
+    };
+
     let mut pos = pos.into_iter();
     let addr: SocketAddr = pos.next().unwrap().parse()?;
     let root = pos.next().unwrap();
     let state_dir = pos.next().map(PathBuf::from);
-    Ok(Cli { addr, root, state_dir, name })
+    Ok(Cli { addr, root, state_dir, name, pin, exec_allow, exec_env, exec_max })
 }
 
 fn default_state_dir() -> Result<PathBuf> {
@@ -962,14 +1077,45 @@ async fn main() -> Result<()> {
         provider.read().unwrap().applied_seq
     );
 
+    // 证书指纹：命令行优先，其次环境变量 RFS_PIN
+    let pin = match cli.pin {
+        Some(p) => Some(p),
+        None => std::env::var("RFS_PIN").ok().map(|v| parse_pin(&v)).transpose()?,
+    };
+    if !cli.exec_allow.is_empty() && pin.is_none() {
+        return Err(anyhow!(
+            "开启命令执行（--exec-allow）时必须同时设置 --pin（或环境变量 RFS_PIN）：\n\
+             没有它就无法确认对面真的是你的服务器，任何人都可能冒充服务器在你的电脑上执行命令。\n\
+             指纹在 rfs-mounter 启动时会打印（server certificate fingerprint）。"
+        ));
+    }
+    if pin.is_none() {
+        warn!("没有设置 --pin：不会验证服务器的身份（只加密链路）。建议加上 --pin");
+    }
+    let root_for_exec = provider.read().unwrap().root.clone();
+    let ex = Arc::new(exec::ExecCfg::new(
+        cli.exec_allow.clone(),
+        cli.exec_env.clone(),
+        root_for_exec,
+        cli.exec_max,
+    ));
+    if ex.enabled() {
+        warn!(
+            "命令执行已开启：服务器可以在你的电脑上、共享目录里运行这些命令：{}（并发上限 {}）。\
+             这些工具本身会执行项目里的任意代码，请只在信任服务器时使用。",
+            ex.allow.join(","),
+            cli.exec_max
+        );
+    }
+
     let local: SocketAddr = if cli.addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
     let mut endpoint = quinn::Endpoint::client(local)?;
-    endpoint.set_default_client_config(client_config()?);
+    endpoint.set_default_client_config(client_config(pin)?);
 
     // 指数退避加抖动：1 秒起步，每次翻倍，上限 60 秒；连上之后在 session 里复位
     let mut delay = Duration::from_secs(1);
     loop {
-        match session(&endpoint, cli.addr, &cli.name, provider.clone(), &mut delay).await {
+        match session(&endpoint, cli.addr, &cli.name, provider.clone(), ex.clone(), &mut delay).await {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) => {
@@ -1264,6 +1410,42 @@ mod tests {
         assert_eq!(c.name, "x1");
         let c = parse_cli(v(&["1.2.3.4:7000", "/proj"]), Some("envname".into())).unwrap();
         assert_eq!(c.name, "envname");
+    }
+
+    #[test]
+    fn cli_exec_and_pin_flags() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let hex = "ab".repeat(32);
+        let c = parse_cli(
+            v(&[
+                "1.2.3.4:7000", "/proj", "--name", "a", "--pin", hex.as_str(),
+                "--exec-allow=cargo, npm", "--exec-env", "MY_VAR,B2", "--exec-max=2",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.pin, Some([0xab; 32]));
+        assert_eq!(c.exec_allow, vec!["cargo".to_string(), "npm".to_string()]);
+        assert_eq!(c.exec_env, vec!["MY_VAR".to_string(), "B2".to_string()]);
+        assert_eq!(c.exec_max, 2);
+        // 默认：不开启
+        let c = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name", "a"]), None).unwrap();
+        assert!(c.exec_allow.is_empty() && c.pin.is_none() && c.exec_max == 4);
+        // 带前缀和冒号分隔的指纹
+        let colon = (0..32).map(|_| "ab").collect::<Vec<_>>().join(":");
+        assert_eq!(parse_pin(&format!("sha256:{colon}")).unwrap(), [0xab; 32]);
+        // 非法输入
+        for bad in [
+            &["1.2.3.4:7000", "/p", "--name", "a", "--pin", "abc"][..],
+            &["1.2.3.4:7000", "/p", "--name", "a", "--exec-allow", "a/b"][..],
+            &["1.2.3.4:7000", "/p", "--name", "a", "--exec-allow", "./x"][..],
+            &["1.2.3.4:7000", "/p", "--name", "a", "--exec-env", "A-B"][..],
+            &["1.2.3.4:7000", "/p", "--name", "a", "--exec-max", "0"][..],
+            &["1.2.3.4:7000", "/p", "--name", "a", "--pin"][..],
+        ] {
+            assert!(parse_cli(v(bad), None).is_err(), "{bad:?}");
+        }
+        assert!(parse_pin(&"zz".repeat(32)).is_err());
     }
 
     #[test]

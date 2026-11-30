@@ -25,6 +25,8 @@ pub struct Net {
     next_seq: AtomicU64,
     /// 修改操作串行发送，保证序号按顺序到达本地端。
     write_lock: Mutex<()>,
+    /// 本地端在握手里声明的“允许在本地执行的命令”白名单；空 = 没有开启命令执行。
+    exec_allow: std::sync::Mutex<Vec<String>>,
 }
 
 impl Net {
@@ -36,7 +38,28 @@ impl Net {
             locked: AtomicBool::new(false),
             next_seq: AtomicU64::new(0),
             write_lock: Mutex::new(()),
+            exec_allow: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_exec_allow(&self, v: Vec<String>) {
+        *self.exec_allow.lock().unwrap() = v;
+    }
+
+    pub fn exec_allow(&self) -> Vec<String> {
+        self.exec_allow.lock().unwrap().clone()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
+    }
+
+    /// 在当前连接上开一条新的双向流（执行命令用，不重试：命令不是幂等的）。
+    /// 还没连上时最多等 10 秒（本地端可能正在重连）。
+    pub async fn open_stream(&self) -> Result<(quinn::SendStream, quinn::RecvStream), NetErr> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = self.conn(deadline).await?;
+        conn.open_bi().await.map_err(|_| NetErr::Down)
     }
 
     pub fn replace_conn(&self, new: Option<quinn::Connection>) -> Option<quinn::Connection> {

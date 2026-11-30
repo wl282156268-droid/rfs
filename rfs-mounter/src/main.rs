@@ -8,6 +8,8 @@
 //! 按 Ctrl-C（Windows 上还包括关闭窗口、注销、关机）：先锁住所有用户的访问并清空缓存，再逐个卸载。
 
 mod cache;
+#[cfg(target_os = "linux")]
+mod exec;
 mod fscore;
 #[cfg(target_os = "linux")]
 mod fusefs;
@@ -24,7 +26,7 @@ use fscore::Core;
 use hub::Hub;
 #[cfg(any(target_os = "linux", windows))]
 use rfs_proto::{
-    check_mount_name, read_frame, Hello, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
+    check_exec_cmd, check_mount_name, read_frame, Hello, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
     VERSION_CODE,
 };
 #[cfg(any(target_os = "linux", windows))]
@@ -36,12 +38,69 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", windows))]
 use tracing::{info, warn};
 
-/// 开发用自签证书。认证稳定后再换成指纹固定或双向认证。
+/// 服务器身份（自签证书 + 私钥）存放的目录：环境变量 RFS_IDENTITY_DIR，默认 `~/.rfs-mounter`。
+#[cfg(any(target_os = "linux", windows))]
+fn identity_dir() -> Result<std::path::PathBuf> {
+    if let Some(d) = std::env::var_os("RFS_IDENTITY_DIR") {
+        return Ok(std::path::PathBuf::from(d));
+    }
+    let vars = if cfg!(windows) { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] };
+    let home = vars
+        .iter()
+        .find_map(|v| std::env::var_os(v))
+        .ok_or_else(|| anyhow!("找不到用户主目录；请设置环境变量 RFS_IDENTITY_DIR 指定证书存放目录"))?;
+    Ok(std::path::PathBuf::from(home).join(".rfs-mounter"))
+}
+
+/// 读取已保存的服务器身份；没有就生成一份并保存。
+/// 固定下来是为了让证书指纹不随重启变化，本地端才能用 `--pin` 固定它、识别冒充者。
+/// 想换证书（比如私钥泄露）：删掉这个目录里的 cert.der 和 key.der，重启后会生成新的，本地端要换新指纹。
+#[cfg(any(target_os = "linux", windows))]
+fn load_or_create_identity() -> Result<(Vec<u8>, Vec<u8>)> {
+    use std::io::Write;
+    let dir = identity_dir()?;
+    let (cp, kp) = (dir.join("cert.der"), dir.join("key.der"));
+    if let (Ok(c), Ok(k)) = (std::fs::read(&cp), std::fs::read(&kp)) {
+        return Ok((c, k));
+    }
+    std::fs::create_dir_all(&dir)?;
+    let ck = rcgen::generate_simple_self_signed(vec!["rfs".to_string()])?;
+    let cert: Vec<u8> = ck.cert.der().to_vec();
+    let key: Vec<u8> = ck.key_pair.serialize_der();
+    std::fs::write(&cp, &cert)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&kp)?;
+        f.write_all(&key)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::File::create(&kp)?;
+        f.write_all(&key)?;
+    }
+    info!("generated a new server identity in {}", dir.display());
+    Ok((cert, key))
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 自签证书。身份靠本地端的 `--pin` 指纹固定来确认。
 #[cfg(any(target_os = "linux", windows))]
 fn server_config() -> Result<quinn::ServerConfig> {
-    let ck = rcgen::generate_simple_self_signed(vec!["rfs".to_string()])?;
-    let cert = ck.cert.der().clone();
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
+    let (cert, key) = load_or_create_identity()?;
+    let fp = ring::digest::digest(&ring::digest::SHA256, &cert);
+    info!("server certificate fingerprint (rfs-provider --pin): {}", hex(fp.as_ref()));
+    let cert = rustls::pki_types::CertificateDer::from(cert);
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key);
     let mut cfg = quinn::ServerConfig::with_single_cert(vec![cert], key.into())?;
     let mut tc = quinn::TransportConfig::default();
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
@@ -96,6 +155,19 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
     core.reset_caches();
     net.bump_seq(hello.applied_seq);
     net.set_locked(false);
+    // 本地端声明的“允许在本地执行的命令”。断线重连后以最新一次握手为准；断线期间保留旧值，
+    // 这样命令可以等本地端重连，而不是立刻退回服务器。名字来自对端，数量和格式都要限制。
+    let allow: Vec<String> = hello
+        .exec_allow
+        .iter()
+        .take(64)
+        .filter(|n| check_exec_cmd(n).is_ok())
+        .cloned()
+        .collect();
+    if !allow.is_empty() {
+        info!("[{name}] local command execution enabled for: {}", allow.join(","));
+    }
+    net.set_exec_allow(allow);
     if let Some(old) = net.replace_conn(Some(conn.clone())) {
         old.close(REPLACED_CODE.into(), b"replaced by a new connection with the same name");
     }
@@ -300,7 +372,8 @@ async fn main() -> Result<()> {
     let usage = "usage: rfs-mounter <listen-addr:port> <mount-root>\n\
                  每个本地端用 --name <名字> 连上来后，会被挂载到 <mount-root>/<名字>\n\
                  环境变量：RFS_ALLOW=a,b 只允许这些名字；RFS_MAX_MOUNTS=16 名字数量上限；\
-                 RFS_CACHE_MB=256 每个名字的块缓存上限";
+                 RFS_CACHE_MB=256 每个名字的块缓存上限；RFS_IDENTITY_DIR 证书存放目录（默认 ~/.rfs-mounter）；\
+                 RFS_EXEC_SOCK / RFS_EXEC_SOCK_MODE 命令转发的本机 socket 路径和权限";
     let bind: SocketAddr = args.next().ok_or_else(|| anyhow!(usage))?.parse()?;
     let root = PathBuf::from(args.next().ok_or_else(|| anyhow!(usage))?);
     if args.next().is_some() {
@@ -318,7 +391,19 @@ async fn main() -> Result<()> {
     };
     let hub = Arc::new(Hub::multi(mounter, cache_bytes()?, max_mounts()?, allow_list()?));
 
+    // 命令转发：失败只警告（文件挂载不受影响，只是没法把命令交给本地电脑）
+    let exec_srv = match exec::start(hub.clone(), root.clone()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn!("命令转发没有启动：{e:#}");
+            None
+        }
+    };
+
     let res = serve(hub.clone(), bind).await;
+    if let Some(s) = exec_srv {
+        s.stop();
+    }
     let slots = hub.lock_all().await; // serve 出错提前返回时，也要保证先锁住再卸载
     hub::unmount_all(slots).await;
     info!("unmounted, cache wiped");

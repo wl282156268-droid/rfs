@@ -1,0 +1,13 @@
+[package]
+name = "rfs-run"
+version = "0.4.0"
+edition = "2021"
+
+# 服务器上的命令代理：把 cargo / npm / dotnet ... 这类命令交给 rfs-mounter，在你的电脑上执行。
+# 只在 Unix（Linux 服务器）上有实际功能；其他平台只留一个提示用的空壳，方便整个工作区一起编译。
+
+[dependencies]
+rfs-proto = { path = "../rfs-proto" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+libc = { workspace = true }

@@ -1,6 +1,6 @@
 [package]
 name = "rfs-provider"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
@@ -11,3 +11,8 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
+ring = { workspace = true }
+
+# 执行命令时，Unix 上用进程组发信号（SIGINT / SIGTERM / SIGKILL），把整棵进程树一起停掉
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

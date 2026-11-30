@@ -184,6 +184,11 @@ impl Hub {
         Ok(slot)
     }
 
+    /// 只查询，不创建：这个名字现在有没有挂载。
+    pub async fn existing(&self, name: &str) -> Option<Arc<Slot>> {
+        self.slots.lock().await.get(name).cloned()
+    }
+
     /// 一键断开：不再接受新名字，并锁住所有名字、清空缓存。可以重复调用。
     pub async fn lock_all(&self) -> Vec<Arc<Slot>> {
         self.closing.store(true, Ordering::SeqCst);

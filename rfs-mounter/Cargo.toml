@@ -1,6 +1,6 @@
 [package]
 name = "rfs-mounter"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
@@ -14,6 +14,7 @@ rustls = { workspace = true }
 rcgen = { workspace = true }
 libc = { workspace = true }
 lru = { workspace = true }
+ring = { workspace = true }
 
 # 只在 Linux 上依赖 fuser：挂载端本来就跑在 Linux 服务器上。
 # 固定在 0.14：更新的版本接口有变化（挂载函数改成接收 Config）。
