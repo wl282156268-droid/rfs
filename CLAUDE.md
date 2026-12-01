@@ -21,11 +21,21 @@
 
 ## 在本地执行命令
 
+- **设计原则：不维护命令清单，拦截“启动程序”。** Linux 上用 `LD_PRELOAD` 钩子（`rfs-run/hook/rfs_hook.c`，C，由 `rfs-run setup` 用服务器的 cc 编译，源码用 `include_str!` 内置）；
+  钩子只看“进程工作目录是否在挂载里”，命中就改成 `rfs-run __hook <p|x> <file> <argv0> args...`，**判断去哪里执行的逻辑全在 Rust 里**（`rfs-mounter/src/exec.rs::plan`），钩子里不放策略。
+  钩子必须保持：不 malloc（可能在 fork 后的子进程里）、拿不准就放行原调用、shell 和包装器（sh/bash/env/sudo…）永远不拦截——否则 Claude Code 的 `bash -c` 会被整个搬到本地而失效。
+  钩子改动后必须跑 `bash scripts/test-hook.sh`（只要 cc 和 bash，流水线里也跑）。
+  **`rfs-run` 自己必须在进程里设 `RFS_HOOK_DISABLE=1`，并在启动真正的命令前 `env_remove` 它**（`unix.rs::restore_hook_env`）：
+  动态链接的开发版 rfs-run 会被 LD_PRELOAD 拦截自己的 exec，造成无限递归；musl 静态的发布版不会，所以只在开发版上才暴露。
+- 服务器上没装的命令靠 bash/zsh 的 `command_not_found_handle(r)` → `rfs-run --nf`；PATH 里的同名符号链接是没有 LD_PRELOAD 环境时的补充。
+- 本地端用 `Hello.local_cmds`（本地 PATH 里的命令清单，每 30 秒通过 `InventoryUpdate` 刷新）让服务器知道“本地有没有这个命令”；`--exec-allow '*'` = 任何命令；`--exec-deny` 优先；
+  `*` 模式下 `SERVER_ONLY_DEFAULT`（shell、包装器、交互 TUI、系统管理、ssh、这套工具自己）留在服务器上。改这份清单要想清楚：留在服务器 = 失去“本地环境”，放到本地 = 可能破坏服务器侧的工具链。
 - 组成：服务器上的 `rfs-run`（以 cargo、npm 等同名符号链接出现在 PATH 里）→ 本机 unix socket → `rfs-mounter`（`exec.rs`）→ QUIC 新开一条流 → `rfs-provider`（`exec.rs`）在本地启动进程。
 - 协议里的 `Op::Exec` 是长流（持续收发 `ExecIn` / `ExecOut`），不是一问一答，也**不能重试**（命令不是幂等的）；流断了本地端必须终止命令。
 - 能不能在本地执行，只由本地端握手里的 `exec_allow`（`--exec-allow`）决定；服务器端和 `rfs-run` 都不做授权，本地端对每个请求自己再校验（白名单、工作目录、环境变量）。
 - **开启 `--exec-allow` 必须同时有 `--pin`**（本地端启动时检查）。不要放宽这条：没有它，冒充服务器的人就能在用户的电脑上执行命令。
 - `rfs-run` 在“不在挂载目录 / 没开启 / 不在白名单 / socket 不可用”时必须退回服务器上运行真正的命令（`Fallback`），保证没开这个功能时和以前完全一样。收到 `Accepted` 之前不要读 stdin。
+- Windows 服务端没有 LD_PRELOAD 的等价物：`rfs-mounter.exe` 按 `local_cmds` 在代理目录里动态生成同名 `rfs-run.exe` 硬链接（`exec.rs::sync_shims`），跳过 System32 里已有的名字；挂载盘里按路径启动的程序拦截不到（README 里写明了）。
 - Windows 服务端也支持：`rfs-run.exe` ↔ `rfs-mounter.exe` 用命名管道（`rfs_proto::exec_pipe_name`），代理是 rfs-run.exe 的同名副本（硬链接），程序按自己的文件名决定身份；
   `ExecSpec.server_win` 让本地端按 `X:\...` 的写法做路径替换（不区分大小写、反斜杠）。服务器的 PATH 里系统目录在用户目录之前，所以 setup 优先写系统 PATH。
 - `exec.rs`（mounter）里的转发逻辑是平台无关的泛型（`handle` / `run`），只有“监听”部分分 unix socket / 命名管道；`rfs-run` 同理，会话逻辑在 `common.rs`。

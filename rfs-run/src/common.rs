@@ -152,6 +152,10 @@ pub struct SetupArgs {
     pub cmds: Vec<String>,
     /// 是否修改 PATH（Linux：shell 配置文件；Windows：环境变量）。
     pub rc: bool,
+    /// Linux：rfs 挂载根目录（要拦截的目录）。不给就从 rfs-mounter 记下的文件里读。
+    pub mount_root: Option<PathBuf>,
+    /// Linux：是否启用 LD_PRELOAD 钩子（拦截该目录里启动的任何程序）。
+    pub hook: bool,
 }
 
 /// 解析 `rfs-run setup` 的参数。`default_cmds` 是默认代理的命令，`default_dir` 是各平台的默认目录。
@@ -165,6 +169,8 @@ pub fn parse_setup(
     let mut add: Vec<String> = Vec::new();
     let mut only: Option<Vec<String>> = None;
     let mut rc = true;
+    let mut mount_root: Option<PathBuf> = None;
+    let mut hook = true;
     let split = |v: &str| -> Vec<String> {
         v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
     };
@@ -181,6 +187,8 @@ pub fn parse_setup(
             "--add" => add.extend(split(&value(&mut it)?)),
             "--only" => only = Some(split(&value(&mut it)?)),
             "--no-rc" | "--no-path" => rc = false,
+            "--mount-root" => mount_root = Some(PathBuf::from(value(&mut it)?)),
+            "--no-hook" => hook = false,
             other => return Err(anyhow!("不认识的参数 {other}\n{usage}")),
         }
     }
@@ -201,5 +209,5 @@ pub fn parse_setup(
         Some(d) => d,
         None => default_dir()?,
     };
-    Ok(SetupArgs { dir, cmds, rc })
+    Ok(SetupArgs { dir, cmds, rc, mount_root, hook })
 }

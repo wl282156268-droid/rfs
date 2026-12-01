@@ -72,6 +72,9 @@ stages:
           # 以及服务端里与平台无关的部分（含 Windows 后端用的路径/通配符/时间转换 winutil）
           - bash: cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run
             displayName: 单元测试
+          # LD_PRELOAD 钩子是 C 写的，只需要 cc 和 bash：验证各种 exec / posix_spawn 都被拦截，以及 shell 配置片段
+          - bash: bash scripts/test-hook.sh
+            displayName: 测试 LD_PRELOAD 钩子
           # rfs-mounter 的 fuser 关闭了默认特性，不需要 libfuse 开发包，直接编译即可
           - bash: cargo build --release -p rfs-mounter -p rfs-provider -p rfs-run
             displayName: 编译 rfs-mounter / rfs-provider / rfs-run

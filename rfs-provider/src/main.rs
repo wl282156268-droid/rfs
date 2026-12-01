@@ -6,7 +6,7 @@ mod exec;
 
 use anyhow::{anyhow, Result};
 use rfs_proto::{
-    check_exec_cmd, check_mount_name, read_frame, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
+    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, InventoryUpdate, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
     SetTime, BYE_CODE, MAX_READ, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -865,6 +865,12 @@ async fn session(
     info!("connected to {addr} as {name:?}");
 
     let applied_seq = p.read().unwrap().applied_seq;
+    // 本地 PATH 里有哪些命令：服务器据此判断哪些命令在本地跑。扫描 PATH 是磁盘操作，放到阻塞线程
+    let mut last_inv = if ex.enabled() {
+        tokio::task::spawn_blocking(exec::inventory).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut hello_tx = conn.open_uni().await?;
     write_frame(
         &mut hello_tx,
@@ -873,10 +879,16 @@ async fn session(
             applied_seq,
             mount: name.to_string(),
             exec_allow: ex.allow.clone(),
+            exec_deny: ex.deny.clone(),
+            local_cmds: last_inv.clone(),
         },
     )
     .await?;
     hello_tx.finish()?;
+
+    // 之后每 30 秒看一眼 PATH，装了新工具就告诉服务器（新装的工具不用重启 rfs-provider）
+    let mut refresh = tokio::time::interval(Duration::from_secs(30));
+    refresh.tick().await; // 第一次立刻返回，跳过
 
     loop {
         tokio::select! {
@@ -930,6 +942,16 @@ async fn session(
                     }
                 });
             }
+            _ = refresh.tick(), if ex.enabled() => {
+                let inv = tokio::task::spawn_blocking(exec::inventory).await.unwrap_or_default();
+                if inv != last_inv {
+                    last_inv = inv.clone();
+                    if let Ok(mut utx) = conn.open_uni().await {
+                        let _ = write_frame(&mut utx, &InventoryUpdate { local_cmds: inv }).await;
+                        let _ = utx.finish();
+                    }
+                }
+            }
             _ = shutdown_signal() => {
                 info!("leaving on purpose; telling the server to lock down");
                 conn.close(BYE_CODE.into(), b"bye");
@@ -945,8 +967,10 @@ const USAGE: &str = "usage: rfs-provider <server-host:port> <export-root> --name
                  只允许字母、数字、-、_、.，且以字母或数字开头。多个人共用一台服务器时请各用各的名字\n\
   --pin          服务器证书的 SHA-256 指纹（rfs-mounter 启动时会打印）；也可以用环境变量 RFS_PIN。\n\
                  设置后只信任这个证书，防止有人冒充服务器\n\
-  --exec-allow   允许服务器在你的电脑上执行的命令，逗号分隔，例如 cargo,rustc,npm,node。\n\
+  --exec-allow   允许服务器在你的电脑上执行的命令，逗号分隔，例如 cargo,rustc,npm,node；\n\
+                 写 '*' 表示共享目录里运行的任何命令都在你的电脑上执行（开发环境多变时用这个）。\n\
                  不设置 = 不允许执行任何命令。设置它时必须同时设置 --pin\n\
+  --exec-deny    不允许执行的命令，逗号分隔；优先于 --exec-allow（包括 '*'）\n\
   --exec-env     除默认清单外，额外放行的环境变量名，逗号分隔（默认只放行 CI、NO_COLOR、RUST_BACKTRACE 等）\n\
   --exec-max     同时执行的命令数上限，默认 4";
 
@@ -959,6 +983,7 @@ struct Cli {
     name: String,
     pin: Option<[u8; 32]>,
     exec_allow: Vec<String>,
+    exec_deny: Vec<String>,
     exec_env: Vec<String>,
     exec_max: usize,
 }
@@ -992,6 +1017,7 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     let mut name: Option<String> = None;
     let mut pin: Option<String> = None;
     let mut exec_allow: Option<String> = None;
+    let mut exec_deny: Option<String> = None;
     let mut exec_env: Option<String> = None;
     let mut exec_max: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
@@ -1003,6 +1029,8 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
             pin = Some(v);
         } else if let Some(v) = opt_value(&a, "--exec-allow", None, &mut it)? {
             exec_allow = Some(v);
+        } else if let Some(v) = opt_value(&a, "--exec-deny", None, &mut it)? {
+            exec_deny = Some(v);
         } else if let Some(v) = opt_value(&a, "--exec-env", None, &mut it)? {
             exec_env = Some(v);
         } else if let Some(v) = opt_value(&a, "--exec-max", None, &mut it)? {
@@ -1022,7 +1050,11 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     let pin = pin.as_deref().map(parse_pin).transpose()?;
     let exec_allow = exec_allow.as_deref().map(split_list).unwrap_or_default();
     for c in &exec_allow {
-        check_exec_cmd(c).map_err(|e| anyhow!("--exec-allow 里的 {c:?} 不合法：{e}"))?;
+        check_exec_entry(c).map_err(|e| anyhow!("--exec-allow 里的 {c:?} 不合法：{e}"))?;
+    }
+    let exec_deny = exec_deny.as_deref().map(split_list).unwrap_or_default();
+    for c in &exec_deny {
+        check_exec_cmd(c).map_err(|e| anyhow!("--exec-deny 里的 {c:?} 不合法：{e}"))?;
     }
     let exec_env = exec_env.as_deref().map(split_list).unwrap_or_default();
     for e in &exec_env {
@@ -1047,7 +1079,7 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     let addr: SocketAddr = pos.next().unwrap().parse()?;
     let root = pos.next().unwrap();
     let state_dir = pos.next().map(PathBuf::from);
-    Ok(Cli { addr, root, state_dir, name, pin, exec_allow, exec_env, exec_max })
+    Ok(Cli { addr, root, state_dir, name, pin, exec_allow, exec_deny, exec_env, exec_max })
 }
 
 fn default_state_dir() -> Result<PathBuf> {
@@ -1095,11 +1127,19 @@ async fn main() -> Result<()> {
     let root_for_exec = provider.read().unwrap().root.clone();
     let ex = Arc::new(exec::ExecCfg::new(
         cli.exec_allow.clone(),
+        cli.exec_deny.clone(),
         cli.exec_env.clone(),
         root_for_exec,
         cli.exec_max,
     ));
-    if ex.enabled() {
+    if ex.any() {
+        warn!(
+            "命令执行已开启，范围是【任何命令】：服务器可以在你的电脑上、共享目录里运行任何程序（除了 --exec-deny 里的：{}），\
+             相当于让服务器以你的身份执行代码。请只在完全信任服务器、并且已经设置 --pin 时使用。并发上限 {}。",
+            if ex.deny.is_empty() { "无".to_string() } else { ex.deny.join(",") },
+            cli.exec_max
+        );
+    } else if ex.enabled() {
         warn!(
             "命令执行已开启：服务器可以在你的电脑上、共享目录里运行这些命令：{}（并发上限 {}）。\
              这些工具本身会执行项目里的任意代码，请只在信任服务器时使用。",
@@ -1446,6 +1486,25 @@ mod tests {
             assert!(parse_cli(v(bad), None).is_err(), "{bad:?}");
         }
         assert!(parse_pin(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn cli_exec_any_and_deny() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let c = parse_cli(
+            v(&["1.2.3.4:7000", "/proj", "--name", "a", "--exec-allow", "*", "--exec-deny", "rm,git"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.exec_allow, vec!["*".to_string()]);
+        assert_eq!(c.exec_deny, vec!["rm".to_string(), "git".to_string()]);
+        // deny 里不能写 *，也不能带路径
+        for bad in [
+            &["1.2.3.4:7000", "/p", "--name", "a", "--exec-deny", "*"][..],
+            &["1.2.3.4:7000", "/p", "--name", "a", "--exec-deny", "a/b"][..],
+        ] {
+            assert!(parse_cli(v(bad), None).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

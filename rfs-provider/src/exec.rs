@@ -12,7 +12,7 @@
 
 use anyhow::Result;
 use rfs_proto::{
-    exec_allowed, exec_cmd_name, read_frame, write_frame, ExecIn, ExecOut, ExecSignal, ExecSpec,
+    check_exec_cmd, exec_allowed, exec_cmd_name, read_frame, write_frame, ExecIn, ExecOut, ExecSignal, ExecSpec,
     EXEC_CHUNK, EXEC_ENV_DEFAULT,
 };
 use std::ffi::OsString;
@@ -26,8 +26,10 @@ use tracing::{info, warn};
 
 /// 命令执行的配置。没有任何允许的命令 = 功能关闭。
 pub struct ExecCfg {
-    /// 白名单（命令名）。
+    /// 白名单（命令名）；含 `*` 表示任何命令。
     pub allow: Vec<String>,
+    /// 拒绝清单：即使白名单是 `*` 也不执行。
+    pub deny: Vec<String>,
     /// 在默认清单之外额外放行的环境变量名。
     pub env_extra: Vec<String>,
     /// 规范化后的共享目录。
@@ -37,12 +39,17 @@ pub struct ExecCfg {
 }
 
 impl ExecCfg {
-    pub fn new(allow: Vec<String>, env_extra: Vec<String>, root: PathBuf, max: usize) -> Self {
-        Self { allow, env_extra, root, slots: Arc::new(Semaphore::new(max.max(1))) }
+    pub fn new(allow: Vec<String>, deny: Vec<String>, env_extra: Vec<String>, root: PathBuf, max: usize) -> Self {
+        Self { allow, deny, env_extra, root, slots: Arc::new(Semaphore::new(max.max(1))) }
     }
 
     pub fn enabled(&self) -> bool {
         !self.allow.is_empty()
+    }
+
+    /// 白名单是 `*`：共享目录里运行的任何命令都在本地执行。
+    pub fn any(&self) -> bool {
+        self.allow.iter().any(|a| a == rfs_proto::EXEC_ANY)
     }
 }
 
@@ -181,6 +188,18 @@ fn filter_env(cfg: &ExecCfg, env: &[(String, String)]) -> Vec<(String, String)> 
         .collect()
 }
 
+/// 挂载目录里的程序（`./gradlew`、`target/debug/app`）：服务器发来的是服务器上的绝对路径，换成本地路径。
+/// 只检查“路径在共享目录之内”（不含 ..）；符号链接指到共享目录之外是正常的（比如 .venv/bin/python），照常执行。
+fn resolve_mount_program(arg0: &str, spec: &ExecSpec, root: &Path) -> std::result::Result<OsString, String> {
+    let mapped = map_one(arg0, &spec.server_prefix, root, spec.server_win)
+        .ok_or_else(|| format!("程序路径 {arg0:?} 不在共享目录里"))?;
+    let p = PathBuf::from(&mapped);
+    if !p.is_file() {
+        return Err(format!("本地没有这个程序：{mapped}"));
+    }
+    Ok(p.into_os_string())
+}
+
 fn prepare(cfg: &ExecCfg, spec: &ExecSpec) -> std::result::Result<Prepared, String> {
     if !cfg.enabled() {
         return Err("本地端没有开启命令执行（rfs-provider 需要加 --exec-allow）".into());
@@ -188,12 +207,18 @@ fn prepare(cfg: &ExecCfg, spec: &ExecSpec) -> std::result::Result<Prepared, Stri
     let Some(arg0) = spec.argv.first() else {
         return Err("空命令".into());
     };
-    if !exec_allowed(&cfg.allow, arg0) {
-        return Err(format!(
-            "命令 {:?} 不在本地端的 --exec-allow 白名单里（当前允许：{}）",
-            exec_cmd_name(arg0),
-            cfg.allow.join(",")
-        ));
+    if !exec_allowed(&cfg.allow, &cfg.deny, arg0) {
+        let n = exec_cmd_name(arg0);
+        return Err(if cfg.deny.iter().any(|d| exec_cmd_name(d) == n) {
+            format!("命令 {n:?} 在本地端的 --exec-deny 里")
+        } else if cfg.any() {
+            format!("命令 {arg0:?} 不能执行")
+        } else {
+            format!(
+                "命令 {arg0:?} 不在本地端的 --exec-allow 白名单里（当前允许：{}）",
+                cfg.allow.join(",")
+            )
+        });
     }
     let cwd = resolve_cwd(&cfg.root, &spec.cwd)?;
     let args: Vec<String> = spec.argv[1..]
@@ -201,8 +226,61 @@ fn prepare(cfg: &ExecCfg, spec: &ExecSpec) -> std::result::Result<Prepared, Stri
         .map(|a| map_arg(a, &spec.server_prefix, &cfg.root, spec.server_win))
         .collect();
     let name = exec_cmd_name(arg0);
-    let program = resolve_program(arg0)?;
+    // 带路径的只可能出现在 `*` 模式（exec_allowed 已经保证）：必须是共享目录里的程序
+    let program = if arg0.contains(['/', '\\']) {
+        resolve_mount_program(arg0, spec, &cfg.root)?
+    } else {
+        resolve_program(arg0)?
+    };
     Ok(Prepared { program, name, args, cwd, env: filter_env(cfg, &spec.env) })
+}
+
+/// 本地 PATH 里有哪些命令（规范化后的名字），告诉服务器“这些命令本地有”：服务器据此决定哪些命令在本地跑，
+/// 本地没有的（比如服务器上才有的程序）就留在服务器上。最多 8192 个。
+pub fn inventory() -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .filter(|e| !e.is_empty())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), ".com" | ".exe" | ".bat" | ".cmd"))
+        .collect();
+    for dir in std::env::split_paths(&path) {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = std::fs::metadata(e.path()) else { continue }; // 跟随符号链接
+            if !md.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if md.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            let fname = e.file_name().to_string_lossy().into_owned();
+            #[cfg(windows)]
+            {
+                let lower = fname.to_ascii_lowercase();
+                if !exts.iter().any(|x| lower.ends_with(x.as_str())) {
+                    continue;
+                }
+            }
+            let n = exec_cmd_name(&fname);
+            if check_exec_cmd(&n).is_ok() {
+                set.insert(n);
+                if set.len() >= 8192 {
+                    return set.into_iter().collect();
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 // ------------------------------------------------------------------ 输出里的路径改写
@@ -669,10 +747,10 @@ mod tests {
             server_win: false,
         };
         // 功能关闭
-        let off = ExecCfg::new(vec![], vec![], root.clone(), 2);
+        let off = ExecCfg::new(vec![], vec![], vec![], root.clone(), 2);
         assert!(prepare(&off, &spec(&["cargo", "build"], "/")).is_err());
         // 白名单
-        let on = ExecCfg::new(vec!["cargo".into()], vec!["MY_FLAG".into()], root.clone(), 2);
+        let on = ExecCfg::new(vec!["cargo".into()], vec![], vec!["MY_FLAG".into()], root.clone(), 2);
         assert!(prepare(&on, &spec(&["node", "x.js"], "/")).is_err());
         assert!(prepare(&on, &spec(&["./cargo"], "/")).is_err());
         assert!(prepare(&on, &spec(&["/usr/bin/cargo"], "/")).is_err());
@@ -686,5 +764,43 @@ mod tests {
         assert!(keys.contains(&"CI") && keys.contains(&"MY_FLAG"));
         assert!(!keys.contains(&"PATH") && !keys.contains(&"LD_PRELOAD"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_mode_runs_mount_programs_and_honors_deny() {
+        let root = tmp("any");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/run.sh"), "#!/bin/sh\n").unwrap();
+        let spec = |argv: &[&str], cwd: &str| ExecSpec {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: cwd.into(),
+            env: vec![],
+            server_prefix: "/srv/rfs/alice".into(),
+            server_win: false,
+        };
+        let any = ExecCfg::new(vec!["*".into()], vec!["rm".into()], vec![], root.clone(), 2);
+        // 任何命令名都行
+        assert!(prepare(&any, &spec(&["zig", "build"], "/sub")).is_ok());
+        // 共享目录里的程序：服务器路径换成本地路径
+        let p = prepare(&any, &spec(&["/srv/rfs/alice/sub/run.sh", "x"], "/sub")).unwrap();
+        assert_eq!(p.program, root.join("sub/run.sh").into_os_string());
+        assert_eq!(p.name, "run.sh");
+        // 拒绝清单优先；共享目录之外的路径、不存在的程序都不行
+        assert!(prepare(&any, &spec(&["rm", "-rf", "x"], "/")).is_err());
+        assert!(prepare(&any, &spec(&["/usr/bin/zig"], "/")).is_err());
+        assert!(prepare(&any, &spec(&["/srv/rfs/alice/nope"], "/")).is_err());
+        assert!(prepare(&any, &spec(&["/srv/rfs/alice/../x"], "/")).is_err());
+        // 明确列出的白名单里不能带路径
+        let on = ExecCfg::new(vec!["run.sh".into()], vec![], vec![], root.clone(), 2);
+        assert!(prepare(&on, &spec(&["/srv/rfs/alice/sub/run.sh"], "/sub")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inventory_lists_commands_from_path() {
+        let inv = inventory();
+        assert!(inv.windows(2).all(|w| w[0] < w[1]), "应当有序且无重复");
+        assert!(inv.iter().all(|n| check_exec_cmd(n).is_ok()));
     }
 }

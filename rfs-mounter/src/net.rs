@@ -27,6 +27,10 @@ pub struct Net {
     write_lock: Mutex<()>,
     /// 本地端在握手里声明的“允许在本地执行的命令”白名单；空 = 没有开启命令执行。
     exec_allow: std::sync::Mutex<Vec<String>>,
+    /// 本地端明确拒绝的命令。
+    exec_deny: std::sync::Mutex<Vec<String>>,
+    /// 本地 PATH 里有哪些命令（规范化后的名字）；空 = 不知道（旧版本或没开启）。
+    local_cmds: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Net {
@@ -39,6 +43,30 @@ impl Net {
             next_seq: AtomicU64::new(0),
             write_lock: Mutex::new(()),
             exec_allow: std::sync::Mutex::new(Vec::new()),
+            exec_deny: std::sync::Mutex::new(Vec::new()),
+            local_cmds: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    pub fn set_exec_deny(&self, v: Vec<String>) {
+        *self.exec_deny.lock().unwrap() = v;
+    }
+
+    pub fn exec_deny(&self) -> Vec<String> {
+        self.exec_deny.lock().unwrap().clone()
+    }
+
+    pub fn set_local_cmds(&self, v: Vec<String>) {
+        *self.local_cmds.lock().unwrap() = v.into_iter().collect();
+    }
+
+    /// 本地有没有这个命令（`name` 要先用 `exec_cmd_name` 规范化）。`None` = 不知道。
+    pub fn has_local_cmd(&self, name: &str) -> Option<bool> {
+        let s = self.local_cmds.lock().unwrap();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.contains(name))
         }
     }
 

@@ -26,7 +26,7 @@ use fscore::Core;
 use hub::Hub;
 #[cfg(any(target_os = "linux", windows))]
 use rfs_proto::{
-    check_exec_cmd, check_mount_name, read_frame, Hello, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
+    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, Hello, InventoryUpdate, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
     VERSION_CODE,
 };
 #[cfg(any(target_os = "linux", windows))]
@@ -161,15 +161,52 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
         .exec_allow
         .iter()
         .take(64)
+        .filter(|n| check_exec_entry(n).is_ok())
+        .cloned()
+        .collect();
+    let deny: Vec<String> = hello
+        .exec_deny
+        .iter()
+        .take(256)
         .filter(|n| check_exec_cmd(n).is_ok())
         .cloned()
         .collect();
+    let cmds = sanitize_cmds(hello.local_cmds.clone());
     if !allow.is_empty() {
-        info!("[{name}] local command execution enabled for: {}", allow.join(","));
+        info!(
+            "[{name}] local command execution enabled for: {} ({} commands available locally)",
+            allow.join(","),
+            cmds.len()
+        );
     }
-    net.set_exec_allow(allow);
+    net.set_exec_allow(allow.clone());
+    net.set_exec_deny(deny.clone());
+    net.set_local_cmds(cmds.clone());
+    #[cfg(windows)]
+    exec::sync_shims(allow.clone(), deny.clone(), cmds);
+    #[cfg(not(windows))]
+    drop(cmds);
     if let Some(old) = net.replace_conn(Some(conn.clone())) {
         old.close(REPLACED_CODE.into(), b"replaced by a new connection with the same name");
+    }
+    // 本地端装了新工具时会另开一条单向流发来更新；连接断开时这个循环自然结束
+    if !allow.is_empty() {
+        let (upd_conn, upd_net) = (conn.clone(), slot.net.clone());
+        tokio::spawn(async move {
+            while let Ok(mut urx) = upd_conn.accept_uni().await {
+                let u: Result<InventoryUpdate> = read_frame(&mut urx).await;
+                if let Ok(u) = u {
+                    if upd_net.is_current(&upd_conn) {
+                        let cmds = sanitize_cmds(u.local_cmds);
+                        upd_net.set_local_cmds(cmds.clone());
+                        #[cfg(windows)]
+                        exec::sync_shims(allow.clone(), deny.clone(), cmds);
+                        #[cfg(not(windows))]
+                        drop(cmds);
+                    }
+                }
+            }
+        });
     }
 
     let reason = conn.closed().await;
@@ -191,6 +228,12 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
         core.reset_caches();
     }
     Ok(())
+}
+
+/// 本地端报上来的命令清单来自对端，不能信任：限制数量，逐个检查格式。
+#[cfg(any(target_os = "linux", windows))]
+fn sanitize_cmds(v: Vec<String>) -> Vec<String> {
+    v.into_iter().take(8192).filter(|n| check_exec_cmd(n).is_ok()).collect()
 }
 
 /// 每个名字各自的块缓存上限（MB），默认 256。内存很小的机器（如 286MB 可用的 Alpine）可设为 32–64。

@@ -13,10 +13,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// v2：Hello 增加 `mount`（本地端指定的名字），支持一台服务器同时服务多个用户。
 /// v3：`Entry` 增加 `link_target`；新增 `SetMode`（chmod）、`SetTimes`（改时间戳）、`Symlink`（创建符号链接）。
 ///     与旧版本不兼容：服务器端和本地端要一起升级。
+/// v6：任意命令。`--exec-allow` 可以是 `*`（该目录里运行的任何命令都在本地执行，除去 `--exec-deny` 和“只能在服务器上跑”的默认清单）；
+///     `Hello` 增加 `exec_deny` 和 `local_cmds`（本地 PATH 里有哪些命令，之后用 `InventoryUpdate` 持续刷新）；
+///     `ExecSpec.argv[0]` 可以是挂载目录里的程序路径（`./gradlew`、`target/debug/app`）。
 /// v5：`ExecSpec` 增加 `server_win`（服务器是 Windows：挂载路径是 `X:` 这种盘符、用反斜杠、不区分大小写）。
 /// v4：`Hello` 增加 `exec_allow`（本地端允许服务器在本地执行的命令白名单）；新增 `Op::Exec`（在本地电脑上执行命令，
 ///     输出实时回传）以及配套的 `ExecIn` / `ExecOut`；`rfs-run` 与 `rfs-mounter` 之间的 `ShimRequest`。
-pub const PROTO_VERSION: u32 = 5;
+pub const PROTO_VERSION: u32 = 6;
 /// 命令输出每一帧的最大字节数。
 pub const EXEC_CHUNK: usize = 32 * 1024;
 /// 本地端默认放行的环境变量（其余一律丢弃，PATH、LD_PRELOAD、NODE_OPTIONS 这类能改变程序行为的绝不在内）。
@@ -203,11 +206,74 @@ pub struct Hello {
     /// 本地端指定的名字（`rfs-provider --name`）。服务器端把这个本地端挂载到 `<mount-root>/<名字>`，
     /// 不同名字互不影响（各自独立的连接、缓存和序号）。规则见 [`check_mount_name`]。
     pub mount: String,
-    /// 本地端允许服务器在本地执行的命令（白名单，已规范化的命令名）。空 = 没有开启命令执行。
+    /// 本地端允许服务器在本地执行的命令（已规范化的命令名）。空 = 没有开启命令执行；含 `*` = 任何命令。
     pub exec_allow: Vec<String>,
+    /// 本地端明确拒绝的命令（即使 `exec_allow` 是 `*` 也不执行）。
+    pub exec_deny: Vec<String>,
+    /// 本地 PATH 里有哪些命令（规范化后的名字）。服务器据此判断“本地有没有这个命令”：没有就在服务器上运行。
+    pub local_cmds: Vec<String>,
+}
+
+/// 本地端发现 PATH 里的命令有变化（装了新工具）时，在连接上另开一条单向流发来的更新。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InventoryUpdate {
+    pub local_cmds: Vec<String>,
 }
 
 // ------------------------------------------------------------------ 在本地执行命令
+
+/// `--exec-allow` 里表示“任何命令”的写法。
+pub const EXEC_ANY: &str = "*";
+
+/// 默认只在服务器上运行的命令（只有 `--exec-allow *` 时才起作用；明确列出的白名单不受影响）。
+/// 原则：只放“这台服务器本身”才有意义的东西——
+///   - 解释器和包装器（sh、bash、env、sudo、timeout、xargs ……）：它们自己留在服务器上，
+///     它们接着启动的命令仍然会被单独判断，所以 `timeout 60 cargo test`、`bash -c "npm test"` 里的 cargo、npm 照样在本地跑；
+///   - 没有伪终端就没法用的交互程序（vim、less、top、tmux ……）；
+///   - 服务器的系统管理、进程、网络、身份信息（systemctl、apt、ps、kill、ip、hostname、whoami ……）；
+///   - 远程登录（ssh、scp ……）和这套工具自己。
+/// 其余一切——编译器、解释器、包管理器、git、grep、find、curl、测试框架、项目里的脚本——都在本地执行：
+/// 文件就在本地，在本地跑既快又和你平时的环境一致，本地启动的服务（`npm run dev`）用 `curl localhost` 也能访问到。
+/// 想增减：服务器上设环境变量 `RFS_SERVER_ONLY=a,b`（追加），你的电脑上用 `--exec-deny`（拒绝）。
+pub const SERVER_ONLY_DEFAULT: &[&str] = &[
+    // 解释器、包装器
+    "sh", "bash", "zsh", "dash", "ash", "fish", "ksh", "mksh", "csh", "tcsh", "busybox", "login",
+    "cmd", "powershell", "pwsh", "wsl", "explorer", "conhost",
+    "env", "sudo", "su", "doas", "nohup", "timeout", "time", "nice", "ionice", "xargs", "setsid",
+    "stdbuf", "watch", "chroot", "unshare", "nsenter", "script", "flock", "taskset", "strace",
+    "ltrace",
+    // 需要真正终端的交互程序
+    "vi", "vim", "nvim", "nano", "emacs", "less", "more", "most", "man", "top", "htop", "btop",
+    "tmux", "screen", "mc",
+    // 系统管理
+    "systemctl", "service", "journalctl", "apt", "apt-get", "apt-cache", "dpkg", "apk", "yum",
+    "dnf", "rpm", "pacman", "snap", "mount", "umount", "fusermount", "fusermount3", "modprobe",
+    "sysctl", "dmesg", "lsmod", "useradd", "userdel", "usermod", "groupadd", "passwd", "crontab",
+    "shutdown", "reboot", "poweroff",
+    // 进程、网络、这台机器的信息
+    "ps", "pgrep", "pkill", "kill", "killall", "free", "uptime", "vmstat", "iostat", "lsof", "ss",
+    "netstat", "ip", "ifconfig", "hostname", "hostnamectl", "uname", "whoami", "id", "who", "w",
+    "last", "lscpu", "lsblk", "df",
+    // 远程登录
+    "ssh", "scp", "sftp", "ssh-add", "ssh-agent",
+    // 这套工具自己
+    "rfs-run", "rfs-mounter", "rfs-provider", "claude",
+];
+
+/// 这个命令是否属于“只在服务器上运行”（默认清单 + `extra`）。`name` 可以带路径，会先规范化。
+pub fn is_server_only(name: &str, extra: &[String]) -> bool {
+    let n = exec_cmd_name(name);
+    SERVER_ONLY_DEFAULT.contains(&n.as_str()) || extra.iter().any(|e| exec_cmd_name(e) == n)
+}
+
+/// 白名单（或拒绝清单）里的一项：命令名，或者 `*`（仅白名单）。
+pub fn check_exec_entry(name: &str) -> std::result::Result<(), String> {
+    if name == EXEC_ANY {
+        Ok(())
+    } else {
+        check_exec_cmd(name)
+    }
+}
 
 /// 检查白名单里的一项命令名：1–64 个字符，只能含字母、数字、`-`、`_`、`.`、`+`，且以字母或数字开头。
 pub fn check_exec_cmd(name: &str) -> std::result::Result<(), String> {
@@ -240,13 +306,33 @@ pub fn exec_cmd_name(arg0: &str) -> String {
     lower
 }
 
-/// `arg0` 是否在白名单里。白名单为空、`arg0` 带路径（`./x`、`/bin/x`）都不允许：只能按名字启动。
-pub fn exec_allowed(allow: &[String], arg0: &str) -> bool {
-    if allow.is_empty() || arg0.is_empty() || arg0.contains(['/', '\\']) {
+/// 本地端是否允许执行 `arg0`。
+///   - 白名单为空：不允许；
+///   - 在 `deny` 里：不允许（即使白名单是 `*`）；
+///   - 白名单含 `*`：允许，`arg0` 可以带路径（挂载目录里的程序）；
+///   - 否则：只允许白名单里列出的命令，并且只能按名字启动，`./x`、`/bin/x` 这种带路径的不行。
+pub fn exec_allowed(allow: &[String], deny: &[String], arg0: &str) -> bool {
+    if allow.is_empty() || arg0.is_empty() {
+        return false;
+    }
+    let any = allow.iter().any(|a| a == EXEC_ANY);
+    if arg0.contains(['/', '\\']) && !any {
         return false;
     }
     let n = exec_cmd_name(arg0);
-    allow.iter().any(|a| exec_cmd_name(a) == n)
+    if n.is_empty() || deny.iter().any(|d| exec_cmd_name(d) == n) {
+        return false;
+    }
+    any || allow.iter().any(|a| exec_cmd_name(a) == n)
+}
+
+/// 服务器端判断“这条命令应不应该在本地执行”：本地端允许，并且（在 `*` 模式下）不属于只在服务器上运行的命令。
+pub fn exec_routes_local(allow: &[String], deny: &[String], server_only_extra: &[String], arg0: &str) -> bool {
+    if !exec_allowed(allow, deny, arg0) {
+        return false;
+    }
+    let any = allow.iter().any(|a| a == EXEC_ANY);
+    !(any && is_server_only(arg0, server_only_extra))
 }
 
 /// 服务器端让本地端执行的命令。
@@ -437,11 +523,15 @@ mod tests {
             applied_seq: 7,
             mount: "alice".into(),
             exec_allow: vec!["cargo".into()],
+            exec_deny: vec!["rm".into()],
+            local_cmds: vec!["cargo".into(), "zig".into()],
         };
         let bytes = bincode::serialize(&h).unwrap();
         let back: Hello = bincode::deserialize(&bytes).unwrap();
         assert_eq!((back.version, back.applied_seq, back.mount.as_str()), (PROTO_VERSION, 7, "alice"));
         assert_eq!(back.exec_allow, vec!["cargo".to_string()]);
+        assert_eq!(back.exec_deny, vec!["rm".to_string()]);
+        assert_eq!(back.local_cmds.len(), 2);
     }
 
     #[test]
@@ -451,15 +541,33 @@ mod tests {
         assert_eq!(exec_cmd_name("C:\\x\\npm.cmd"), "npm");
         assert_eq!(exec_cmd_name("/usr/bin/node"), "node");
         let allow = vec!["cargo".to_string(), "npm.cmd".to_string()];
-        assert!(exec_allowed(&allow, "cargo"));
-        assert!(exec_allowed(&allow, "npm"));
-        assert!(exec_allowed(&allow, "NPM.exe"));
-        assert!(!exec_allowed(&allow, "node"));
-        // 带路径一律不允许，空白名单一律不允许
-        assert!(!exec_allowed(&allow, "./cargo"));
-        assert!(!exec_allowed(&allow, "/usr/bin/cargo"));
-        assert!(!exec_allowed(&allow, "..\\cargo"));
-        assert!(!exec_allowed(&[], "cargo"));
+        assert!(exec_allowed(&allow, &[], "cargo"));
+        assert!(exec_allowed(&allow, &[], "npm"));
+        assert!(exec_allowed(&allow, &[], "NPM.exe"));
+        assert!(!exec_allowed(&allow, &[], "node"));
+        // 明确列出的白名单：带路径一律不允许；空白名单一律不允许；拒绝清单优先
+        assert!(!exec_allowed(&allow, &[], "./cargo"));
+        assert!(!exec_allowed(&allow, &[], "/usr/bin/cargo"));
+        assert!(!exec_allowed(&allow, &[], "..\\cargo"));
+        assert!(!exec_allowed(&[], &[], "cargo"));
+        assert!(!exec_allowed(&allow, &["cargo".to_string()], "cargo"));
+        // `*`：任何命令，可以带路径，但 deny 仍然优先
+        let any = vec!["*".to_string()];
+        let deny = vec!["rm".to_string()];
+        assert!(exec_allowed(&any, &deny, "zig"));
+        assert!(exec_allowed(&any, &deny, "./gradlew"));
+        assert!(exec_allowed(&any, &deny, "/srv/rfs/alice/target/debug/app"));
+        assert!(!exec_allowed(&any, &deny, "rm"));
+        assert!(!exec_allowed(&any, &deny, "/bin/RM.exe"));
+        assert!(!exec_allowed(&any, &deny, "dir/"));
+        // 服务器端路由：`*` 时 bash、ps 这类留在服务器；明确列出的白名单不受默认清单影响
+        assert!(exec_routes_local(&any, &[], &[], "zig"));
+        assert!(!exec_routes_local(&any, &[], &[], "bash"));
+        assert!(!exec_routes_local(&any, &[], &[], "/usr/bin/ps"));
+        assert!(!exec_routes_local(&any, &[], &["zig".to_string()], "zig"));
+        assert!(exec_routes_local(&["bash".to_string()], &[], &[], "bash"));
+        assert!(is_server_only("SSH.exe", &[]) && !is_server_only("cargo", &[]));
+        assert!(check_exec_entry("*").is_ok() && check_exec_cmd("*").is_err());
         for ok in ["cargo", "g++", "python3.12", "dotnet"] {
             assert!(check_exec_cmd(ok).is_ok(), "{ok}");
         }

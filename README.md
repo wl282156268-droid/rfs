@@ -23,9 +23,10 @@ v0.3（多用户支持、`--name` 参数、协议升到 v2）同样是在没有 
 再用 `scripts/verify-multiuser.sh` 验证服务端行为。
 **v0.3 与旧版本的协议不兼容**：服务器端和本地端要一起升级。
 
-v0.4（在本地电脑上执行服务器的命令：新增 `rfs-run`、`--exec-allow`、`--pin`，协议升到 v5；Linux 和 Windows 服务端都支持）也是在没有 Rust 工具链的环境里写的，
+v0.4（在本地电脑上执行服务器的命令：新增 `rfs-run`、`--exec-allow`、`--pin`，协议升到 v6；任何命令、Linux 和 Windows 服务端都支持）的 Rust 部分也是在没有 Rust 工具链的环境里写的，
 **没有编译、没有运行过**。请先跑 `cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`，
 再用 `scripts/verify-exec.sh` 做端到端验证（它会逐项检查下面“在本地执行命令”一节里承诺的行为）。
+其中 **LD_PRELOAD 钩子是 C 写的，已经在 glibc 上真实编译并测试过**（`bash scripts/test-hook.sh`，28 项检查，只需要 cc 和 bash；musl/Alpine 上请在你的服务器上也跑一遍）。
 Windows 服务端的命令转发没有任何自动化测试能在 Linux 上覆盖到命名管道和 PATH 设置的部分，请按 `BUILD-WINDOWS.md` 最后的检查清单在真实的 Windows 上过一遍。
 **v0.4 与旧版本的协议不兼容**，三个程序要一起升级。
 
@@ -107,61 +108,80 @@ Windows 服务端（WinFsp 只有一个盘符）目前仍是单用户：第一�
 
 ## 在本地执行命令（rfs-run）
 
-目标：文件和环境都在你的电脑上，服务器上敲 `cargo build`、`npm test`、`dotnet build` 时，**命令本身也在你的电脑上跑**，输出和退出码原样回到服务器，
-Claude Code 在服务器上照常工作，不需要改任何习惯。
+目标：文件和环境都在你的电脑上，服务器上在挂载目录里敲的**任何命令**——`cargo build`、`./gradlew test`、`zig build`、`python manage.py test`、`git status`、项目里的 `./build.sh`、刚在本地编出来的 `target/debug/app`——
+**命令本身也在你的电脑上跑**，输出和退出码原样回到服务器。Claude Code 在服务器上照常工作，不需要改任何习惯，也不需要事先告诉系统“有哪些命令”（开发环境是多变的）。
+
+### 原理：拦截“启动程序”，而不是维护一份命令清单
+
+Linux 服务器上有三层，从强到弱：
+
+1. **LD_PRELOAD 钩子**（`rfs-run/hook/rfs_hook.c`，`rfs-run setup` 用服务器上的 cc 编译）：钩住 `execve`、`execvp`、`posix_spawn` 这一族。
+   只要一个进程的**当前目录在挂载目录里**，它启动的任何程序——不论是按名字、绝对路径还是 `./x` 相对路径——都先交给 `rfs-run` 判断。覆盖 shell、Node、Python、Rust 等一切会启动子进程的程序。
+2. **command_not_found 处理**（bash 的 `command_not_found_handle`、zsh 的 `command_not_found_handler`）：服务器上根本没装、只有你的电脑上才有的命令（`zig`、`bazel`、公司内部工具）找不到时，转给 `rfs-run`。
+3. **PATH 里的同名代理**（`cargo`→`rfs-run` 等）：补充手段，给环境里没有 LD_PRELOAD 的进程（systemd 服务等）用。
+
+`rfs-run` 拿到命令后问 `rfs-mounter`，由它按下面的条件决定去向。**不满足任何一条，命令都原样在服务器上运行**（`exec`，argv、环境、工作目录都不变），所以没开这个功能、或者你的电脑没连上时，体验和以前完全一样。
 
 ```
-服务器：cargo build ──(PATH 里的代理 rfs-run)──▶ rfs-mounter ──QUIC──▶ rfs-provider ──▶ 你电脑上的 cargo build
-                  ◀── stdout / stderr 实时回传、退出码 ◀──────────────────────────────────┘
+命令 ──钩子──▶ rfs-run ──本机通道──▶ rfs-mounter ──判断──▶ 本地：QUIC ──▶ rfs-provider ──▶ 你电脑上执行
+                                                    └────▶ 服务器：原样 exec（什么都没变）
 ```
+
+在本地执行，当且仅当：
+- 当前目录在某个挂载目录里；
+- 你的电脑连着，并且开启了执行（`--exec-allow`）；
+- 命令没有被你的 `--exec-deny` 拒绝；
+- 在 `*` 模式下，命令不属于“只在服务器上运行”的默认清单（见下）；
+- 按名字找的命令，你的电脑 PATH 里真的有它（本地没有就留在服务器上）；挂载目录里的程序（`./gradlew`）则直接用你电脑上的那个文件。
 
 ### 设置（各做一次）
 
-服务器：
+服务器（需要有 C 编译器：Alpine `apk add gcc musl-dev`，Debian/Ubuntu `apt install gcc`）：
 
 ```
 rfs-mounter 0.0.0.0:7000 ~/rfs     # 启动日志里有 "server certificate fingerprint (rfs-provider --pin): <64 位十六进制>"
-rfs-run setup                      # 为 cargo、npm、dotnet ... 建立代理。root：装进 /usr/local/bin，立即生效，不改任何配置；
-                                   # 普通用户：装进 ~/.rfs/bin 并写进 PATH 最前面（新开终端后生效）
+rfs-run setup                      # 编译并启用钩子；root 装进 /usr/local/bin 和 /usr/local/lib，普通用户装进 ~/.rfs
 ```
 
 你的电脑（`--pin` 和 `--exec-allow` 必须一起给）：
 
 ```
-rfs-provider 服务器地址:7000 /项目目录 --name alice \
-    --pin <上面的指纹> --exec-allow cargo,rustc,npm,node,dotnet
+rfs-provider 服务器地址:7000 /项目目录 --name alice --pin <上面的指纹> --exec-allow '*'
 ```
 
-之后在服务器的 `~/rfs/alice`（或它的子目录）里直接敲 `cargo build`，就是在你的电脑上编译；`cargo` 生成的 `target/` 也直接落在你的电脑上。
-`rfs-run doctor` 可以检查整条链路；在 Claude Code 里让它执行 `command -v cargo`，应当指向代理（`/usr/local/bin/cargo` 或 `~/.rfs/bin/cargo`）。
-（普通用户装在 `~/.rfs/bin` 时，PATH 要新开终端或重新登录才生效，已经在运行的 VS Code 服务端 / Claude Code 要重新连接或重启一次。）
+`--exec-allow '*'` 就是“任何命令”。想收紧就改成明确的清单（`--exec-allow cargo,npm,dotnet`：只允许按名字启动清单里的命令，`./x` 这类带路径的不行），
+或者 `*` 加拒绝清单（`--exec-deny rm,git`）。
+设置之后**新开一个终端**（或 `. ~/.profile`），**在新终端里重新启动 Claude Code / VS Code 服务端**——它们要继承新的环境变量（LD_PRELOAD、RFS_HOOK_ROOT）。
+`rfs-run doctor` 检查整条链路：socket、钩子环境变量是否生效、当前目录是否在挂载里。
 
-### 行为
+### 哪些在本地、哪些留在服务器
 
-- **无感**：只有同时满足“当前目录在某个挂载目录里”“你的电脑开启了命令执行”“这个命令在你的 `--exec-allow` 里”才走本地；
-  其余任何情况（在挂载目录之外、没开启、不在白名单里、rfs-mounter 没运行……）都直接在服务器上运行真正的命令，和没装代理一样。
+`*` 模式下，**默认全部在本地**——文件就在本地，在本地跑既快（`git status`、`grep -r`、`find` 不再经过网络文件系统）又和你平时的环境一致，
+而且你在本地启动的服务（`npm run dev`）用 `curl localhost:3000` 也能访问到。只有这几类留在服务器上（`rfs_proto::SERVER_ONLY_DEFAULT`）：
+
+- **shell 和包装器**：sh、bash、zsh、env、sudo、timeout、xargs、nohup ……它们自己留在服务器上，**它们接着启动的命令仍然会被单独判断**，
+  所以 `timeout 60 cargo test`、`bash -c "npm test | tee log"` 里的 cargo、npm、tee 照样在本地跑。
+  这一点很重要：Claude Code 的 Bash 工具用 `bash -c` 加载服务器上的 shell 快照文件、把当前目录写进服务器的 /tmp，整个搬到你电脑上会直接失效。
+- **需要真正终端的交互程序**（没有伪终端）：vim、nano、less、man、top、tmux ……
+- **这台服务器本身的东西**：systemctl、apt/apk、mount、ps、kill、ip、hostname、whoami、df ……
+- **远程登录**：ssh、scp、sftp；以及这套工具自己、claude。
+
+调整：服务器上设环境变量 `RFS_SERVER_ONLY=a,b` 追加；你的电脑上用 `--exec-deny` 拒绝（拒绝清单优先于一切）。
+明确列出的白名单（不用 `*`）不受默认清单影响：你写了 `--exec-allow bash`，bash 就会在本地跑。
+
+### 其他行为
+
+- **新装的工具自动发现**：`rfs-provider` 把你电脑 PATH 里有哪些命令告诉服务器，并且每 30 秒看一眼，装了新工具不用重启任何东西。
 - **工作目录对应**：服务器上的 `~/rfs/alice/sub` ↔ 你电脑上的 `<项目目录>/sub`。
-- **路径改写**：命令参数里的服务器路径（`~/rfs/alice/...`，含 `--manifest-path=...` 这种）会换成本地路径；
-  命令输出里出现的本地项目路径（编译错误、Python/Node 的堆栈）会换成服务器路径，Claude Code 才能顺着报错找到文件。Windows 路径的反斜杠也会换成正斜杠。
+- **路径替换**：命令参数里的服务器路径（`~/rfs/alice/...`，含 `--manifest-path=...` 这种）会换成本地路径；
+  输出里出现的本地项目路径（编译错误、Python/Node 的堆栈）会换成服务器路径，Claude Code 才能顺着报错找到文件。
 - **输入输出**：stdout、stderr 分开实时回传，stdin 会传给本地命令，退出码原样返回；Ctrl-C（SIGINT / SIGTERM）会转给本地的命令及其子进程，连按三次 Ctrl-C 直接放弃等待。
-- **本地的环境**：命令用你电脑上的 PATH、工具链、缓存、凭据运行。服务器传来的环境变量只放行 `CI`、`NO_COLOR`、`FORCE_COLOR`、`CARGO_TERM_COLOR`、`RUST_BACKTRACE`、`RUST_LOG`、`NODE_ENV` 等少数几个，
-  可以用 `--exec-env A,B` 追加。
+- **本地的环境**：命令用你电脑上的 PATH、工具链、缓存、凭据运行。服务器传来的环境变量只放行 `CI`、`NO_COLOR`、`FORCE_COLOR`、`CARGO_TERM_COLOR`、`RUST_BACKTRACE`、`RUST_LOG`、`NODE_ENV` 等少数几个，可以用 `--exec-env A,B` 追加。
 - **命令结束后**：服务器会丢掉这个名字的缓存（本地文件可能变了很多），之后重新读取。
 - **断线**：命令执行中连接断了，本地的命令会被终止（不会留下无人看管的进程）。命令不是幂等的，所以**不会自动重试**。
-- **你的电脑离线或已主动退出**：命令会报清楚的错并失败，**不会**悄悄退回服务器上运行（那样会在一个断开的挂载里以很难懂的方式失败）。
-- **VS Code**：不需要改 `tasks.json`，任务里写普通的 `cargo build`、`npm run build` 就行（在服务器上运行的 VS Code 里同样走 PATH 里的代理）。
-  编译报错里的路径会被换成服务器上的路径，问题面板里点击即可跳转。`rfs-run cargo build` 这种显式写法只是备用，日常不需要。
-- **默认代理的命令**：cargo、rustc、node、npm、npx、yarn、pnpm、bun、deno、tsc、python、python3、pip、pip3、pytest、uv、poetry、dotnet、go、java、javac、mvn、gradle、make、cmake、ninja、gcc、g++、cc、c++、clang、clang++。
-  `rfs-run setup --add git` 追加（git 在本地运行很合适：`.git` 就在你电脑上），`--only` 只代理你指定的，`rfs-run remove` 撤销。
-
-### 限制
-
-- **没有伪终端**：stdout 不是终端，所以彩色输出靠 `rfs-run` 在你于终端里敲命令时自动加上 `CARGO_TERM_COLOR=always` 之类的变量来保留；
-  需要真正终端的交互程序（vim、`python` 无参数进入的 REPL）不支持，不带参数且 stdin 是终端的命令会直接在服务器上运行。
-- 路径改写按“完整的路径段”匹配；路径里含空格时，Windows 项目路径里空格之后的反斜杠不会换成正斜杠。
-- 本机 socket 默认 `/tmp/rfs-exec-<用户id>.sock`、权限 0600，只有运行 rfs-mounter 的用户（和 root）能用。
-  rfs-mounter 以 root 运行、你用别的用户登录时，给 rfs-mounter 设置 `RFS_EXEC_SOCK_MODE=666`（或 660 加合适的组）。
-- 本地端可以是 Windows、macOS、Linux；服务端可以是 Linux 或 Windows（见下一节）。
+- **你的电脑离线或已主动退出**：命令会报清楚的错并失败，**不会**悄悄退回服务器上运行。
+- **性能**：挂载目录里每启动一个程序，钩子会多一次进程启动和一次本机通道往返（几毫秒）。不在挂载目录里的进程只多一次 `getcwd`。
+- **随时关掉**：`RFS_HOOK_DISABLE=1` 暂时关掉钩子；`RFS_HOOK_SKIP=a,b` 让某些命令永远不拦截；`rfs-run remove` 撤销全部设置。
 
 ### Windows 服务器
 
@@ -170,24 +190,40 @@ rfs-mounter.exe 0.0.0.0:7000 X:     # 启动日志里有指纹；X: 是挂载出
 rfs-run.exe setup                   # 建议用管理员身份运行
 ```
 
-本地端的命令和 Linux 服务器一样（`--pin`、`--exec-allow`）。之后在 `X:\` 里（cmd、PowerShell、Git Bash、VS Code 终端和任务都行）直接敲 `cargo build`、`dotnet build`，就是在你的电脑上跑。
+本地端的命令一样（`--pin`、`--exec-allow '*'`）。Windows 没有 LD_PRELOAD 这样的机制，所以做法不同：
 
-和 Linux 的不同之处：
-
-- **代理**是 `rfs-run.exe` 的同名副本（`cargo.exe`、`dotnet.exe`……，用硬链接，几乎不占空间），程序按自己的文件名知道自己是哪条命令。
+- **按你电脑上的命令清单自动生成代理**：`rfs-mounter.exe` 收到你电脑的命令清单（并随着你装新工具持续更新）后，给每个命令在代理目录里生成一个 `rfs-run.exe` 的同名硬链接
+  （`zig.exe`、`bazel.exe` ……，几乎不占空间）。Windows 自带的命令（System32 里已有的）不生成，免得盖掉系统命令；shell 和上面的“只在服务器上运行”清单同样不生成。
+  代理目录（默认 `%USERPROFILE%\.rfs\bin`，`RFS_SHIM_DIR` 可改）由 `rfs-run.exe setup` 建好并加进 PATH。
 - **PATH**：Windows 的 PATH 是“系统在前、用户在后”。代理要排在 `C:\Program Files\dotnet`、`nodejs` 这些系统级安装之前，就必须写进**系统 PATH**，所以 `setup` 需要管理员身份；
   不是管理员时它会退而写用户 PATH，并明确提醒你（那种情况下系统级安装的命令仍会排在前面，代理不生效）。新开的终端、重新连接的 VS Code 才会看到新的 PATH。
 - **路径替换**：服务器路径是 `X:\...`。参数里的 `X:\src\a.rs`、`x:/src/a.rs`（不区分大小写）会换成本地路径；输出里的本地路径会换成 `X:\...`（反斜杠），所以报错点得开。
 - **本机通道**：命名管道 `\\.\pipe\rfs-exec-<用户名>`，只接受本机连接，默认权限下只有同一用户、管理员和 SYSTEM 能写入。
-- **退回服务器**：没开启、不在白名单、不在挂载盘里时，`rfs-run.exe` 会找到 PATH 里真正的命令（跳过代理目录）启动它，等它结束并带回退出码。
+- **退回服务器**：不在挂载盘里、本地没有这个命令等情况，`rfs-run.exe` 会找到 PATH 里真正的命令（跳过代理目录）启动它，等它结束并带回退出码。
+- **做不到的**：Windows 上没法在“启动进程”这一步拦截，所以**挂载盘里按路径启动的程序**（`.\app.exe`、`.\build.bat`）仍在服务器上运行；按名字敲的命令都能覆盖。需要时显式写 `rfs-run.exe .\app.exe`。
+
+### 限制
+
+- **没有伪终端**：stdout 不是终端，所以彩色输出靠 `rfs-run` 在你于终端里敲命令时自动加上 `CARGO_TERM_COLOR=always` 之类的变量来保留；
+  需要真正终端的交互程序（vim、`python` 无参数进入的 REPL）留在服务器上，不带参数且 stdin 是终端的命令也直接在服务器上运行。
+- **钩子的边界**（Linux）：对**静态链接**的程序自己启动子进程（比如 Go 编译出来的工具直接用系统调用）无效，对 setuid 程序无效，对没有继承 LD_PRELOAD 环境的进程无效
+  （这就是第 3 层 PATH 代理存在的原因）。注意只有**本机上启动的程序**才受影响：被拦截的命令一旦在你的电脑上跑起来，它的子进程当然也都在你的电脑上，不再经过钩子。
+- **只看当前目录**：钩子判断的是进程的工作目录。在 `/tmp` 里运行 `~/rfs/alice/target/debug/app`（程序在挂载里、工作目录不在）不会被拦截。
+- **物理限制**：挂载目录里如果是在服务器上编出来的 Linux 程序，而你的电脑是 macOS / Windows，它在你的电脑上当然跑不了（`exec format error`）。反过来，在你电脑上编出来的程序现在能直接在本地跑，这正是目的。
+- 路径替换按“完整的路径段”匹配；路径里含空格时，Windows 项目路径里空格之后的反斜杠不会换成正斜杠。
+- 本机 socket 默认 `/tmp/rfs-exec-<用户id>.sock`、权限 0600，只有运行 rfs-mounter 的用户（和 root）能用。
+  rfs-mounter 以 root 运行、你用别的用户登录时，给 rfs-mounter 设置 `RFS_EXEC_SOCK_MODE=666`（或 660 加合适的组）。
 
 ## 安全：请先读这一段
 
-- **在本地执行命令 = 让服务器以你的身份、在你共享的目录里运行代码。** 这是本功能的本质，白名单只限制“服务器能直接启动什么”，
-  而 cargo / npm / python 这类工具本身就会执行项目里的任意代码（build.rs、npm scripts、setup.py）。所以只在信任服务器、信任服务器上的 Claude Code 时开启。
+- **在本地执行命令 = 让服务器以你的身份、在你共享的目录里运行代码。** 这是本功能的本质。
+  **`--exec-allow '*'`（任何命令）是最大的授权**：服务器上的任何进程，只要工作目录在挂载里，就能在你的电脑上运行任何程序——包括 `rm`、`curl ... | sh`、读你家目录里的东西。
+  它不是“白名单”，而是“信任这台服务器和它上面跑的一切（包括 Claude Code 和它调用的工具）”。如果你不能完全信任，请改用明确的清单（`--exec-allow cargo,npm`）或者 `*` 加 `--exec-deny`。
+  即使是明确的清单，cargo / npm / python 这类工具本身也会执行项目里的任意代码（build.rs、npm scripts、setup.py），所以清单只限制“服务器能直接启动什么”，不是沙箱。
+  这一点不会因为设置了 `--pin` 而改变：`--pin` 只保证连上的是你的服务器，不保证服务器上跑的东西可信。
   已有的防护（都在你的电脑上、由 rfs-provider 自己检查，不信任服务器）：
-  默认关闭；必须用 `--exec-allow` 逐个列出命令；**必须同时给 `--pin`**，否则拒绝启动（防止有人冒充服务器）；
-  只能按命令名启动（不接受 `./x`、`/bin/x`）；工作目录必须在共享目录内；环境变量只放行固定清单；并发数有上限（`--exec-max`，默认 4）；
+  默认关闭；必须用 `--exec-allow` 明确开启；**必须同时给 `--pin`**，否则拒绝启动（防止有人冒充服务器）；`--exec-deny` 优先于一切；
+  明确清单模式下只能按命令名启动（不接受 `./x`、`/bin/x`），`*` 模式下带路径的程序必须在共享目录之内；工作目录必须在共享目录内；环境变量只放行固定清单；并发数有上限（`--exec-max`，默认 4）；
   服务器那条流一断，命令连同子进程立刻被终止。
 - **服务器身份**：`rfs-mounter` 第一次启动会生成一份证书，保存在 `~/.rfs-mounter/`（`RFS_IDENTITY_DIR` 可改），之后每次启动沿用，所以指纹不变。
   本地端用 `--pin <指纹>`（或环境变量 `RFS_PIN`）固定它：指纹不一致就连不上，握手签名照常校验，只有持有私钥的真服务器才能通过。
@@ -240,7 +276,7 @@ rfs-run.exe setup                   # 建议用管理员身份运行
 ## 打包与流水线
 
 `scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台（Linux musl 需要 Docker，产出 rfs-mounter、rfs-provider、rfs-run；macOS 只编译 rfs-provider；Windows 编译 rfs-provider.exe 和 rfs-mounter.exe）。
-`rfs-run` 只装在服务器（Linux）上，所以只打在 Linux 包里。
+`rfs-run` 装在服务器上：Linux 服务器用 Linux 包里的 `rfs-run`，Windows 服务器用 Windows 包里的 `rfs-run.exe`；macOS 不需要。
 
 `azure-pipelines.yml` 是对应的 Azure Pipelines 流水线：
 
@@ -256,4 +292,5 @@ rfs-run.exe setup                   # 建议用管理员身份运行
 `scripts/` 下的 `verify-conflicts.sh`、`net-perf.sh`、`bench-cold-read.sh`、`diag-write-latency.sh` 都在装有 cargo 并能使用 FUSE 的 Linux 里运行
 （它们以 `mounter ... /mnt` + `provider ... --name rfs` 启动，所以挂载点仍是 `/mnt/rfs`）。
 新增的 `verify-multiuser.sh` 验证多用户隔离、同名顶替、白名单和名字校验。
-`verify-exec.sh` 验证在本地执行命令：`--pin` 强制、命令确实在本地跑、退出码和 stdin/stdout/stderr、路径改写、不在白名单或挂载目录之外时退回服务器、符号链接代理、Ctrl-C 终止、指纹不对连不上、本地端离开后报错。
+`test-hook.sh` 测试 LD_PRELOAD 钩子（只要 cc 和 bash，不需要 Rust 和 FUSE，28 项检查）。
+`verify-exec.sh` 验证在本地执行命令（含“任何命令”：项目脚本、只装在本地的命令、新装工具自动发现、shell 留在服务器、`--exec-deny`）：`--pin` 强制、命令确实在本地跑、退出码和 stdin/stdout/stderr、路径改写、不在白名单或挂载目录之外时退回服务器、符号链接代理、Ctrl-C 终止、指纹不对连不上、本地端离开后报错。

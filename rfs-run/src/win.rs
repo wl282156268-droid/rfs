@@ -38,7 +38,8 @@ rfs-run —— 把服务器上的命令交给你的电脑执行（Windows 服务
 用法：
   rfs-run setup [--dir 目录] [--add a,b] [--only a,b] [--no-path]
         一次性设置：在目录（默认 %USERPROFILE%\\.rfs\\bin）里为 cargo、npm、dotnet ... 建立同名的 .exe 代理，
-        并把该目录加到 PATH 的最前面。用管理员身份运行时写进系统 PATH（才能排在 C:\\Program Files 里的
+        并把该目录加到 PATH 的最前面。之后只要你的电脑允许（rfs-provider --exec-allow '*'），
+        rfs-mounter.exe 还会按你电脑上【所有】命令自动补充代理（装了新工具 30 秒内就有），不再局限于这份默认清单。用管理员身份运行时写进系统 PATH（才能排在 C:\\Program Files 里的
         dotnet、node 之前）；否则写进用户 PATH，系统级安装的命令可能仍然排在它前面。
         --add 追加命令（例如 git），--only 只代理你指定的命令，--no-path 不修改 PATH。
   rfs-run remove [--dir 目录]     撤销 setup

@@ -15,7 +15,7 @@ use crate::hub::{Hub, Slot};
 use crate::net::NetErr;
 use anyhow::{anyhow, Result};
 use rfs_proto::{
-    check_mount_name, exec_allowed, locate_windows, read_frame, write_frame, ExecIn, ExecOut, ExecSpec,
+    check_mount_name, exec_cmd_name, exec_routes_local, locate_windows, read_frame, write_frame, ExecIn, ExecOut, ExecSpec,
     Op, Request, ShimRequest, PROTO_VERSION,
 };
 use std::path::{Component, Path, PathBuf};
@@ -26,17 +26,67 @@ use tracing::{info, warn};
 
 pub struct ExecServer {
     task: tokio::task::JoinHandle<()>,
-    /// 退出时要删掉的文件（Linux 的 socket 文件）。
-    cleanup: Option<PathBuf>,
+    /// 退出时要删掉的文件（Linux 的 socket 文件和它旁边的 .root 文件）。
+    cleanup: Vec<PathBuf>,
 }
 
 impl ExecServer {
     pub fn stop(self) {
         self.task.abort();
-        if let Some(p) = &self.cleanup {
+        for p in &self.cleanup {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// 只在服务器上运行的命令的追加清单（`RFS_SERVER_ONLY=a,b`），在默认清单之外。
+pub fn server_only_extra() -> Vec<String> {
+    std::env::var("RFS_SERVER_ONLY")
+        .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Windows 服务器没有办法在“启动进程”这一步拦截，所以按本地的命令清单给每个命令生成一个同名代理（rfs-run.exe 的硬链接），
+/// 放在 `rfs-run.exe setup` 建好并加进 PATH 的目录里（`RFS_SHIM_DIR` 可改，默认 `%USERPROFILE%\.rfs\bin`）。
+/// Windows 自带的命令（System32 里已经有的）不生成，免得盖掉系统命令。
+#[cfg(windows)]
+pub fn sync_shims(allow: Vec<String>, deny: Vec<String>, cmds: Vec<String>) {
+    tokio::task::spawn_blocking(move || {
+        let dir = match std::env::var_os("RFS_SHIM_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => match std::env::var_os("USERPROFILE") {
+                Some(h) => PathBuf::from(h).join(".rfs").join("bin"),
+                None => return,
+            },
+        };
+        let me = dir.join("rfs-run.exe");
+        if !me.is_file() {
+            warn!(
+                "没有找到 {}：请先在这台服务器上运行 rfs-run.exe setup，否则本地命令的代理不会自动生成",
+                me.display()
+            );
+            return;
+        }
+        let extra = server_only_extra();
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let sys_dirs = [root.join("System32"), root.clone()];
+        let mut made = 0;
+        for c in &cmds {
+            if !exec_routes_local(&allow, &deny, &extra, c) {
+                continue;
+            }
+            let link = dir.join(format!("{c}.exe"));
+            if link.exists() || sys_dirs.iter().any(|d| d.join(format!("{c}.exe")).exists()) {
+                continue;
+            }
+            if std::fs::hard_link(&me, &link).is_ok() || std::fs::copy(&me, &link).is_ok() {
+                made += 1;
+            }
+        }
+        if made > 0 {
+            info!("为本地的 {made} 个命令生成了代理（{}）", dir.display());
+        }
+    });
 }
 
 /// 命令转发作用在哪里。
@@ -97,6 +147,9 @@ mod listen {
             Err(_) => 0o600,
         };
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        // 把挂载根目录记在 socket 旁边：`rfs-run setup` 据此知道要拦截哪个目录，不用你再手动指定
+        let root_file = PathBuf::from(format!("{}.root", path.display()));
+        let _ = std::fs::write(&root_file, root.to_string_lossy().as_bytes());
         info!("exec socket: {} (mode {:o})；服务器上的 rfs-run 通过它把命令交给本地电脑", path.display(), mode);
 
         let target = Target::Root(root);
@@ -118,7 +171,7 @@ mod listen {
                 }
             }
         });
-        Ok(ExecServer { task, cleanup: Some(path) })
+        Ok(ExecServer { task, cleanup: vec![path, root_file] })
     }
 }
 
@@ -166,7 +219,7 @@ mod listen {
                 }
             }
         });
-        Ok(ExecServer { task, cleanup: None })
+        Ok(ExecServer { task, cleanup: Vec::new() })
     }
 }
 
@@ -209,10 +262,10 @@ fn locate(root: &Path, cwd: &str) -> Option<(String, String)> {
 }
 
 async fn plan(hub: &Hub, target: &Target, req: &ShimRequest) -> Plan {
-    let Some(arg0) = req.argv.first() else {
+    let Some(first) = req.argv.first() else {
         return Plan::Fallback("空命令".into());
     };
-    let (slot, rel, server_prefix, server_win) = match target {
+    let (slot, rel, server_prefix, server_win, mount_dir) = match target {
         Target::Root(root) => {
             let Some((name, rel)) = locate(root, &req.cwd) else {
                 return Plan::Fallback("当前目录不在 rfs 挂载目录里".into());
@@ -220,7 +273,8 @@ async fn plan(hub: &Hub, target: &Target, req: &ShimRequest) -> Plan {
             let Some(slot) = hub.existing(&name).await else {
                 return Plan::Fallback(format!("{name} 还没有本地端连上来"));
             };
-            (slot, rel, root.join(&name).to_string_lossy().into_owned(), false)
+            let dir = root.join(&name);
+            (slot, rel, dir.to_string_lossy().into_owned(), false, Some(dir))
         }
         Target::Mount(mp) => {
             let Some(rel) = locate_windows(mp, &req.cwd) else {
@@ -229,11 +283,32 @@ async fn plan(hub: &Hub, target: &Target, req: &ShimRequest) -> Plan {
             let Some(slot) = hub.fixed_slot() else {
                 return Plan::Fallback("没有可用的挂载".into());
             };
-            (slot, rel, mp.trim_end_matches(['/', '\\']).to_string(), true)
+            (slot, rel, mp.trim_end_matches(['/', '\\']).to_string(), true, None)
         }
     };
-    if !exec_allowed(&slot.net.exec_allow(), arg0) {
-        return Plan::Fallback("本地端没有开启命令执行，或这个命令不在它的白名单里".into());
+
+    // rfs-run 对带路径的命令发来的是服务器上的绝对路径。
+    //   - 在挂载目录里（./gradlew、target/debug/app）：原样交给本地端，它会换成本地路径；
+    //   - 在挂载目录之外（/usr/bin/python3）：服务器上的路径在本地没有意义，改成按名字在本地找。
+    let mut argv = req.argv.clone();
+    let has_sep = first.contains(['/', '\\']);
+    let inside_mount = has_sep
+        && match &mount_dir {
+            Some(d) => Path::new(first).starts_with(d),
+            None => false,
+        };
+    if has_sep && !inside_mount {
+        argv[0] = first.rsplit(['/', '\\']).next().unwrap_or(first).to_string();
+    }
+
+    let allow = slot.net.exec_allow();
+    let deny = slot.net.exec_deny();
+    if !exec_routes_local(&allow, &deny, &server_only_extra(), &argv[0]) {
+        return Plan::Fallback("本地端没有开启命令执行，或这个命令不允许在本地执行".into());
+    }
+    // 按名字找的命令：本地要真的有它。没有（比如只装在服务器上的程序）就留在服务器上运行
+    if !inside_mount && slot.net.has_local_cmd(&exec_cmd_name(&argv[0])) == Some(false) {
+        return Plan::Fallback("你的电脑上没有这个命令".into());
     }
     if slot.net.is_locked() {
         return Plan::Fail(
@@ -242,13 +317,7 @@ async fn plan(hub: &Hub, target: &Target, req: &ShimRequest) -> Plan {
     }
     Plan::Run {
         slot,
-        spec: ExecSpec {
-            argv: req.argv.clone(),
-            cwd: rel,
-            env: req.env.clone(),
-            server_prefix,
-            server_win,
-        },
+        spec: ExecSpec { argv, cwd: rel, env: req.env.clone(), server_prefix, server_win },
     }
 }
 
