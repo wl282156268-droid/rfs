@@ -243,8 +243,12 @@ build_macos() {
   log "检查 macFUSE / FUSE-T（pkg-config 的 osxfuse）"
   # 找不到时不在这里退出：继续让 cargo 编译一次，错误会写进 rfs-mounter-build.log，再统一按
   # RFS_ALLOW_MISSING_MOUNTER 处理（默认失败）
-  ensure_macos_fuse_pc || echo "!! 没有可用的 macFUSE / FUSE-T，下面的 rfs-mounter 编译预计会失败" >&2
+  local fuse_rc=0
+  ensure_macos_fuse_pc || fuse_rc=$?
+  [[ $fuse_rc -ne 0 ]] && echo "!! 没有可用的 macFUSE / FUSE-T，下面的 rfs-mounter 编译预计会失败" >&2
   {
+    echo "build.sh 版本标记：macfuse-diag-v2；ensure_macos_fuse_pc 返回 $fuse_rc"
+    echo "RFS_INSTALL_DEPS=${RFS_INSTALL_DEPS:-（未设置）}  agent 架构：$(uname -m)  macOS：$(sw_vers -productVersion 2>/dev/null || echo ?)"
     echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-（未设置）}"
     pkg-config --list-all 2>/dev/null | grep -i fuse || echo "pkg-config 里没有 fuse 相关的包"
     echo
@@ -254,7 +258,11 @@ build_macos() {
     files="rfs-mounter $files"
     rm -f "$mlog"
   else
-    tail -40 "$mlog" >&2 || true
+    # 把全部诊断集中打印在最后：无论日志怎么折叠 / 截取尾部，都能看到
+    echo "================ rfs-mounter 失败：诊断汇总 ================" >&2
+    head -8 "$mlog" >&2 || true
+    dump_macos_fuse_diag
+    tail -25 "$mlog" >&2 || true
     echo "" >&2
     echo "rfs-mounter 编译失败。macOS 上编译它需要 macFUSE（https://macfuse.github.io）或 FUSE-T（brew install --cask fuse-t）" >&2
     echo "的开发文件，以及 pkg-config（brew install pkgconf），并让 pkg-config 找得到它们的 fuse.pc（必要时设置 PKG_CONFIG_PATH）。" >&2
