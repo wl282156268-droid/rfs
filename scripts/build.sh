@@ -15,7 +15,7 @@
 #                      只想先要 rfs-provider 和 rfs-run 时，设置 RFS_ALLOW_MISSING_MOUNTER=1。完整编译输出写进 rfs-mounter-build.log。
 #                      fuser 0.14 在 macOS 上固定用 pkg-config 探测 `osxfuse >= 2.6.0`：macFUSE 自带 osxfuse.pc；
 #                      FUSE-T 只有 fuse-t.pc，本脚本会自动生成一个指向它的 osxfuse.pc（见 ensure_macos_fuse_pc）。
-#                      在流水线 / 干净的机器上设置 RFS_INSTALL_DEPS=1，脚本会在找不到 FUSE 时用 brew 安装 pkgconf 和 macFUSE / FUSE-T。
+#                      在 CI 里（检测到 TF_BUILD / CI）默认开启，本机可设置 RFS_INSTALL_DEPS=1，脚本会在找不到 FUSE 时用 brew 安装 pkgconf 和 macFUSE / FUSE-T。
 #   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）。
 #                      编译 rfs-mounter.exe 需要：MSVC 生成工具、LLVM（libclang，winfsp-sys 的 bindgen 要用）。
 #                      不需要提前安装 WinFsp（winfsp-rs 默认使用自带的导入库）；
@@ -100,6 +100,16 @@ build_linux_musl() {
 # 做法：先看 pkg-config 能不能找到 osxfuse；找不到就在临时目录里生成 osxfuse.pc 指向实际装好的库，
 # 再把该目录放进 PKG_CONFIG_PATH。RFS_INSTALL_DEPS=1 时，一个库都找不到会先用 brew 安装。
 # RFS_FUSE_LIB_DIRS（冒号分隔）仅用于脚本自测，覆盖默认的搜索目录。
+# 是否允许用 brew 自动安装依赖：RFS_INSTALL_DEPS=1/0 显式指定；没设置时，在 CI（TF_BUILD / CI / GITHUB_ACTIONS）里默认开启。
+# 这样即使流水线 YAML 没有传这个变量，托管 agent 上也会自动安装。
+want_install_deps() {
+  case "${RFS_INSTALL_DEPS:-}" in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  [[ -n "${TF_BUILD:-}${CI:-}${GITHUB_ACTIONS:-}" ]]
+}
+
 find_macos_fuse_lib() {
   local dirs="${RFS_FUSE_LIB_DIRS:-/usr/local/lib:/opt/homebrew/lib:/opt/local/lib}"
   local name d IFS=:
@@ -162,7 +172,7 @@ dump_macos_fuse_diag() {
 
 ensure_macos_fuse_pc() {
   if ! command -v pkg-config >/dev/null 2>&1; then
-    if [[ "${RFS_INSTALL_DEPS:-}" == "1" ]] && command -v brew >/dev/null 2>&1; then
+    if want_install_deps && command -v brew >/dev/null 2>&1; then
       export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 NONINTERACTIVE=1
       log "安装 pkgconf"
       brew install pkgconf || true
@@ -182,7 +192,7 @@ ensure_macos_fuse_pc() {
   # 情况 2：库已装好，只是没有 osxfuse.pc（典型：FUSE-T）→ 生成一个
   if ! find_macos_fuse_lib; then
     # 情况 3：一个库都没有 → 需要的话先装
-    if [[ "${RFS_INSTALL_DEPS:-}" == "1" ]]; then
+    if want_install_deps; then
       install_macos_fuse || true
     fi
     find_macos_fuse_lib || { dump_macos_fuse_diag; return 1; }
@@ -247,8 +257,8 @@ build_macos() {
   ensure_macos_fuse_pc || fuse_rc=$?
   [[ $fuse_rc -ne 0 ]] && echo "!! 没有可用的 macFUSE / FUSE-T，下面的 rfs-mounter 编译预计会失败" >&2
   {
-    echo "build.sh 版本标记：macfuse-diag-v2；ensure_macos_fuse_pc 返回 $fuse_rc"
-    echo "RFS_INSTALL_DEPS=${RFS_INSTALL_DEPS:-（未设置）}  agent 架构：$(uname -m)  macOS：$(sw_vers -productVersion 2>/dev/null || echo ?)"
+    echo "build.sh 版本标记：macfuse-diag-v3；ensure_macos_fuse_pc 返回 $fuse_rc"
+    echo "RFS_INSTALL_DEPS=${RFS_INSTALL_DEPS:-（未设置）}  自动安装=$(want_install_deps && echo 开 || echo 关)  TF_BUILD=${TF_BUILD:-无}  agent 架构：$(uname -m)  macOS：$(sw_vers -productVersion 2>/dev/null || echo ?)"
     echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-（未设置）}"
     pkg-config --list-all 2>/dev/null | grep -i fuse || echo "pkg-config 里没有 fuse 相关的包"
     echo
