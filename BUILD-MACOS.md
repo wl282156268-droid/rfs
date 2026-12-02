@@ -9,10 +9,17 @@ macOS 的发布包里有 `rfs-provider`、`rfs-mounter`、`rfs-run` 三个程序
 2. `rfs-mounter` 依赖 FUSE，二选一：
    - **macFUSE**：<https://macfuse.github.io>，安装后在“系统设置 → 隐私与安全性”里批准系统扩展，需要重启；
    - **FUSE-T**：`brew install --cask fuse-t`，不需要内核扩展（用本地 NFS 实现），更省事。
-3. 编译：`brew install pkgconf`，并确认 `pkg-config --cflags fuse`（macFUSE）或 `pkg-config --cflags fuse-t`（FUSE-T）能输出东西；
-   找不到时设置 `PKG_CONFIG_PATH`（macFUSE 在 `/usr/local/lib/pkgconfig`，FUSE-T 看 `brew --prefix fuse-t`）。
-   Cargo 里 `fuser` 在 macOS 上用的是 `libfuse` 特性，所以链接的是 libfuse 而不是 Linux 上的 fusermount3。
-4. `bash scripts/build.sh`，产物在 `dist/macos-<arch>/`。
+3. 编译：`brew install pkgconf`。`fuser` 在 macOS 上用的是 `libfuse` 特性，它的构建脚本固定执行
+   `pkg-config --libs --cflags osxfuse 'osxfuse >= 2.6.0'`（注意是 **osxfuse**，不是 `fuse` 或 `fuse-t`）：
+   - macFUSE 自带 `osxfuse.pc`，一般直接可用；
+   - FUSE-T 只有 `fuse-t.pc`，**没有** `osxfuse.pc`。`scripts/build.sh` 发现这种情况会自动在临时目录生成一个指向
+     `libfuse-t.dylib` 的 `osxfuse.pc`，不用手工处理。
+   自己排查时：`pkg-config --list-all | grep -i fuse` 看有哪些包；`ls /usr/local/lib | grep -i fuse` 看动态库在不在。
+4. `bash scripts/build.sh`，产物在 `dist/macos-<arch>/`（附带本文档 `README-MACOS.md`）。
+   在干净的机器 / CI 上加 `RFS_INSTALL_DEPS=1`，找不到 FUSE 时脚本会用 brew 安装 pkgconf 和 macFUSE / FUSE-T
+   （装的是编译需要的库文件；挂载还要按上面第 2 步批准系统扩展）。
+   编译失败时，完整输出和 FUSE 诊断信息在 `dist/macos-<arch>/rfs-mounter-build.log`；
+   只想先要 `rfs-provider` 和 `rfs-run` 时设置 `RFS_ALLOW_MISSING_MOUNTER=1`（这个包就缺少 `rfs-mounter`）。
 
 ## 检查清单
 

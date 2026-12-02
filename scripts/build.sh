@@ -13,6 +13,9 @@
 #                      （brew install --cask fuse-t）的开发文件，以及 pkg-config（brew install pkgconf）。
 #                      每个平台都必须有 rfs-provider、rfs-mounter、rfs-run 三个程序，所以 rfs-mounter 编译失败默认直接报错；
 #                      只想先要 rfs-provider 和 rfs-run 时，设置 RFS_ALLOW_MISSING_MOUNTER=1。完整编译输出写进 rfs-mounter-build.log。
+#                      fuser 0.14 在 macOS 上固定用 pkg-config 探测 `osxfuse >= 2.6.0`：macFUSE 自带 osxfuse.pc；
+#                      FUSE-T 只有 fuse-t.pc，本脚本会自动生成一个指向它的 osxfuse.pc（见 ensure_macos_fuse_pc）。
+#                      在流水线 / 干净的机器上设置 RFS_INSTALL_DEPS=1，脚本会在找不到 FUSE 时用 brew 安装 pkgconf 和 macFUSE / FUSE-T。
 #   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）。
 #                      编译 rfs-mounter.exe 需要：MSVC 生成工具、LLVM（libclang，winfsp-sys 的 bindgen 要用）。
 #                      不需要提前安装 WinFsp（winfsp-rs 默认使用自带的导入库）；
@@ -87,6 +90,140 @@ build_linux_musl() {
 }
 
 # ---------------------------------------------------------------------------
+# macOS：保证 pkg-config 找得到 fuser 要的 `osxfuse`。
+#
+# fuser 0.14 的 build.rs 在 macOS（libfuse 特性）上固定执行：
+#     pkg-config --libs --cflags osxfuse 'osxfuse >= 2.6.0'
+# fuser 只有手写的 FFI 声明，不编译 C 代码，所以这里真正需要的只是“链接得到 libfuse 的 dylib”：
+#   - macFUSE：自带 osxfuse.pc（库是 libosxfuse.dylib / libfuse.dylib）→ 直接可用
+#   - FUSE-T ：只有 fuse-t.pc（库是 libfuse-t.dylib），没有 osxfuse.pc → 必须由我们补一个
+# 做法：先看 pkg-config 能不能找到 osxfuse；找不到就在临时目录里生成 osxfuse.pc 指向实际装好的库，
+# 再把该目录放进 PKG_CONFIG_PATH。RFS_INSTALL_DEPS=1 时，一个库都找不到会先用 brew 安装。
+# RFS_FUSE_LIB_DIRS（冒号分隔）仅用于脚本自测，覆盖默认的搜索目录。
+find_macos_fuse_lib() {
+  local dirs="${RFS_FUSE_LIB_DIRS:-/usr/local/lib:/opt/homebrew/lib:/opt/local/lib}"
+  local name d IFS=:
+  FUSE_LIB_DIR=""; FUSE_LIB_NAME=""
+  for name in osxfuse fuse fuse-t; do
+    for d in $dirs; do
+      if [[ -e "$d/lib$name.dylib" ]]; then
+        FUSE_LIB_DIR="$d"; FUSE_LIB_NAME="$name"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+install_macos_fuse() {
+  if ! command -v brew >/dev/null 2>&1; then
+    echo "!! 没有 brew，无法自动安装 FUSE（请手动安装 macFUSE 或 FUSE-T）" >&2
+    return 1
+  fi
+  export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 NONINTERACTIVE=1
+  if ! command -v pkg-config >/dev/null 2>&1; then
+    log "安装 pkgconf"
+    brew install pkgconf || true
+  fi
+  # 每一步之后都重新找库：cask 的退出码不可靠（例如内核扩展未批准也会让安装报错，但库文件已经装好）
+  log "安装 macFUSE（cask）"
+  brew install --cask macfuse || true
+  find_macos_fuse_lib && return 0
+  log "安装 FUSE-T（cask）"
+  brew install --cask fuse-t || true
+  find_macos_fuse_lib && return 0
+  log "安装 FUSE-T（macos-fuse-t 的 tap）"
+  brew tap macos-fuse-t/homebrew-cask || true
+  brew install --cask fuse-t || true
+  find_macos_fuse_lib && return 0
+  return 1
+}
+
+# 把找不到 FUSE 时的现场信息打印出来：下一次排查不用再猜
+dump_macos_fuse_diag() {
+  {
+    echo "---------------- macOS FUSE 诊断 ----------------"
+    echo "pkg-config：$(command -v pkg-config || echo 未安装)"
+    echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-（未设置）}"
+    echo "pkg-config 里和 fuse 有关的包："
+    pkg-config --list-all 2>/dev/null | grep -i fuse || echo "  （没有）"
+    echo "各 lib 目录里的 fuse 动态库："
+    local d
+    for d in /usr/local/lib /opt/homebrew/lib /opt/local/lib; do
+      ls -1 "$d" 2>/dev/null | grep -i fuse | sed "s|^|  $d/|" || true
+    done
+    echo "/Library/Frameworks 里的 fuse："
+    ls -1d /Library/Frameworks/*[Ff]use* 2>/dev/null | sed 's/^/  /' || echo "  （没有）"
+    echo "已安装的 cask 里和 fuse 有关的："
+    (command -v brew >/dev/null 2>&1 && brew list --cask 2>/dev/null | grep -i fuse) || echo "  （没有）"
+    echo "--------------------------------------------------"
+  } >&2
+}
+
+ensure_macos_fuse_pc() {
+  if ! command -v pkg-config >/dev/null 2>&1; then
+    if [[ "${RFS_INSTALL_DEPS:-}" == "1" ]] && command -v brew >/dev/null 2>&1; then
+      export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 NONINTERACTIVE=1
+      log "安装 pkgconf"
+      brew install pkgconf || true
+    fi
+    if ! command -v pkg-config >/dev/null 2>&1; then
+      echo "!! 没有 pkg-config（brew install pkgconf）" >&2
+      return 1
+    fi
+  fi
+
+  # 情况 1：macFUSE 自带 osxfuse.pc，已经能用
+  if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
+    echo "pkg-config 已能找到 osxfuse $(pkg-config --modversion osxfuse)，无需处理"
+    return 0
+  fi
+
+  # 情况 2：库已装好，只是没有 osxfuse.pc（典型：FUSE-T）→ 生成一个
+  if ! find_macos_fuse_lib; then
+    # 情况 3：一个库都没有 → 需要的话先装
+    if [[ "${RFS_INSTALL_DEPS:-}" == "1" ]]; then
+      install_macos_fuse || true
+    fi
+    find_macos_fuse_lib || { dump_macos_fuse_diag; return 1; }
+  fi
+
+  # 安装 macFUSE 后可能已经自带了 osxfuse.pc（只是原来的 PKG_CONFIG_PATH 里没有它所在的目录）
+  local d
+  for d in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig /usr/local/share/pkgconfig /opt/local/lib/pkgconfig; do
+    if [[ -f "$d/osxfuse.pc" ]]; then
+      export PKG_CONFIG_PATH="$d${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
+        echo "使用 $d/osxfuse.pc（$(pkg-config --modversion osxfuse)）"
+        return 0
+      fi
+    fi
+  done
+
+  local pcdir
+  pcdir="$(mktemp -d "${TMPDIR:-/tmp}/rfs-pc.XXXXXX")"
+  {
+    echo "prefix=${FUSE_LIB_DIR%/lib}"
+    echo "libdir=$FUSE_LIB_DIR"
+    echo "Name: osxfuse"
+    echo "Description: osxfuse 兼容层（由 scripts/build.sh 生成），实际链接 lib${FUSE_LIB_NAME}"
+    echo "Version: 2.9.9"
+    echo "Libs: -L\${libdir} -l${FUSE_LIB_NAME}"
+    echo "Cflags:"
+  } > "$pcdir/osxfuse.pc"
+  export PKG_CONFIG_PATH="$pcdir${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+  if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
+    echo "已生成 $pcdir/osxfuse.pc → $FUSE_LIB_DIR/lib${FUSE_LIB_NAME}.dylib"
+    return 0
+  fi
+  echo "!! 生成的 osxfuse.pc 仍然无法被 pkg-config 识别" >&2
+  cat "$pcdir/osxfuse.pc" >&2
+  dump_macos_fuse_diag
+  return 1
+}
+
+# ---------------------------------------------------------------------------
 build_macos() {
   local arch_dir
   case "$ARCH" in
@@ -103,12 +240,21 @@ build_macos() {
   local files="rfs-provider rfs-run"
   # rfs-mounter 链接 macFUSE / FUSE-T 的 libfuse：这是 macOS 上唯一可能因为缺少系统组件而失败的一步
   local mlog="$out/rfs-mounter-build.log"
-  if cargo build --release -p rfs-mounter >"$mlog" 2>&1; then
+  log "检查 macFUSE / FUSE-T（pkg-config 的 osxfuse）"
+  # 找不到时不在这里退出：继续让 cargo 编译一次，错误会写进 rfs-mounter-build.log，再统一按
+  # RFS_ALLOW_MISSING_MOUNTER 处理（默认失败）
+  ensure_macos_fuse_pc || echo "!! 没有可用的 macFUSE / FUSE-T，下面的 rfs-mounter 编译预计会失败" >&2
+  {
+    echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-（未设置）}"
+    pkg-config --list-all 2>/dev/null | grep -i fuse || echo "pkg-config 里没有 fuse 相关的包"
+    echo
+  } >"$mlog" 2>&1
+  if cargo build --release -p rfs-mounter >>"$mlog" 2>&1; then
     cp "$ROOT/target/release/rfs-mounter" "$out/"
     files="rfs-mounter $files"
     rm -f "$mlog"
   else
-    tail -30 "$mlog" >&2 || true
+    tail -40 "$mlog" >&2 || true
     echo "" >&2
     echo "rfs-mounter 编译失败。macOS 上编译它需要 macFUSE（https://macfuse.github.io）或 FUSE-T（brew install --cask fuse-t）" >&2
     echo "的开发文件，以及 pkg-config（brew install pkgconf），并让 pkg-config 找得到它们的 fuse.pc（必要时设置 PKG_CONFIG_PATH）。" >&2
@@ -119,6 +265,8 @@ build_macos() {
       exit 1
     fi
   fi
+  # 随包附带 macOS 使用说明（运行 rfs-mounter 需要 macFUSE 或 FUSE-T）
+  [[ -f "$ROOT/BUILD-MACOS.md" ]] && cp "$ROOT/BUILD-MACOS.md" "$out/README-MACOS.md"
   (cd "$out" && sha $files)
   BUILT=$((BUILT + 1))
 }

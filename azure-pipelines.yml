@@ -11,6 +11,14 @@
 #   macOS Apple 芯片（macos-arm64）：只在付费的 “GitHub-hosted Agents” 池里提供，
 #                                    需要先在组织里开通该池；开通后把下面的参数 buildMacArm 改成 true
 #
+# macOS 服务端（rfs-mounter）的构建条件：
+#   - fuser 0.14 在 macOS 上固定用 pkg-config 探测 `osxfuse >= 2.6.0`。macFUSE 自带 osxfuse.pc；FUSE-T 只有 fuse-t.pc，
+#     所以 scripts/build.sh 会在需要时自动生成一个指向 FUSE-T 的 osxfuse.pc，不用在流水线里手工处理。
+#   - 流水线给打包步骤设置了 RFS_INSTALL_DEPS=1：build.sh 找不到 FUSE 时会用 brew 安装 pkgconf、macFUSE / FUSE-T。
+#     安装的是编译用的库文件；构建机上不需要（也无法）真正挂载。
+#   - 默认要求 rfs-mounter 必须编译成功（每个平台的包里都要有三个程序）。想先只出 rfs-provider / rfs-run 时，
+#     手动运行流水线时勾选参数 allowMissingMacMounter。失败时完整输出在产物里的 rfs-mounter-build.log。
+#
 # Windows 服务端（rfs-mounter.exe）的构建条件：
 #   - 构建机要有 LLVM（winfsp-sys 用 bindgen 生成绑定，需要 libclang）；下面 Windows job 里会检查，缺了用 choco 装。
 #   - 不需要在构建机上安装 WinFsp：winfsp-rs 默认使用自带的导入库，构建脚本会把 winfsp-x64.dll 复制进产物目录。
@@ -38,6 +46,10 @@ pr:
       - "*"
 
 parameters:
+  - name: allowMissingMacMounter
+    displayName: macOS 的 rfs-mounter 编译失败时继续（包里会缺少 rfs-mounter，仅用于临时排查）
+    type: boolean
+    default: false
   - name: buildMacArm
     displayName: 同时打包 macOS Apple 芯片（需要 GitHub-hosted Agents 池）
     type: boolean
@@ -124,19 +136,14 @@ stages:
               Write-Host "##vso[task.setvariable variable=LIBCLANG_PATH]C:\Program Files\LLVM\bin"
             displayName: 准备 LLVM / libclang（windows）
             condition: eq(variables['Agent.OS'], 'Windows_NT')
-          # 仅 macOS：编译 rfs-mounter 需要 macFUSE 或 FUSE-T 的开发文件和 pkg-config（尽力而为：装不上时，下面的打包步骤会报出明确的错误）
-          - bash: |
-              brew install pkgconf || true
-              brew install --cask fuse-t || brew install --cask macfuse || true
-              for d in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig /usr/local/share/pkgconfig; do
-                [ -d "$d" ] && echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]$d:${PKG_CONFIG_PATH:-}"
-              done
-              pkg-config --list-all 2>/dev/null | grep -i fuse || echo "没有找到 fuse 的 pkg-config 文件"
-            displayName: 准备 macFUSE / FUSE-T 开发文件（macos）
-            condition: eq(variables['Agent.OS'], 'Darwin')
           # Windows agent 上 bash 是 Git Bash，build.sh 靠 uname 识别 MINGW
+          # RFS_INSTALL_DEPS：macOS 上找不到 FUSE 时由 build.sh 用 brew 安装（其他系统忽略）
+          # RFS_ALLOW_MISSING_MOUNTER：只在手动勾选参数时才设置（空字符串等于没设置）
           - bash: bash scripts/build.sh
             displayName: 打包 ($(target))
+            env:
+              RFS_INSTALL_DEPS: '1'
+              RFS_ALLOW_MISSING_MOUNTER: ${{ iif(parameters.allowMissingMacMounter, '1', '') }}
           # 失败时也上传：产物目录里有 rfs-mounter-build.log（完整编译输出）
           - task: PublishPipelineArtifact@1
             displayName: 上传产物
@@ -158,18 +165,14 @@ stages:
                   rustup update stable
                   rustup default stable
                 displayName: 更新 Rust 工具链
-              - bash: |
-                  brew install pkgconf || true
-                  brew install --cask fuse-t || brew install --cask macfuse || true
-                  for d in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig /usr/local/share/pkgconfig; do
-                    [ -d "$d" ] && echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]$d:${PKG_CONFIG_PATH:-}"
-                  done
-                  pkg-config --list-all 2>/dev/null | grep -i fuse || echo "没有找到 fuse 的 pkg-config 文件"
-                displayName: 准备 macFUSE / FUSE-T 开发文件
               - bash: bash scripts/build.sh
                 displayName: 打包 (macos-arm64)
+                env:
+                  RFS_INSTALL_DEPS: '1'
+                  RFS_ALLOW_MISSING_MOUNTER: ${{ iif(parameters.allowMissingMacMounter, '1', '') }}
               - task: PublishPipelineArtifact@1
                 displayName: 上传产物
+                condition: succeededOrFailed()
                 inputs:
                   targetPath: dist/macos-arm64
                   artifact: rfs-macos-arm64

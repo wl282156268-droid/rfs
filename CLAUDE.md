@@ -6,7 +6,11 @@
 - 产物按平台分目录：`dist/linux-x86_64-musl/`、`dist/macos-<arch>/`、`dist/windows-x86_64/`。`dist/` 已加入 `.gitignore`，不提交二进制。
 - 平台能力边界：
   - Linux x86_64 musl 产物只能通过 Docker 生成（`rust:alpine`，`--platform linux/amd64`），任何宿主都走同一个容器。
-  - `rfs-mounter` 在 Linux 上用 FUSE（`fuser` 只在 `target_os = "linux"` 下声明），在 Windows 上用 WinFsp（`winfs.rs`）；macOS 上直接报错退出，不编译。
+  - `rfs-mounter` 在 Linux 上用 FUSE（`fuser` 的 `target_os = "linux"` 依赖，不需要 libfuse 开发包），在 macOS 上用 macFUSE / FUSE-T（`fuser` 的 `libfuse` 特性），在 Windows 上用 WinFsp（`winfs.rs`）。
+  - macOS 上 `fuser 0.14` 的 build.rs 固定用 pkg-config 探测 `osxfuse >= 2.6.0`（不是 `fuse` / `fuse-t`）：macFUSE 自带 `osxfuse.pc`，FUSE-T 只有 `fuse-t.pc`。
+    `build.sh::ensure_macos_fuse_pc` 负责：已有则不动；只有库没有 `.pc` 就生成垫片 `osxfuse.pc`；`RFS_INSTALL_DEPS=1` 且什么都没有时用 brew 安装。
+    fuser 只有手写 FFI、不编译 C，所以只要链接得到 dylib 即可。这条逻辑**不要**拆成单独的脚本，也不要在流水线里再放“尽力而为”的预装步骤（`|| true` 会吞掉真正的失败原因）。
+    这条路径未在真实 macOS 上验证；`RFS_ALLOW_MISSING_MOUNTER=1` 可以先跳过 mounter，但包就不完整（流水线参数 `allowMissingMacMounter`）。
   - Windows 服务端（rfs-mounter.exe）编译需要 MSVC + LLVM(libclang)；**不需要**预装 WinFsp（winfsp-rs 默认自带导入库）。运行时要装 WinFsp，且 `winfsp-x64.dll` 在 exe 旁边（build.sh 会放进产物）。
   - `RFS_REQUIRE_WINDOWS_MOUNTER=1`：mounter 编译失败即报错（流水线默认）；`0`：只警告并继续产出 `rfs-provider.exe`。完整编译输出写进 `dist/windows-x86_64/rfs-mounter-build.log`。
   - `winfs.rs` 已按 winfsp 0.12.6 真实 trait 核对（`read/write` 返回 `u32`，`FILE_ACCESS_RIGHTS` 等是 `u32`，不依赖 `windows` crate）；仍未在真实 Windows 上验证，升级 winfsp 大版本要重新核对。

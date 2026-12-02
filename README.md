@@ -103,7 +103,7 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 
 `rfs-mounter` 也可以跑在 Mac 上（比如一台放在办公室的 Mac mini），用 macFUSE 或 FUSE-T 挂载。**这条路径我没有在真实的 macOS 上编译或运行过。**
 
-- 安装：[macFUSE](https://macfuse.github.io)（需要在“系统设置”里批准内核扩展）或 FUSE-T（`brew install --cask fuse-t`，不需要内核扩展）；编译还需要 `brew install pkgconf`，并让 pkg-config 找得到 `fuse.pc`（必要时设置 `PKG_CONFIG_PATH`）。
+- 安装：[macFUSE](https://macfuse.github.io)（需要在“系统设置”里批准内核扩展）或 FUSE-T（`brew install --cask fuse-t`，不需要内核扩展）；编译还需要 `brew install pkgconf`；`fuser` 通过 pkg-config 探测 `osxfuse`，FUSE-T 没有这个包，`scripts/build.sh` 会自动补一个（详见 `BUILD-MACOS.md`）。
 - 挂载选项和 Linux 不同：卷名显示为 `rfs-<名字>`；加了 `noappledouble`、`noapplexattr`，免得生成 `._` 文件污染你的项目目录；
   `allow_other` 默认不开（macFUSE 需要先在系统里放开），所以只有运行 `rfs-mounter` 的这个用户能访问挂载点；需要别的用户时设置 `RFS_ALLOW_OTHER=1`。
 - **命令转发**：macOS 的 SIP 会让系统自带的 shell（`/bin/zsh`、`/bin/bash`）丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认的做法是：
@@ -350,7 +350,7 @@ rfs-run.exe setup       # 另开一个终端运行，建议用管理员身份
 
 1. **检查**（Linux）：`cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`，并编译 rfs-mounter / rfs-provider / rfs-run。
    同一步里还会运行 `bash scripts/test-hook.sh`（只需要 cc 和 bash，测 LD_PRELOAD 钩子和 shell 集成）。
-2. **打包**：Linux、macOS、Windows 各开一个 agent，都执行 `bash scripts/build.sh`，产物作为流水线 artifact。macOS 的 agent 会先尽力安装 FUSE-T / macFUSE 和 pkg-config。
+2. **打包**：Linux、macOS、Windows 各开一个 agent，都执行 `bash scripts/build.sh`，产物作为流水线 artifact。macOS 的打包步骤设置了 `RFS_INSTALL_DEPS=1`：`build.sh` 找不到 FUSE 时会用 brew 安装 pkgconf、macFUSE / FUSE-T，并自动生成 pkg-config 要找的 `osxfuse.pc`；仍然失败时产物里的 `rfs-mounter-build.log` 有完整输出和诊断。
    Windows 默认要求 rfs-mounter.exe 必须编过（`RFS_REQUIRE_WINDOWS_MOUNTER=1`），完整编译输出 `rfs-mounter-build.log` 始终随产物上传。
 3. **发布**：推送 `v*` tag 时，汇总各平台产物、压缩并生成 `SHA256SUMS`。
 

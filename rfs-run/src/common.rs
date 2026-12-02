@@ -272,7 +272,7 @@ pub fn parse_setup(
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let a = a.to_string_lossy().into_owned();
-        let mut value = |it: &mut std::slice::Iter<OsString>| -> Result<String> {
+        let value = |it: &mut std::slice::Iter<OsString>| -> Result<String> {
             it.next()
                 .map(|v| v.to_string_lossy().into_owned())
                 .ok_or_else(|| anyhow!("{a} 后面需要一个值"))
