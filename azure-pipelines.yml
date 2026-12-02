@@ -124,6 +124,16 @@ stages:
               Write-Host "##vso[task.setvariable variable=LIBCLANG_PATH]C:\Program Files\LLVM\bin"
             displayName: 准备 LLVM / libclang（windows）
             condition: eq(variables['Agent.OS'], 'Windows_NT')
+          # 仅 macOS：编译 rfs-mounter 需要 macFUSE 或 FUSE-T 的开发文件和 pkg-config（尽力而为：装不上时，下面的打包步骤会报出明确的错误）
+          - bash: |
+              brew install pkgconf || true
+              brew install --cask fuse-t || brew install --cask macfuse || true
+              for d in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig /usr/local/share/pkgconfig; do
+                [ -d "$d" ] && echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]$d:${PKG_CONFIG_PATH:-}"
+              done
+              pkg-config --list-all 2>/dev/null | grep -i fuse || echo "没有找到 fuse 的 pkg-config 文件"
+            displayName: 准备 macFUSE / FUSE-T 开发文件（macos）
+            condition: eq(variables['Agent.OS'], 'Darwin')
           # Windows agent 上 bash 是 Git Bash，build.sh 靠 uname 识别 MINGW
           - bash: bash scripts/build.sh
             displayName: 打包 ($(target))
@@ -148,6 +158,14 @@ stages:
                   rustup update stable
                   rustup default stable
                 displayName: 更新 Rust 工具链
+              - bash: |
+                  brew install pkgconf || true
+                  brew install --cask fuse-t || brew install --cask macfuse || true
+                  for d in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig /usr/local/share/pkgconfig; do
+                    [ -d "$d" ] && echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]$d:${PKG_CONFIG_PATH:-}"
+                  done
+                  pkg-config --list-all 2>/dev/null | grep -i fuse || echo "没有找到 fuse 的 pkg-config 文件"
+                displayName: 准备 macFUSE / FUSE-T 开发文件
               - bash: bash scripts/build.sh
                 displayName: 打包 (macos-arm64)
               - task: PublishPipelineArtifact@1

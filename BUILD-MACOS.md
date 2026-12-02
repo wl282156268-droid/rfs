@@ -1,0 +1,35 @@
+# macOS 上的构建与检查清单
+
+macOS 的发布包里有 `rfs-provider`、`rfs-mounter`、`rfs-run` 三个程序，和 Linux、Windows 一样。
+其中 **`rfs-mounter`（服务端）这条路径没有在真实的 macOS 上编译或运行过**，下面的清单就是为了让你第一次跑起来时逐项确认。
+
+## 准备
+
+1. Xcode 命令行工具：`xcode-select --install`（提供 `cc`，`rfs-run setup --hook` 编译钩子也要它）。
+2. `rfs-mounter` 依赖 FUSE，二选一：
+   - **macFUSE**：<https://macfuse.github.io>，安装后在“系统设置 → 隐私与安全性”里批准系统扩展，需要重启；
+   - **FUSE-T**：`brew install --cask fuse-t`，不需要内核扩展（用本地 NFS 实现），更省事。
+3. 编译：`brew install pkgconf`，并确认 `pkg-config --cflags fuse`（macFUSE）或 `pkg-config --cflags fuse-t`（FUSE-T）能输出东西；
+   找不到时设置 `PKG_CONFIG_PATH`（macFUSE 在 `/usr/local/lib/pkgconfig`，FUSE-T 看 `brew --prefix fuse-t`）。
+   Cargo 里 `fuser` 在 macOS 上用的是 `libfuse` 特性，所以链接的是 libfuse 而不是 Linux 上的 fusermount3。
+4. `bash scripts/build.sh`，产物在 `dist/macos-<arch>/`。
+
+## 检查清单
+
+在 Mac 上依次确认（`rfs-provider` 可以在同一台 Mac 上，也可以在别的电脑上）：
+
+1. `rfs-mounter`：什么参数都不用，应当打印一行 `rfs-provider rfs://…#指纹` 的连接地址，并创建 `~/rfs`。
+2. 在另一个终端 / 另一台电脑上：进入一个项目目录，粘贴那一行；`ls ~/rfs/<名字>` 应当列出项目文件；`echo hi > ~/rfs/<名字>/new.txt` 本地应立刻出现 `new.txt`。
+3. Finder 里该卷显示为 `rfs-<名字>`；项目目录里**没有** `._*` 文件（`noappledouble` 生效）。
+4. 按 Ctrl-C 退出 `rfs-provider` 后，`ls ~/rfs/<名字>` 应当失败；再次连上后恢复。
+5. `rfs-mounter` 被强杀后，残留的挂载用 `umount -f ~/rfs/<名字>` 清理。
+6. `rfs-run setup`：应当安装 `~/.rfs/init.zsh`，把 `~/.rfs/bin` 加进 `~/.zprofile` 或 `~/.zshrc`（`rfs-run` 只改已经存在的 `~/.profile`、`~/.bashrc`、`~/.zshrc`，一个都没有时才新建 `~/.profile`；zsh 用户请确认 `~/.zshrc` 存在）。
+7. 本地端用 `--exec` 连接后，等不超过 30 秒，`~/.rfs/bin` 里应当出现指向 `rfs-run` 的符号链接（日志里有“为本地的 N 个命令生成了代理”）；位于 `/usr/bin` 等系统目录里的命令默认不生成。
+8. 新开终端，在 `~/rfs/<名字>` 里敲一个只装在“你的电脑”上的命令，应当在本地执行；`rfs-run history` 里应当有记录，按 ↑ 能找回。
+9. （可选）`rfs-run setup --hook` 编译钩子；在 Homebrew 的 bash 里，`./脚本` 应当被拦截。系统自带的 `/bin/zsh` 里**不会**被拦截，这是 SIP 的限制，不是 bug。
+
+## 已知限制
+
+- SIP 保护的程序（`/bin/*`、`/usr/bin/*` 里的 shell 和命令）会丢掉 `DYLD_INSERT_LIBRARIES`，所以钩子在系统自带的 shell 里不起作用；默认靠自动生成的代理 + `command_not_found_handler`。
+- 挂载目录里按路径启动的程序（`./gradlew`）在系统 shell 里不会被拦截；需要时写 `rfs-run ./gradlew`，或者换成 Homebrew 的 shell 并开启钩子。
+- macFUSE 的 `allow_other` 需要先放开系统设置，所以默认只有运行 `rfs-mounter` 的用户能访问挂载点。

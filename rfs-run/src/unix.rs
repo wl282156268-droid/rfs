@@ -1,13 +1,18 @@
-//! rfs-run 的实现（Linux 服务器）。
+//! rfs-run 的实现（Linux 和 macOS 服务器）。
 //!
-//! 三条路让“挂载目录里的任何命令”走到这里：
-//!   1. LD_PRELOAD 钩子（`hook/rfs_hook.c`）：进程的工作目录在挂载目录里时，启动任何程序都改为启动
-//!      `rfs-run __hook ...`。覆盖一切：只装在你电脑上的工具、./gradlew、刚在本地编出来的程序，以及它们启动的子命令。
-//!   2. command_not_found_handle：服务器上根本没有的命令，bash / zsh 找不到时转给 `rfs-run --nf`。
-//!   3. PATH 里的同名符号链接（cargo -> rfs-run）：环境里没有 LD_PRELOAD 时（比如 systemd 启动的进程）的补充。
+//! 让“挂载目录里的任何命令”走到这里：
+//!   Linux  1. LD_PRELOAD 钩子（`hook/rfs_hook.c`）：进程的工作目录在挂载目录里时，启动任何程序都改为启动
+//!             `rfs-run __hook ...`。不用任何代理，覆盖一切：只装在你电脑上的工具、./gradlew、刚在本地编出来的程序，
+//!             以及它们启动的子命令。
+//!          2. command_not_found_handle：服务器上根本没有的命令，bash 找不到时转给 `rfs-run --nf`。
+//!   macOS  系统自带的 shell 受 SIP 保护，会丢掉 DYLD_INSERT_LIBRARIES，钩子管不到它们启动的命令，所以默认的做法是：
+//!          rfs-mounter 按你电脑上的命令清单自动生成同名符号链接（代理），加上 zsh 的 command_not_found_handler。
+//!          钩子仍然可以用 `rfs-run setup --hook` 打开（适合用 Homebrew 的 bash / zsh 的人），但默认不开：
+//!          架构对不上的进程会被 dyld 直接终止，风险比收益大。
 //! 不管哪条路，`rfs-run` 都会先问 rfs-mounter：这条命令该不该在本地执行？不该就原样在服务器上运行。
+//! 每条经过 rfs-run 的命令都会记进命令历史（~/.rfs/history），shell 集成脚本把它放进 shell 的历史里，按 ↑ 就能重新运行。
 
-use crate::common::{self, SetupArgs};
+use crate::common::{self, Remote, SetupArgs};
 use anyhow::{anyhow, Result};
 use rfs_proto::{ExecIn, ExecSignal};
 use std::ffi::OsString;
@@ -21,8 +26,21 @@ use tokio::sync::mpsc;
 
 /// 钩子的 C 源码，内置在 rfs-run 里，`rfs-run setup` 用服务器上的 cc 编译它（这样不用为每种 libc 预编译）。
 const HOOK_C: &str = include_str!("../hook/rfs_hook.c");
+/// shell 集成脚本：`rfs-run setup` 把它们装到 ~/.rfs/，`rfs-run remove` 删掉。
+const INIT_BASH: &str = include_str!("../shell/init.bash");
+const INIT_ZSH: &str = include_str!("../shell/init.zsh");
 
-/// `rfs-run setup` 默认建立 PATH 代理的命令（补充手段；钩子启用后，任何命令都不再依赖这份清单）。
+/// 预加载库用的环境变量：Linux 是 LD_PRELOAD，macOS 是 DYLD_INSERT_LIBRARIES。
+#[cfg(target_os = "macos")]
+const PRELOAD_VAR: &str = "DYLD_INSERT_LIBRARIES";
+#[cfg(not(target_os = "macos"))]
+const PRELOAD_VAR: &str = "LD_PRELOAD";
+#[cfg(target_os = "macos")]
+const HOOK_LIB_NAME: &str = "librfs_hook.dylib";
+#[cfg(not(target_os = "macos"))]
+const HOOK_LIB_NAME: &str = "librfs_hook.so";
+
+/// 加了 `rfs-run setup --proxies` 才会建立的常用命令代理。默认不建立任何代理：Linux 上钩子已经覆盖任意命令。
 const DEFAULT_CMDS: &[&str] = &[
     // Rust
     "cargo", "rustc",
@@ -40,21 +58,26 @@ const USAGE: &str = "\
 rfs-run —— 把服务器上的命令交给你的电脑执行
 
 用法：
-  rfs-run setup [--mount-root 目录] [--dir 目录] [--add a,b] [--only a,b] [--no-hook] [--no-rc]
-        一次性设置：
-          1. 编译并启用 LD_PRELOAD 钩子：之后在 rfs 挂载目录里启动的【任何】程序，都会先问 rfs-mounter
-             该不该在你的电脑上执行（--mount-root 是 rfs-mounter 的挂载根目录，rfs-mounter 在运行时可以省略；
-             需要服务器上有 cc / gcc；--no-hook 不启用）；
-          2. 给 bash / zsh 装上 command_not_found 处理：服务器上没有、只装在你电脑上的命令也能直接敲；
-          3. 为 cargo、npm、dotnet ... 建立 PATH 代理（补充手段，--add 追加、--only 只要指定的）。
+  rfs-run setup [--mount-root 目录] [--dir 目录] [--hook | --no-hook] [--proxies] [--add a,b] [--only a,b] [--no-rc]
+        一次性设置（需要的话重复运行也没关系）：
+          1. 钩子（Linux 默认启用）：编译并启用 LD_PRELOAD 钩子，之后在 rfs 挂载目录里启动的【任何】程序，都会先问
+             rfs-mounter 该不该在你的电脑上执行。需要服务器上有 cc / gcc；--mount-root 是 rfs-mounter 的挂载根目录，
+             rfs-mounter 在运行时可以省略。macOS 默认不启用（见下），--hook 可以打开；
+          2. 给 bash / zsh 装上集成脚本：服务器上没有、只装在你电脑上的命令也能直接敲；
+             把 rfs-run 记下的命令放进 shell 的历史，按 ↑ 就能找回并重新运行；
+          3. 代理：默认不建立。macOS 上 rfs-mounter 会按你电脑上的命令清单自动生成；--proxies 额外建立一批常用命令的代理，
+             --add 追加、--only 只要指定的。
         目录默认：root 用 /usr/local/bin，普通用户用 ~/.rfs/bin。环境变量写进 ~/.profile、~/.bashrc、~/.zshrc
         里已有的那些（--no-rc 不修改），新开终端后生效。
-  rfs-run remove [--dir 目录]     撤销 setup
+  rfs-run remove [--dir 目录]     撤销 setup（命令历史会保留）
   rfs-run doctor                  检查当前环境：socket、钩子、PATH、当前目录是否在挂载里
+  rfs-run history [条数]          列出最近运行过的命令（默认 30 条）
+  rfs-run again [序号]            重新运行历史里的一条（不给序号 = 最后一条；-2 = 倒数第二条）
   rfs-run [--] <命令> [参数...]    显式地让一条命令在你的电脑上执行
 
 环境变量：RFS_EXEC_SOCK 指定 rfs-mounter 的本机 socket；RFS_RUN_BYPASS=1 强制在服务器上运行；
           RFS_HOOK_DISABLE=1 暂时关掉钩子；RFS_HOOK_SKIP=a,b 这些命令永远不拦截；
+          RFS_HISTORY=0 不记命令历史；RFS_HISTORY_FILE 指定历史文件；
           RFS_RUN_ENV=A,B 额外把这些环境变量传给本地命令（本地端要用 --exec-env 放行）。";
 
 /// 启动时环境里是不是已经有 RFS_HOOK_DISABLE（用户自己设的）。
@@ -94,6 +117,8 @@ pub fn main() {
         Some("setup") => report(setup(&args[2..])),
         Some("remove") => report(remove(&args[2..])),
         Some("doctor") => doctor(),
+        Some("history") => common::history_main(&args[2..]),
+        Some("again") => again_main(&args[2..]),
         Some("__hook") => hook_main(&args[2..]),
         Some("--nf") => nf_main(&args[2..]),
         Some("--") => match args.get(2) {
@@ -173,6 +198,8 @@ fn launch(search: bool, file: &str, argv0: &OsString, args: Vec<OsString>) -> i3
 }
 
 /// 先问 rfs-mounter；能在本地执行就返回本地的退出码，否则调用 `real`（它通常会 exec，不再返回）。
+/// 过程中把命令记进命令历史：在你的电脑上执行的记 L（命令一开始就记，长时间运行的命令也马上能在历史里找到），
+/// 在挂载目录里但留在服务器上的记 S，和 rfs 无关的（当前目录不在挂载里）不记。
 fn run_with(remote_argv0: &str, args: Vec<OsString>, real: impl FnOnce(&[OsString]) -> i32) -> i32 {
     if std::env::var_os("RFS_RUN_BYPASS").is_some() {
         return real(&args);
@@ -182,16 +209,25 @@ fn run_with(remote_argv0: &str, args: Vec<OsString>, real: impl FnOnce(&[OsStrin
     if let Some(sargs) = sargs {
         let bare_repl = sargs.is_empty() && is_tty(0);
         if !bare_repl {
+            let cwd = std::env::current_dir()
+                .ok()
+                .and_then(|c| c.to_str().map(String::from))
+                .unwrap_or_default();
+            let shown = common::display_argv(&cwd, remote_argv0, &sargs);
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(_) => return real(&args),
             };
-            let res = rt.block_on(remote(remote_argv0, sargs));
+            let res = rt.block_on(remote(remote_argv0, sargs, &cwd, &shown));
             // 不能直接丢弃运行时：它会等待还卡在读 stdin 的阻塞线程，命令明明结束了却退不出来
             rt.shutdown_background();
             match res {
-                Ok(Some(code)) => return code,
-                Ok(None) => {} // 不走本地：往下在服务器上运行
+                Ok(Remote::Done(code)) => return code,
+                Ok(Remote::Fallback { in_mount }) => {
+                    if in_mount {
+                        common::record('S', &cwd, &shown);
+                    }
+                }
                 Err(e) => {
                     eprintln!("rfs: {e:#}");
                     return 1;
@@ -215,6 +251,30 @@ fn hook_main(args: &[OsString]) -> i32 {
         Some(file) => launch(search, file, argv0, rest),
         // 路径不是合法 UTF-8：没法发给 rfs-mounter，直接照原样运行
         None => exec_real(false, &args[1].to_string_lossy(), argv0, &rest),
+    }
+}
+
+/// `rfs-run again [序号]`：重新运行历史里的一条。在记录时的目录里运行（目录不在了就用当前目录）。
+fn again_main(args: &[OsString]) -> i32 {
+    let spec = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    let a = match common::find_again(&spec) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("rfs-run: {e}");
+            return 1;
+        }
+    };
+    eprintln!("rfs: 重新运行 #{}：{}", a.index, a.cmdline);
+    if Path::new(&a.cwd).is_dir() {
+        let _ = std::env::set_current_dir(&a.cwd);
+    }
+    match a.argv {
+        Some(argv) if !argv.is_empty() => {
+            let rest: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+            explicit(&OsString::from(&argv[0]), rest)
+        }
+        // 命令行里有我们不认识的写法：整行交给 sh
+        _ => explicit(&OsString::from("sh"), vec![OsString::from("-c"), OsString::from(a.cmdline)]),
     }
 }
 
@@ -261,20 +321,23 @@ fn find_socket() -> Option<PathBuf> {
     socket_candidates().into_iter().find(|p| socket_trusted(p))
 }
 
-/// 返回 `Ok(Some(退出码))`：命令已在本地执行完；`Ok(None)`：不走本地，请在服务器上照常运行。
-async fn remote(argv0: &str, args: Vec<String>) -> Result<Option<i32>> {
+/// 问 rfs-mounter：这条命令该不该在本地执行？`shown` 是要记进历史的那一行。
+async fn remote(argv0: &str, args: Vec<String>, cwd: &str, shown: &[String]) -> Result<Remote> {
+    let fallback = Remote::Fallback { in_mount: false };
     let Some(sock_path) = find_socket() else {
-        return Ok(None);
+        return Ok(fallback);
     };
     let stream = match UnixStream::connect(&sock_path).await {
         Ok(s) => s,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(fallback),
     };
-    let cwd = match std::env::current_dir().ok().and_then(|c| c.to_str().map(String::from)) {
-        Some(c) => c,
-        None => return Ok(None),
-    };
-    common::session(stream, argv0, args, cwd, spawn_signals).await
+    if cwd.is_empty() {
+        return Ok(fallback);
+    }
+    common::session(stream, argv0, args, cwd.to_string(), spawn_signals, || {
+        common::record('L', cwd, shown)
+    })
+    .await
 }
 
 /// Ctrl-C / kill：转发给本地的命令。连按三次 Ctrl-C 直接放弃等待。
@@ -373,12 +436,12 @@ fn default_dir() -> Result<PathBuf> {
     }
 }
 
-/// 钩子 .so 放的位置：root 用 /usr/local/lib，普通用户用 ~/.rfs/lib。
+/// 钩子库放的位置：root 用 /usr/local/lib，普通用户用 ~/.rfs/lib。
 fn hook_lib_path() -> Result<PathBuf> {
     if is_root() {
-        Ok(PathBuf::from("/usr/local/lib/librfs_hook.so"))
+        Ok(PathBuf::from("/usr/local/lib").join(HOOK_LIB_NAME))
     } else {
-        Ok(home()?.join(".rfs").join("lib").join("librfs_hook.so"))
+        Ok(home()?.join(".rfs").join("lib").join(HOOK_LIB_NAME))
     }
 }
 
@@ -388,7 +451,8 @@ fn is_system_front_dir(d: &Path) -> bool {
 }
 
 fn parse_setup(args: &[OsString]) -> Result<SetupArgs> {
-    common::parse_setup(args, DEFAULT_CMDS, default_dir, USAGE)
+    // Linux 默认启用钩子；macOS 默认不启用（见文件头部的说明）
+    common::parse_setup(args, DEFAULT_CMDS, default_dir, cfg!(target_os = "linux"), USAGE)
 }
 
 fn is_our_link(p: &Path) -> bool {
@@ -417,36 +481,47 @@ fn build_hook(lib: &Path) -> Result<()> {
     std::fs::create_dir_all(libdir)?;
     let src = libdir.join(format!("rfs_hook.{}.c", std::process::id()));
     std::fs::write(&src, HOOK_C)?;
-    let tmp = libdir.join(format!("librfs_hook.{}.so", std::process::id()));
+    let tmp = libdir.join(format!("{HOOK_LIB_NAME}.{}.tmp", std::process::id()));
+    // 编译参数：macOS 先试通用二进制（arm64 + x86_64，这样 Rosetta 下的 x86_64 进程也能加载），不行再退回本机架构
+    #[cfg(target_os = "macos")]
+    let variants: Vec<Vec<&str>> = vec![
+        vec!["-O2", "-dynamiclib", "-arch", "arm64", "-arch", "x86_64"],
+        vec!["-O2", "-dynamiclib"],
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let variants: Vec<Vec<&str>> = vec![vec!["-O2", "-fPIC", "-shared"]];
     let mut compiled = false;
     let mut last_err = String::new();
-    for cc in ["cc", "gcc", "clang"] {
-        match std::process::Command::new(cc)
-            .args(["-O2", "-fPIC", "-shared", "-o"])
-            .arg(&tmp)
-            .arg(&src)
-            .arg("-ldl")
-            .output()
-        {
-            Ok(o) if o.status.success() => {
-                compiled = true;
-                break;
+    'outer: for cc in ["cc", "gcc", "clang"] {
+        for flags in &variants {
+            let mut cmd = std::process::Command::new(cc);
+            cmd.args(flags).arg("-o").arg(&tmp).arg(&src);
+            #[cfg(not(target_os = "macos"))]
+            cmd.arg("-ldl");
+            match cmd.output() {
+                Ok(o) if o.status.success() => {
+                    compiled = true;
+                    break 'outer;
+                }
+                Ok(o) => last_err = format!("{cc}: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => {
+                    last_err = format!("{cc}: {e}");
+                    continue 'outer; // 没有这个编译器：换下一个
+                }
             }
-            Ok(o) => last_err = format!("{cc}: {}", String::from_utf8_lossy(&o.stderr).trim()),
-            Err(e) => last_err = format!("{cc}: {e}"),
         }
     }
     let _ = std::fs::remove_file(&src);
     if !compiled {
         return Err(anyhow!(
-            "编译钩子失败（{last_err}）。服务器上需要 C 编译器：Alpine 用 `apk add gcc musl-dev`，Debian/Ubuntu 用 `apt install gcc`。\n\
-             或者加 --no-hook 先不启用钩子（那样只有 PATH 里的代理和 command_not_found 生效）。"
+            "编译钩子失败（{last_err}）。服务器上需要 C 编译器：macOS 运行 `xcode-select --install`，Alpine 用 `apk add gcc musl-dev`，\
+             Debian/Ubuntu 用 `apt install gcc`。\n或者加 --no-hook 先不启用钩子（那样只有 command_not_found 和代理生效）。"
         ));
     }
     // 自检：带着钩子启动 sh，必须正常退出（RFS_HOOK_ROOT 指向不存在的目录，所以不会拦截任何东西）
     let ok = std::process::Command::new("sh")
         .args(["-c", "true && ls / >/dev/null"])
-        .env("LD_PRELOAD", &tmp)
+        .env(PRELOAD_VAR, &tmp)
         .env("RFS_HOOK_ROOT", "/nonexistent-rfs-hook-selftest")
         .status()
         .map(|s| s.success())
@@ -459,7 +534,8 @@ fn build_hook(lib: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 写进 shell 配置的那一段：PATH（需要时）、钩子的环境变量、command_not_found 处理。
+/// 写进 shell 配置的那一段：PATH（需要时）、钩子的环境变量、加载 shell 集成脚本。
+/// 注意这一段会被 sh / dash 也读到：bash、zsh 专用的内容全部放在 ~/.rfs/init.bash、init.zsh 里，只在对应的 shell 里加载。
 fn rc_block(dir: &Path, path_needed: bool, hook: Option<(&Path, &Path)>) -> String {
     let mut b = String::new();
     b.push_str(RC_BEGIN);
@@ -467,20 +543,34 @@ fn rc_block(dir: &Path, path_needed: bool, hook: Option<(&Path, &Path)>) -> Stri
     if path_needed {
         b.push_str(&format!("export PATH=\"{}:$PATH\"\n", dir.display()));
     }
+    b.push_str(&format!("export RFS_RUN_BIN=\"{}\"\n", dir.join("rfs-run").display()));
     if let Some((lib, root)) = hook {
-        b.push_str(&format!("export RFS_RUN_BIN=\"{}\"\n", dir.join("rfs-run").display()));
         b.push_str(&format!("export RFS_HOOK_ROOT=\"{}\"\n", root.display()));
         b.push_str(&format!(
-            "case \":${{LD_PRELOAD:-}}:\" in *\":{lib}:\"*) ;; *) export LD_PRELOAD=\"{lib}${{LD_PRELOAD:+:$LD_PRELOAD}}\" ;; esac\n",
+            "case \":${{{var}:-}}:\" in *\":{lib}:\"*) ;; *) export {var}=\"{lib}${{{var}:+:${var}}}\" ;; esac\n",
+            var = PRELOAD_VAR,
             lib = lib.display()
         ));
-        // bash 用 command_not_found_handle，zsh 用 command_not_found_handler；定义了不用的那个无害
-        b.push_str("command_not_found_handle() { \"${RFS_RUN_BIN:-rfs-run}\" --nf \"$@\"; }\n");
-        b.push_str("command_not_found_handler() { \"${RFS_RUN_BIN:-rfs-run}\" --nf \"$@\"; }\n");
     }
+    // 非交互的 bash（Claude Code 的 Bash 工具之类）不读 rc 文件，但会读 BASH_ENV：让它们也有 command_not_found 处理
+    b.push_str("[ -n \"${BASH_ENV:-}\" ] || export BASH_ENV=\"$HOME/.rfs/init.bash\"\n");
+    b.push_str("if [ -n \"${BASH_VERSION:-}\" ] && [ -r \"$HOME/.rfs/init.bash\" ]; then . \"$HOME/.rfs/init.bash\"; fi\n");
+    b.push_str("if [ -n \"${ZSH_VERSION:-}\" ] && [ -r \"$HOME/.rfs/init.zsh\" ]; then . \"$HOME/.rfs/init.zsh\"; fi\n");
     b.push_str(RC_END);
     b.push('\n');
     b
+}
+
+fn rfs_home() -> Result<PathBuf> {
+    Ok(home()?.join(".rfs"))
+}
+
+fn write_init_files() -> Result<()> {
+    let d = rfs_home()?;
+    std::fs::create_dir_all(&d)?;
+    std::fs::write(d.join("init.bash"), INIT_BASH)?;
+    std::fs::write(d.join("init.zsh"), INIT_ZSH)?;
+    Ok(())
 }
 
 fn setup(args: &[OsString]) -> Result<()> {
@@ -496,27 +586,33 @@ fn setup(args: &[OsString]) -> Result<()> {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    // 1. PATH 里的同名代理
-    let (mut made, mut skipped) = (0, Vec::new());
-    for c in &a.cmds {
-        let link = a.dir.join(c);
-        if std::fs::symlink_metadata(&link).is_ok() {
-            if is_our_link(&link) {
-                made += 1;
+    // 1. PATH 里的同名代理（只在你明确要求时）
+    if !a.cmds.is_empty() {
+        let (mut made, mut skipped) = (0, Vec::new());
+        for c in &a.cmds {
+            let link = a.dir.join(c);
+            if std::fs::symlink_metadata(&link).is_ok() {
+                if is_our_link(&link) {
+                    made += 1;
+                } else {
+                    skipped.push(c.clone()); // 目录里已经有别的同名文件：不覆盖
+                }
                 continue;
             }
-            skipped.push(c.clone()); // 目录里已经有别的同名文件：不覆盖
-            continue;
+            std::os::unix::fs::symlink("rfs-run", &link)?;
+            made += 1;
         }
-        std::os::unix::fs::symlink("rfs-run", &link)?;
-        made += 1;
-    }
-    println!("已在 {} 里为 {made} 个常用命令建立 PATH 代理。", a.dir.display());
-    if !skipped.is_empty() {
-        println!("跳过（目录里已有同名的其他文件）：{}", skipped.join(", "));
+        println!("已在 {} 里为 {made} 个命令建立 PATH 代理。", a.dir.display());
+        if !skipped.is_empty() {
+            println!("跳过（目录里已有同名的其他文件）：{}", skipped.join(", "));
+        }
+    } else if cfg!(target_os = "macos") {
+        println!("macOS：rfs-mounter 会按你电脑上的命令清单自动生成代理（放在 {}），不需要在这里建立。", a.dir.display());
+    } else {
+        println!("没有建立任何 PATH 代理（钩子直接拦截“启动程序”，不需要代理；想要的话加 --proxies）。");
     }
 
-    // 2. LD_PRELOAD 钩子
+    // 2. 钩子
     let mut hook_info: Option<(PathBuf, PathBuf)> = None;
     if a.hook {
         let root = a.mount_root.clone().or_else(discover_mount_root);
@@ -539,22 +635,24 @@ fn setup(args: &[OsString]) -> Result<()> {
                 }
             }
         }
+    } else if cfg!(target_os = "macos") {
+        println!("macOS：没有启用钩子（SIP 会让系统自带的 shell 丢掉它；用 Homebrew 的 bash/zsh 的话可以加 --hook）。");
     }
 
-    // 3. shell 配置
-    let path_needed = !is_system_front_dir(&a.dir);
-    if a.rc && (path_needed || hook_info.is_some()) {
+    // 3. shell 集成脚本和 shell 配置
+    if a.rc {
+        write_init_files()?;
+        let path_needed = !is_system_front_dir(&a.dir);
         let block = rc_block(&a.dir, path_needed, hook_info.as_ref().map(|(l, r)| (l.as_path(), r.as_path())));
         let touched = update_rc_files(Some(&block))?;
-        println!("已写入 shell 配置：{}", touched.join(", "));
+        println!("已安装 shell 集成脚本（~/.rfs/init.bash、init.zsh）并写入配置：{}", touched.join(", "));
+        println!("它们提供：服务器上没有的命令也能直接敲；按 ↑ 就能找回并重新运行 rfs-run 记下的命令。");
         println!("新开一个终端（或重新登录）后生效；Claude Code、VS Code 服务端要在新的终端里重新启动，让它们继承新的环境。");
         println!("在已经打开的终端里想立刻生效，可以执行：  . ~/.profile");
-    } else if !a.rc {
-        println!("没有修改 shell 配置。需要自己加上：PATH={}:$PATH；钩子的 LD_PRELOAD、RFS_HOOK_ROOT、RFS_RUN_BIN；command_not_found 处理。", a.dir.display());
     } else {
-        println!("{} 在系统默认的 PATH 里排在真正的命令之前，不需要修改 PATH。", a.dir.display());
+        println!("没有修改 shell 配置。需要自己把 {} 加进 PATH，并加载 ~/.rfs/init.bash / init.zsh（rfs-run setup 不带 --no-rc 会生成它们）。", a.dir.display());
     }
-    println!("检查：运行 rfs-run doctor。");
+    println!("检查：运行 rfs-run doctor；看历史：rfs-run history。");
     Ok(())
 }
 
@@ -582,9 +680,13 @@ fn remove(args: &[OsString]) -> Result<()> {
     if let Ok(lib) = hook_lib_path() {
         let _ = std::fs::remove_file(&lib);
     }
+    if let Ok(d) = rfs_home() {
+        let _ = std::fs::remove_file(d.join("init.bash"));
+        let _ = std::fs::remove_file(d.join("init.zsh"));
+    }
     let touched = update_rc_files(None)?;
     println!(
-        "已删除 {n} 个代理和钩子；清理了：{}",
+        "已删除 {n} 个代理、钩子和 shell 集成脚本；清理了：{}（命令历史 ~/.rfs/history 保留）",
         if touched.is_empty() { "（没有需要清理的配置）".to_string() } else { touched.join(", ") }
     );
     Ok(())
@@ -669,15 +771,15 @@ fn doctor() -> i32 {
 
     // 钩子
     let root = std::env::var("RFS_HOOK_ROOT").ok();
-    let preload = std::env::var("LD_PRELOAD").unwrap_or_default();
+    let preload = std::env::var(PRELOAD_VAR).unwrap_or_default();
     let bin = std::env::var("RFS_RUN_BIN").ok();
     println!("  钩子：RFS_HOOK_ROOT = {}", root.as_deref().unwrap_or("（未设置）"));
     println!(
-        "  钩子：LD_PRELOAD {}包含 librfs_hook.so",
+        "  钩子：{PRELOAD_VAR} {}包含 librfs_hook",
         if preload.contains("librfs_hook") { "" } else { "不" }
     );
     println!(
-        "  钩子：RFS_RUN_BIN = {}",
+        "  RFS_RUN_BIN = {}",
         match &bin {
             Some(b) if Path::new(b).is_file() => format!("{b}（存在）"),
             Some(b) => format!("{b}（不存在！）"),
@@ -686,10 +788,20 @@ fn doctor() -> i32 {
     );
     if let (Some(r), Some(c)) = (&root, &cwd) {
         let inside = c.starts_with(r) && c != Path::new(r);
-        println!("  当前目录{}在挂载目录里：{}", if inside { "" } else { "不" }, if inside { "这里启动的任何程序都会被钩子拦截并判断" } else { "钩子在这里不起作用" });
+        println!(
+            "  当前目录{}在挂载目录里：{}",
+            if inside { "" } else { "不" },
+            if inside { "这里启动的任何程序都会被钩子拦截并判断" } else { "钩子在这里不起作用" }
+        );
     }
-    if root.is_none() || !preload.contains("librfs_hook") {
+    if cfg!(target_os = "macos") {
+        println!("  macOS：默认不用钩子，靠 rfs-mounter 按你电脑上的命令清单自动生成的代理（在 PATH 里 rfs-run 所在的目录）。");
+    } else if root.is_none() || !preload.contains("librfs_hook") {
         println!("  → 钩子没有在当前进程的环境里生效。运行过 rfs-run setup 的话，请新开终端（或 `. ~/.profile`），并在新终端里重新启动 Claude Code / VS Code 服务端。");
+    }
+    match common::history_file() {
+        Some(f) => println!("  命令历史：{}（{} 条）", f.display(), rfs_proto::history_read(&f).len()),
+        None => println!("  命令历史：已关闭（RFS_HISTORY=0）"),
     }
 
     let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
@@ -715,11 +827,15 @@ mod tests {
 
     #[test]
     fn rc_block_is_idempotent_and_removable() {
-        let block = rc_block(Path::new("/x"), true, Some((Path::new("/lib/librfs_hook.so"), Path::new("/mnt/rfs"))));
+        let lib = Path::new("/lib/librfs_hook.so");
+        let block = rc_block(Path::new("/x"), true, Some((lib, Path::new("/mnt/rfs"))));
         assert!(block.contains("export PATH=\"/x:$PATH\""));
+        assert!(block.contains("RFS_RUN_BIN=\"/x/rfs-run\""));
         assert!(block.contains("RFS_HOOK_ROOT=\"/mnt/rfs\""));
-        assert!(block.contains("command_not_found_handle()"));
-        assert!(block.contains("LD_PRELOAD"));
+        assert!(block.contains(PRELOAD_VAR));
+        // bash / zsh 专用的内容不能直接写进会被 sh 读到的配置里，只能通过加载集成脚本
+        assert!(block.contains("init.bash") && block.contains("init.zsh"));
+        assert!(!block.contains("command_not_found") && !block.contains("PROMPT_COMMAND"));
         let base = "alias a=b\nexport FOO=1\n";
         let once = replace_block(base, Some(&block));
         let twice = replace_block(&once, Some(&block));
@@ -727,20 +843,28 @@ mod tests {
         assert!(once.contains("export FOO=1") && once.contains(RC_BEGIN));
         assert_eq!(replace_block(&once, None).trim_end(), base.trim_end());
         assert_eq!(replace_block("", None), "");
-        // 没有钩子、系统目录：只剩一个空的块（不写进配置）
-        let empty = rc_block(Path::new("/usr/local/bin"), false, None);
-        assert_eq!(empty, format!("{RC_BEGIN}\n{RC_END}\n"));
+        // 没有钩子、系统目录：不写 PATH，也没有钩子的环境变量
+        let plain = rc_block(Path::new("/usr/local/bin"), false, None);
+        assert!(!plain.contains("export PATH") && !plain.contains("RFS_HOOK_ROOT"));
+        assert!(plain.contains("RFS_RUN_BIN"));
     }
 
     #[test]
     fn setup_args() {
         let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
-        let a = parse_setup(&v(&["--dir", "/tmp/x", "--add", "git, zig", "--no-rc"])).unwrap();
-        assert!(a.cmds.contains(&"cargo".to_string()) && a.cmds.contains(&"git".to_string()));
-        assert!(!a.rc && a.dir == PathBuf::from("/tmp/x") && a.hook && a.mount_root.is_none());
+        // 默认不建立任何代理
+        let a = parse_setup(&v(&["--dir", "/tmp/x", "--no-rc"])).unwrap();
+        assert!(a.cmds.is_empty() && !a.rc && a.dir == PathBuf::from("/tmp/x") && a.mount_root.is_none());
+        assert_eq!(a.hook, cfg!(target_os = "linux"));
+        // --proxies 才有常用命令清单；--add 追加
+        let a = parse_setup(&v(&["--dir", "/d", "--proxies", "--add", "git, zig"])).unwrap();
+        assert!(a.cmds.contains(&"cargo".to_string()) && a.cmds.contains(&"git".to_string()) && a.cmds.contains(&"zig".to_string()));
+        let a = parse_setup(&v(&["--dir", "/d", "--add", "git"])).unwrap();
+        assert_eq!(a.cmds, vec!["git".to_string()]);
         let a = parse_setup(&v(&["--only", "cargo,npm", "--dir", "/d", "--mount-root", "/mnt/rfs", "--no-hook"])).unwrap();
         assert_eq!(a.cmds, vec!["cargo".to_string(), "npm".to_string()]);
         assert!(!a.hook && a.mount_root == Some(PathBuf::from("/mnt/rfs")));
+        assert!(parse_setup(&v(&["--hook", "--dir", "/d"])).unwrap().hook);
         assert!(parse_setup(&v(&["--only", "a/b", "--dir", "/d"])).is_err());
         assert!(parse_setup(&v(&["--only", "rfs-run", "--dir", "/d"])).is_err());
         assert!(parse_setup(&v(&["--bogus"])).is_err());
@@ -755,5 +879,17 @@ mod tests {
         assert_eq!(abs_lexical(cwd, "target/debug/app"), "/mnt/rfs/alice/sub/target/debug/app");
         assert_eq!(abs_lexical(cwd, "/usr/bin/python3"), "/usr/bin/python3");
         assert_eq!(abs_lexical(cwd, "/a/./b/../c"), "/a/c");
+    }
+
+    #[test]
+    fn history_display_of_commands() {
+        let cwd = "/mnt/rfs/alice/sub";
+        let a = |s: &str| s.to_string();
+        // 当前目录里的程序写成 ./相对路径，别的原样
+        assert_eq!(common::display_argv(cwd, "/mnt/rfs/alice/sub/gradlew", &[a("test")]), vec!["./gradlew", "test"]);
+        assert_eq!(common::display_argv(cwd, "/mnt/rfs/alice/sub/a/b", &[]), vec!["./a/b"]);
+        assert_eq!(common::display_argv(cwd, "/mnt/rfs/alice/other/x", &[]), vec!["/mnt/rfs/alice/other/x"]);
+        assert_eq!(common::display_argv(cwd, "cargo", &[a("build")]), vec!["cargo", "build"]);
+        assert_eq!(common::display_argv("", "/x", &[]), vec!["/x"]);
     }
 }

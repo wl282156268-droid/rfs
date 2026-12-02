@@ -6,12 +6,13 @@
 # ============================================================================
 set -u
 cd "$(dirname "$0")/.."
+REPO=$(pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 PASS=0; FAIL=0
 ok(){ echo "  PASS: $1"; PASS=$((PASS+1)); }
 bad(){ echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 
-cc -O2 -Wall -Wextra -fPIC -shared -o "$T/librfs_hook.so" rfs-run/hook/rfs_hook.c -ldl || { echo "钩子编译失败"; exit 1; }
+cc -O2 -Wall -Wextra -fPIC -shared -o "$T/librfs_hook.so" "$REPO/rfs-run/hook/rfs_hook.c" -ldl || { echo "钩子编译失败"; exit 1; }
 ok "钩子能编译，没有警告"
 
 cat > "$T/fake-rfs-run" <<'EOS'
@@ -93,22 +94,56 @@ cd /tmp
 out=$(LD_PRELOAD=$PL bash -c 'echo $((1+2)); ls "$0" >/dev/null && echo ls-ok' "$T")
 [ "$out" = $'3\nls-ok' ] && ok "挂载目录之外一切照常" || bad "挂载目录之外行为异常：$out"
 
-echo "===== setup 写进 shell 配置的那一段（与 rfs-run/src/unix.rs 的 rc_block 保持一致）====="
+echo "===== shell 集成脚本（rfs-run/shell/*）====="
+HOME_FAKE="$T/home"; mkdir -p "$HOME_FAKE/.rfs"
+cp "$REPO/rfs-run/shell/init.bash" "$REPO/rfs-run/shell/init.zsh" "$HOME_FAKE/.rfs/"
+bash -n "$REPO/rfs-run/shell/init.bash" && ok "init.bash 语法通过" || bad "init.bash 语法错误"
+if command -v zsh >/dev/null; then zsh -n "$REPO/rfs-run/shell/init.zsh" && ok "init.zsh 语法通过" || bad "init.zsh 语法错误"; else echo "  SKIP: 这台机器没有 zsh，init.zsh 没有测试"; fi
+
+# 写进 ~/.profile 等配置的那一段（与 rfs-run/src/unix.rs 的 rc_block 保持一致）：会被 sh / dash 读到，不能含 bash 专用语法
 cat > "$T/rcblock.sh" <<EOS
 export RFS_RUN_BIN="$T/fake-rfs-run"
 export RFS_HOOK_ROOT="$T/mnt"
 case ":\${LD_PRELOAD:-}:" in *":$PL:"*) ;; *) export LD_PRELOAD="$PL\${LD_PRELOAD:+:\$LD_PRELOAD}" ;; esac
-command_not_found_handle() { "\${RFS_RUN_BIN:-rfs-run}" --nf "\$@"; }
-command_not_found_handler() { "\${RFS_RUN_BIN:-rfs-run}" --nf "\$@"; }
+[ -n "\${BASH_ENV:-}" ] || export BASH_ENV="$HOME_FAKE/.rfs/init.bash"
+if [ -n "\${BASH_VERSION:-}" ] && [ -r "$HOME_FAKE/.rfs/init.bash" ]; then . "$HOME_FAKE/.rfs/init.bash"; fi
+if [ -n "\${ZSH_VERSION:-}" ] && [ -r "$HOME_FAKE/.rfs/init.zsh" ]; then . "$HOME_FAKE/.rfs/init.zsh"; fi
 EOS
-for sh in sh bash dash; do command -v $sh >/dev/null && { $sh -n "$T/rcblock.sh" && ok "$sh 语法检查通过" || bad "$sh 语法检查失败"; }; done
+for sh in sh bash dash; do command -v $sh >/dev/null && { $sh -n "$T/rcblock.sh" && ok "$sh 能解析配置片段" || bad "$sh 解析配置片段失败"; }; done
+command -v dash >/dev/null && { out=$(dash -c ". $T/rcblock.sh; echo dash-ok" 2>&1); [ "$out" = dash-ok ] && ok "dash（登录 shell）加载配置片段没有任何输出或报错" || bad "dash 加载配置片段出错：$out"; }
 cnt=$(bash -c ". $T/rcblock.sh; . $T/rcblock.sh; . $T/rcblock.sh; echo \"\$LD_PRELOAD\"" | tr ':' '\n' | grep -c librfs_hook)
 [ "$cnt" = 1 ] && ok "重复加载配置不会重复追加 LD_PRELOAD" || bad "LD_PRELOAD 被重复追加 $cnt 次"
+
 cd "$T/mnt/alice"
 out=$(bash -c ". $T/rcblock.sh; zz-not-installed-anywhere a b" 2>&1)
 echo "$out" | grep -q 'HOOKED: \[--nf\] \[zz-not-installed-anywhere\] \[a\] \[b\]' && ok "服务器上没有的命令：bash 的 command_not_found_handle 转给 rfs-run --nf" || bad "command_not_found 没生效：$out"
-out=$(bash -c ". $T/rcblock.sh; cd /tmp; zz-not-installed-anywhere" 2>&1)
-echo "$out" | grep -q 'HOOKED: \[--nf\]' && ok "handler 总会交给 rfs-run（由它判断在不在挂载目录里）" || bad "handler 未触发"
+# 非交互的 bash（Claude Code 的 Bash 工具）不读 rc 文件，靠 BASH_ENV 也要生效
+out=$(bash -c ". $T/rcblock.sh; bash -c 'zz-not-installed-anywhere x'" 2>&1)
+echo "$out" | grep -q 'HOOKED: \[--nf\] \[zz-not-installed-anywhere\] \[x\]' && ok "非交互的子 bash 通过 BASH_ENV 也有 command_not_found 处理" || bad "BASH_ENV 没生效：$out"
+
+echo "===== 命令历史：↑ 能找回 rfs-run 记下的命令 ====="
+HF="$T/history"
+printf '1700000000000\tL\t/m/a\tcargo build --release\n1700000001000\tS\t/m/a\tls -la\n' > "$HF"
+out=$(HISTFILE="$T/hist" HISTSIZE=100 RFS_HISTORY_FILE="$HF" bash --norc -i 2>&1 <<EOS
+. $HOME_FAKE/.rfs/init.bash
+fakecmd() { printf '1700000002000\tL\t/m/a\tfakecmd\n' >> "$HF"; }
+printf '1700000003000\tL\t/m/a\tnpm test -- --grep "a b"\n' >> "$HF"
+fakecmd
+echo marker
+history
+EOS
+)
+echo "$out" | grep -q '[0-9]  cargo build --release$' && ok "启动时放进最近的历史：cargo build --release" || bad "没有导入已有的历史"
+echo "$out" | grep -q '[0-9]  ls -la$' && ok "也包括留在服务器上执行的（S）命令" || bad "S 命令没有导入"
+echo "$out" | grep -q '[0-9]  npm test -- --grep "a b"$' && ok "之后新记下的命令，下一个提示符就能按 ↑ 找到（带引号的参数完整保留）" || bad "新记录没有出现在历史里"
+n=$(echo "$out" | grep -c '[0-9]  fakecmd$')
+[ "$n" = 1 ] && ok "你亲手敲的命令不会被重复放进历史" || bad "亲手敲的命令在历史里出现了 $n 次"
+out=$(HISTFILE="$T/hist2" RFS_HISTORY=0 RFS_HISTORY_FILE="$HF" bash --norc -i 2>&1 <<EOS
+. $HOME_FAKE/.rfs/init.bash
+history
+EOS
+)
+echo "$out" | grep -q 'cargo build --release' && bad "RFS_HISTORY=0 没有关掉导入" || ok "RFS_HISTORY=0 关闭历史集成"
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"

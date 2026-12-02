@@ -19,6 +19,7 @@
 #   7. Ctrl-C 会终止本地的命令
 #   8. 指纹不对：本地端连不上（防冒充）
 #   9. 本地端主动离开后：命令报清楚的错，不会悄悄退回服务器
+#  11. 命令历史：rfs-run history / again、rfs-provider history / rerun
 #  10. 任何命令（--exec-allow '*'）：rfs-run setup 编译并启用 LD_PRELOAD 钩子后，
 #      - 挂载目录里的项目脚本（./hello.sh）、只装在“你的电脑”上的命令（onlylocal）、本地新装的命令（35 秒内自动发现）都在本地执行；
 #      - 只装在服务器上的命令、shell 和包装器（bash、env）、--exec-deny 里的命令留在服务器上
@@ -126,18 +127,31 @@ sleep 5
 : > /tmp/fakehome/.profile
 HOME=/tmp/fakehome $RUN setup --mount-root $ROOT --dir /tmp/rfsbin2 > /tmp/setup.out 2>&1
 grep -q "已编译并启用钩子" /tmp/setup.out && ok "rfs-run setup 编译并启用了钩子" || { bad "setup 没能启用钩子"; cat /tmp/setup.out; }
-grep -q "RFS_HOOK_ROOT" /tmp/fakehome/.profile && grep -q "command_not_found_handle" /tmp/fakehome/.profile && ok "shell 配置里写入了钩子环境变量和 command_not_found 处理" || bad "shell 配置没有写对"
-in_alice(){ timeout 30 bash -c ". /tmp/fakehome/.profile; export PATH=/tmp/serverbin:\$PATH; cd $ROOT/alice; $1" 2>&1; }
+grep -q "RFS_HOOK_ROOT" /tmp/fakehome/.profile && grep -q "init.bash" /tmp/fakehome/.profile && [ -f /tmp/fakehome/.rfs/init.bash ] && ok "shell 配置里写入了钩子环境变量，并安装了 command_not_found / 历史集成脚本" || bad "shell 配置没有写对"
+in_alice(){ HOME=/tmp/fakehome timeout 30 bash -c ". /tmp/fakehome/.profile; export PATH=/tmp/serverbin:\$PATH; cd $ROOT/alice; $1" 2>&1; }
 [ "$(in_alice './hello.sh')" = "script:1" ] && ok "项目里的脚本 ./hello.sh 在本地执行" || bad "./hello.sh 行为不对：$(in_alice './hello.sh')"
 [ "$(in_alice 'onlylocal')" = "local-only:1" ] && ok "只装在你电脑上的命令（服务器上没有）也能直接敲，在本地执行" || bad "onlylocal 行为不对：$(in_alice 'onlylocal')"
 [ "$(in_alice 'serveronly')" = "server-only:none" ] && ok "只装在服务器上的命令留在服务器上（本地没有它）" || bad "serveronly 行为不对：$(in_alice 'serveronly')"
 [ "$(in_alice "env | grep -c '^RFS_EXEC='")" = "0" ] && ok "env 是包装器，留在服务器上" || bad "env 被拦截了"
 [ "$(in_alice "bash -c 'echo \${RFS_EXEC:-none}'")" = "none" ] && ok "shell 本身留在服务器上（Claude Code 的 bash -c 不会被整个搬走）" || bad "bash -c 被整个搬到了本地"
 [ -z "$(in_alice 'printenv RFS_EXEC')" ] && ok "--exec-deny 里的命令（printenv）不在本地执行" || bad "--exec-deny 没有生效"
-[ "$(cd /tmp && timeout 30 bash -c '. /tmp/fakehome/.profile; /tmp/ea/hello.sh')" = "script:none" ] && ok "挂载目录之外：钩子不拦截" || bad "挂载目录之外也被拦截了"
+[ "$(cd /tmp && HOME=/tmp/fakehome timeout 30 bash -c '. /tmp/fakehome/.profile; /tmp/ea/hello.sh')" = "script:none" ] && ok "挂载目录之外：钩子不拦截" || bad "挂载目录之外也被拦截了"
 printf '#!/bin/sh\necho "late:${RFS_EXEC:-none}"\n' > /tmp/localbin/latecomer; chmod +x /tmp/localbin/latecomer
 echo "  （等 35 秒，让本地端发现新装的命令）"; sleep 35
 [ "$(in_alice 'latecomer')" = "late:1" ] && ok "本地新装的命令在 30 秒内被自动发现，不用重启" || bad "新装的命令没有被发现：$(in_alice 'latecomer')"
+echo "===== 11. 命令历史 ====="
+H=$(HOME=/tmp/fakehome $RUN history 100 2>&1)
+echo "$H" | grep -q "L  ./hello.sh" && ok "在本地执行的命令记进了历史（L），项目里的程序写成 ./hello.sh" || bad "历史里没有 ./hello.sh：$H"
+echo "$H" | grep -q "S  serveronly" && ok "留在服务器上执行的命令也记了（S）" || bad "历史里没有 serveronly（S）"
+echo "$H" | grep -q "onlylocal" && ok "通过 command_not_found 在本地执行的命令也记了" || bad "历史里没有 onlylocal"
+in_alice './hello.sh' >/dev/null
+[ "$(HOME=/tmp/fakehome bash -c ". /tmp/fakehome/.profile; cd $ROOT/alice; $RUN again 2>/dev/null")" = "script:1" ] && ok "rfs-run again 重新运行上一条（./hello.sh）" || bad "again 的行为不对"
+[ "$(HOME=/tmp/fakehome bash -c ". /tmp/fakehome/.profile; cd $ROOT/alice; $RUN again 99 2>&1 >/dev/null" | grep -c '没有这一条历史')" = 1 ] && ok "序号不存在时给出明确的提示" || bad "again 99 没有给出提示"
+# provider 这一侧的历史（“你的电脑”）：服务器让它执行过什么
+PH=$($PROVIDER history 2>&1)
+echo "$PH" | grep -q "hello.sh" && ok "rfs-provider history 列出了服务器让你的电脑执行过的命令" || bad "provider 的历史里没有 hello.sh：$PH"
+[ "$($PROVIDER rerun 2>/dev/null | tail -1)" != "" ] && ok "rfs-provider rerun 能在本地重新运行" || bad "rfs-provider rerun 没有输出"
+
 HOME=/tmp/fakehome $RUN remove --dir /tmp/rfsbin2 >/dev/null 2>&1
 grep -q "RFS_HOOK_ROOT" /tmp/fakehome/.profile && bad "remove 没有清理 shell 配置" || ok "rfs-run remove 清理了 shell 配置和钩子"
 

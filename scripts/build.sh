@@ -4,12 +4,15 @@
 #
 # 产物（每个平台一个目录，互不覆盖）：
 #   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider、rfs-run（Alpine / 服务器用，静态链接；rfs-run 是服务器上的命令代理）
-#   dist/macos-<arch>/        rfs-provider（arch = arm64 或 x86_64）
+#   dist/macos-<arch>/        rfs-provider、rfs-mounter、rfs-run（arch = arm64 或 x86_64；rfs-mounter 用 macFUSE 或 FUSE-T）
 #   dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe、rfs-run.exe（Windows 服务端，WinFsp；rfs-run.exe 是服务器上的命令代理）
 #
 # 各平台的编译条件：
 #   linux-x86_64-musl  需要 Docker（任何宿主都走同一个容器，保证产物一致）
-#   macos-<arch>       需要在 macOS 上运行（rfs-mounter 依赖 FUSE，只编译 rfs-provider）
+#   macos-<arch>       需要在 macOS 上运行。编译 rfs-mounter 需要 macFUSE（https://macfuse.github.io）或 FUSE-T
+#                      （brew install --cask fuse-t）的开发文件，以及 pkg-config（brew install pkgconf）。
+#                      每个平台都必须有 rfs-provider、rfs-mounter、rfs-run 三个程序，所以 rfs-mounter 编译失败默认直接报错；
+#                      只想先要 rfs-provider 和 rfs-run 时，设置 RFS_ALLOW_MISSING_MOUNTER=1。完整编译输出写进 rfs-mounter-build.log。
 #   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）。
 #                      编译 rfs-mounter.exe 需要：MSVC 生成工具、LLVM（libclang，winfsp-sys 的 bindgen 要用）。
 #                      不需要提前安装 WinFsp（winfsp-rs 默认使用自带的导入库）；
@@ -93,10 +96,30 @@ build_macos() {
   esac
   local out="$DIST/$arch_dir"
   log "编译 ${arch_dir}（本机原生）"
-  cargo build --release -p rfs-provider
   mkdir -p "$out"
-  cp "$ROOT/target/release/rfs-provider" "$out/"
-  (cd "$out" && sha rfs-provider)
+  # rfs-provider 和 rfs-run 没有任何系统依赖：必须成功
+  cargo build --release -p rfs-provider -p rfs-run
+  cp "$ROOT/target/release/rfs-provider" "$ROOT/target/release/rfs-run" "$out/"
+  local files="rfs-provider rfs-run"
+  # rfs-mounter 链接 macFUSE / FUSE-T 的 libfuse：这是 macOS 上唯一可能因为缺少系统组件而失败的一步
+  local mlog="$out/rfs-mounter-build.log"
+  if cargo build --release -p rfs-mounter >"$mlog" 2>&1; then
+    cp "$ROOT/target/release/rfs-mounter" "$out/"
+    files="rfs-mounter $files"
+    rm -f "$mlog"
+  else
+    tail -30 "$mlog" >&2 || true
+    echo "" >&2
+    echo "rfs-mounter 编译失败。macOS 上编译它需要 macFUSE（https://macfuse.github.io）或 FUSE-T（brew install --cask fuse-t）" >&2
+    echo "的开发文件，以及 pkg-config（brew install pkgconf），并让 pkg-config 找得到它们的 fuse.pc（必要时设置 PKG_CONFIG_PATH）。" >&2
+    echo "完整输出：$mlog" >&2
+    if [ -n "${RFS_ALLOW_MISSING_MOUNTER:-}" ]; then
+      echo "已设置 RFS_ALLOW_MISSING_MOUNTER：继续，但这个包里【没有】rfs-mounter，不满足“每个平台三个程序”。" >&2
+    else
+      exit 1
+    fi
+  fi
+  (cd "$out" && sha $files)
   BUILT=$((BUILT + 1))
 }
 

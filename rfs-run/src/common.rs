@@ -2,7 +2,8 @@
 
 use anyhow::{anyhow, Result};
 use rfs_proto::{
-    read_frame, write_frame, ExecIn, ExecOut, ExecSignal, ShimRequest, EXEC_CHUNK, EXEC_ENV_DEFAULT,
+    history_append, history_format, history_now, history_pick, history_read, read_frame, shell_split, write_frame,
+    ExecIn, ExecOut, ExecSignal, HistoryEntry, ShimRequest, EXEC_CHUNK, EXEC_ENV_DEFAULT, FALLBACK_OUTSIDE,
     PROTO_VERSION,
 };
 use std::ffi::OsString;
@@ -38,17 +39,107 @@ pub fn collect_env() -> Vec<(String, String)> {
     v
 }
 
+/// 一次会话的结果。
+pub enum Remote {
+    /// 命令已在你的电脑上执行完，退出码。
+    Done(i32),
+    /// 不走本地，请在服务器上照常运行。`in_mount`：当前目录确实在 rfs 挂载里（只是这条命令留在服务器上）。
+    Fallback { in_mount: bool },
+}
+
+// ------------------------------------------------------------------ 命令历史
+
+/// 历史文件：`RFS_HISTORY_FILE`，默认 `~/.rfs/history`（Windows 是 `%USERPROFILE%\.rfs\history`）。`RFS_HISTORY=0` 关闭记录。
+pub fn history_file() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RFS_HISTORY_FILE") {
+        return Some(PathBuf::from(p));
+    }
+    if std::env::var("RFS_HISTORY").map(|v| v == "0").unwrap_or(false) {
+        return None;
+    }
+    let vars = if cfg!(windows) { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] };
+    let home = vars.iter().find_map(|v| std::env::var_os(v))?;
+    Some(PathBuf::from(home).join(".rfs").join("history"))
+}
+
+/// 记一条命令历史（`L` 在你的电脑上执行，`S` 在服务器上执行）。尽力而为，永远不会影响命令本身。
+pub fn record(place: char, cwd: &str, argv: &[String]) {
+    if std::env::var("RFS_HISTORY").map(|v| v == "0").unwrap_or(false) {
+        return;
+    }
+    if let Some(f) = history_file() {
+        history_append(&f, place, cwd, argv);
+    }
+}
+
+/// 历史里显示的命令：在当前目录里的程序写成 `./相对路径`，其他保持原样。
+pub fn display_argv(cwd: &str, argv0: &str, args: &[String]) -> Vec<String> {
+    let first = match argv0.strip_prefix(cwd).and_then(|r| r.strip_prefix('/')) {
+        Some(rest) if !rest.is_empty() => format!("./{rest}"),
+        _ => argv0.to_string(),
+    };
+    let mut v = vec![first];
+    v.extend(args.iter().cloned());
+    v
+}
+
+/// `rfs-run history [N]`：列出最近 N 条（默认 30）。
+pub fn history_main(args: &[OsString]) -> i32 {
+    let n = match args.first().map(|a| a.to_string_lossy().into_owned()) {
+        None => 30,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                eprintln!("用法：rfs-run history [条数]");
+                return 2;
+            }
+        },
+    };
+    let Some(f) = history_file() else {
+        eprintln!("命令历史已关闭（RFS_HISTORY=0）。");
+        return 0;
+    };
+    let entries = history_read(&f);
+    if entries.is_empty() {
+        println!("还没有命令历史（{}）。", f.display());
+        return 0;
+    }
+    print!("{}", history_format(&entries, n, history_now()));
+    println!("（L = 在你的电脑上执行，S = 在服务器上执行；重新运行：rfs-run again [序号]，或者在终端里按 ↑）");
+    0
+}
+
+/// `rfs-run again [序号]` 要重新运行的那一条。
+pub struct Again {
+    pub index: usize,
+    pub cmdline: String,
+    pub cwd: String,
+    /// 能还原成参数列表就是 Some；命令行里有我们不认识的写法时是 None，由调用方交给 shell。
+    pub argv: Option<Vec<String>>,
+}
+
+pub fn find_again(spec: &str) -> std::result::Result<Again, String> {
+    let f = history_file().ok_or_else(|| "命令历史已关闭（RFS_HISTORY=0）".to_string())?;
+    let entries: Vec<HistoryEntry> = history_read(&f);
+    let i = history_pick(entries.len(), spec).ok_or_else(|| {
+        format!("没有这一条历史（共 {} 条）。先用 rfs-run history 看看序号。", entries.len())
+    })?;
+    let e = &entries[i];
+    Ok(Again { index: i + 1, cmdline: e.cmdline.clone(), cwd: e.cwd.clone(), argv: shell_split(&e.cmdline) })
+}
+
 /// 和 rfs-mounter 的一次会话（`stream` 是已经连上的 unix socket 或命名管道）。
 /// `spawn_signals` 由各平台实现：监听 Ctrl-C 等信号，把它们作为 `ExecIn::Signal` 发进通道。
 ///
-/// 返回 `Ok(Some(退出码))`：命令已在本地执行完；`Ok(None)`：不走本地，请在服务器上照常运行。
+/// `on_accepted` 在 rfs-mounter 确认“命令会在本地执行”时调用一次（用来记命令历史，这样长时间运行的命令一开始就在历史里）。
 pub async fn session<S>(
     stream: S,
     name: &str,
     args: Vec<String>,
     cwd: String,
     spawn_signals: fn(mpsc::UnboundedSender<ExecIn>),
-) -> Result<Option<i32>>
+    on_accepted: impl FnOnce(),
+) -> Result<Remote>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -56,22 +147,23 @@ where
     let mut argv = vec![name.to_string()];
     argv.extend(args);
     let req = ShimRequest { version: PROTO_VERSION, cwd, argv, env: collect_env() };
+    let out = Remote::Fallback { in_mount: false };
     if write_frame(&mut sw, &req).await.is_err() {
-        return Ok(None);
+        return Ok(out);
     }
 
     // 第一条消息一定是 Accepted（已接手）或 Fallback（不走本地）。
     // 在收到 Accepted 之前不碰 stdin，免得退回服务器时把输入吃掉。
     let first: ExecOut = match tokio::time::timeout(Duration::from_secs(20), read_frame(&mut sr)).await {
         Ok(Ok(m)) => m,
-        _ => return Ok(None),
+        _ => return Ok(out),
     };
     match first {
-        ExecOut::Accepted => {}
-        ExecOut::Fallback(_) => return Ok(None),
+        ExecOut::Accepted => on_accepted(),
+        ExecOut::Fallback(reason) => return Ok(Remote::Fallback { in_mount: reason != FALLBACK_OUTSIDE }),
         ExecOut::Error(msg) => {
             eprintln!("rfs: {msg}");
-            return Ok(Some(1));
+            return Ok(Remote::Done(1));
         }
         _ => return Err(anyhow!("收到意料之外的消息，rfs-run 与 rfs-mounter 的版本可能不一致")),
     }
@@ -119,7 +211,7 @@ where
             Ok(m) => m,
             Err(_) => {
                 eprintln!("rfs: 与 rfs-mounter 的连接中断，命令可能没有执行完");
-                return Ok(Some(1));
+                return Ok(Remote::Done(1));
             }
         };
         match m {
@@ -135,10 +227,10 @@ where
                 let _ = se.write_all(&d).await;
                 let _ = se.flush().await;
             }
-            ExecOut::Exit(c) => return Ok(Some(c)),
+            ExecOut::Exit(c) => return Ok(Remote::Done(c)),
             ExecOut::Error(msg) => {
                 eprintln!("rfs: {msg}");
-                return Ok(Some(1));
+                return Ok(Remote::Done(1));
             }
             ExecOut::Accepted | ExecOut::Fallback(_) => {}
         }
@@ -154,15 +246,17 @@ pub struct SetupArgs {
     pub rc: bool,
     /// Linux：rfs 挂载根目录（要拦截的目录）。不给就从 rfs-mounter 记下的文件里读。
     pub mount_root: Option<PathBuf>,
-    /// Linux：是否启用 LD_PRELOAD 钩子（拦截该目录里启动的任何程序）。
+    /// Linux / macOS：是否启用“钩子”（Linux 的 LD_PRELOAD、macOS 的 DYLD_INSERT_LIBRARIES），拦截该目录里启动的任何程序。
     pub hook: bool,
 }
 
 /// 解析 `rfs-run setup` 的参数。`default_cmds` 是默认代理的命令，`default_dir` 是各平台的默认目录。
+/// `default_cmds`：加了 `--proxies` 时建立代理的那份常用命令清单（默认不建立任何代理）；`hook_default`：不写 `--hook`/`--no-hook` 时是否启用钩子。
 pub fn parse_setup(
     args: &[OsString],
     default_cmds: &[&str],
     default_dir: impl FnOnce() -> Result<PathBuf>,
+    hook_default: bool,
     usage: &str,
 ) -> Result<SetupArgs> {
     let mut dir: Option<PathBuf> = None;
@@ -170,7 +264,8 @@ pub fn parse_setup(
     let mut only: Option<Vec<String>> = None;
     let mut rc = true;
     let mut mount_root: Option<PathBuf> = None;
-    let mut hook = true;
+    let mut hook = hook_default;
+    let mut proxies = false;
     let split = |v: &str| -> Vec<String> {
         v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
     };
@@ -189,12 +284,16 @@ pub fn parse_setup(
             "--no-rc" | "--no-path" => rc = false,
             "--mount-root" => mount_root = Some(PathBuf::from(value(&mut it)?)),
             "--no-hook" => hook = false,
+            "--hook" => hook = true,
+            "--proxies" => proxies = true,
             other => return Err(anyhow!("不认识的参数 {other}\n{usage}")),
         }
     }
+    // 默认不建立任何固定的代理（钩子和 command_not_found 已经覆盖了任意命令）；--proxies 加上常用命令清单，--only 只要指定的
     let mut cmds: Vec<String> = match only {
         Some(o) => o,
-        None => default_cmds.iter().map(|s| s.to_string()).collect(),
+        None if proxies => default_cmds.iter().map(|s| s.to_string()).collect(),
+        None => Vec::new(),
     };
     cmds.extend(add);
     cmds.sort();

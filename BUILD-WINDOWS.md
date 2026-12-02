@@ -71,3 +71,7 @@ Ctrl-C、关闭窗口、注销、关机都会先锁住访问、清空缓存，�
 12. **动态代理**：本地端 PATH 里有一个服务器上没有的命令（比如在本地装好 `zig`，或放一个 `onlylocal.cmd` 进 PATH）。等不超过 30 秒后，代理目录（默认 `%USERPROFILE%\.rfs\bin`）里应出现 `zig.exe` / `onlylocal.exe`，
     在 `X:\` 里直接敲它，应当在本地执行；rfs-mounter.exe 日志里有“为本地的 N 个命令生成了代理”。System32 里已有的名字（`ping`、`where` ……）不应出现在代理目录里。
 13. 在 `X:\` 里敲 `cmd`、`powershell`、`pwsh`：不应被代理（它们留在服务器上）。
+14. **一行连接地址**：`rfs-mounter.exe`（不带参数，挂载点默认 `R:`）启动后应打印一行 `rfs-provider rfs://…#指纹`；在另一台电脑上粘贴它就能连上。
+15. **命令历史**：用 `--exec` 连接后，在 `X:\` 里运行几个命令。`rfs-run.exe history` 应列出它们（`L` = 在本地执行）；`rfs-run.exe again` 重新运行最后一条；
+    新开的 PowerShell 里按 ↑ 应当能找回这些命令（`rfs-run.exe setup` 把集成脚本写进了 `文档\WindowsPowerShell\profile.ps1` 和 `文档\PowerShell\profile.ps1`）。cmd.exe 没有这个能力。
+16. `rfs-run.exe remove` 之后，上面两个 profile.ps1 里的 `# >>> rfs-run >>>` 段应当被去掉，原有内容不受影响。

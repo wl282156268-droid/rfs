@@ -9,7 +9,7 @@
 //!     `C:\Program Files\nodejs`、dotnet 这类系统级安装之前，所以 setup 优先写系统 PATH（需要管理员），
 //!     不是管理员时退而写用户 PATH，并提醒你。
 
-use crate::common::{self, SetupArgs};
+use crate::common::{self, Remote, SetupArgs};
 use anyhow::{anyhow, Result};
 use rfs_proto::{ExecIn, ExecSignal};
 use std::ffi::OsString;
@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 
-/// `rfs-run setup` 默认为这些命令建立代理。你可以用 `--add` 追加（比如 git），用 `--only` 整个替换。
+/// PowerShell 集成脚本：把命令历史放进 PSReadLine 的历史，按 ↑ 找回并重新运行。
+const PS_PROFILE: &str = include_str!("../shell/profile.ps1");
+
+/// 加了 `rfs-run setup --proxies` 才会预先建立的常用命令代理。其余命令的代理由 rfs-mounter 按你电脑上的命令清单自动生成。
 const DEFAULT_CMDS: &[&str] = &[
     // Rust
     "cargo", "rustc",
@@ -36,19 +39,23 @@ const USAGE: &str = "\
 rfs-run —— 把服务器上的命令交给你的电脑执行（Windows 服务器）
 
 用法：
-  rfs-run setup [--dir 目录] [--add a,b] [--only a,b] [--no-path]
-        一次性设置：在目录（默认 %USERPROFILE%\\.rfs\\bin）里为 cargo、npm、dotnet ... 建立同名的 .exe 代理，
-        并把该目录加到 PATH 的最前面。之后只要你的电脑允许（rfs-provider --exec-allow '*'），
-        rfs-mounter.exe 还会按你电脑上【所有】命令自动补充代理（装了新工具 30 秒内就有），不再局限于这份默认清单。用管理员身份运行时写进系统 PATH（才能排在 C:\\Program Files 里的
+  rfs-run setup [--dir 目录] [--proxies] [--add a,b] [--only a,b] [--no-path]
+        一次性设置：建立代理目录（默认 %USERPROFILE%\\.rfs\\bin）并把它加到 PATH 的最前面；
+        之后只要你的电脑允许（rfs-provider --exec-allow '*'），rfs-mounter.exe 会按你电脑上【所有】命令自动生成同名的 .exe 代理
+        （装了新工具 30 秒内就有）。--proxies 额外预先建立一批常用命令的代理，--add 追加，--only 只要指定的。
+        同时把命令历史接进 PowerShell：按 ↑ 就能找回并重新运行 rfs-run 记下的命令。用管理员身份运行时写进系统 PATH（才能排在 C:\\Program Files 里的
         dotnet、node 之前）；否则写进用户 PATH，系统级安装的命令可能仍然排在它前面。
         --add 追加命令（例如 git），--only 只代理你指定的命令，--no-path 不修改 PATH。
   rfs-run remove [--dir 目录]     撤销 setup
   rfs-run doctor                  检查当前环境：管道、PATH、当前目录
+  rfs-run history [条数]          列出最近运行过的命令（默认 30 条）
+  rfs-run again [序号]            重新运行历史里的一条（不给序号 = 最后一条；-2 = 倒数第二条）
   rfs-run [--] <命令> [参数...]    显式地让一条命令在你的电脑上执行
 
 设置之后不需要再做任何事：在 rfs 挂载盘里直接敲 cargo build、npm test 即可。
 新开的终端、重新连接的 VS Code 才会看到新的 PATH。
 环境变量：RFS_EXEC_PIPE 指定命名管道名；RFS_RUN_BYPASS=1 强制在服务器上运行；
+          RFS_HISTORY=0 不记命令历史；RFS_HISTORY_FILE 指定历史文件；
           RFS_RUN_ENV=A,B 额外把这些环境变量传给本地命令（本地端要用 --exec-env 放行）。";
 
 pub fn main() {
@@ -70,6 +77,8 @@ pub fn main() {
         Some("setup") => report(setup(&args[2..])),
         Some("remove") => report(remove(&args[2..])),
         Some("doctor") => doctor(),
+        Some("history") => common::history_main(&args[2..]),
+        Some("again") => again_main(&args[2..]),
         Some("--") => match args.get(2) {
             Some(cmd) => run_command(&cmd.to_string_lossy(), args[3..].to_vec()),
             None => {
@@ -103,16 +112,27 @@ fn run_command(name: &str, args: Vec<OsString>) -> i32 {
     if let Some(sargs) = sargs {
         let bare_repl = sargs.is_empty() && std::io::stdin().is_terminal();
         if !bare_repl && !name.contains(['/', '\\']) {
+            let cwd = std::env::current_dir()
+                .ok()
+                .and_then(|c| c.to_str().map(String::from))
+                .unwrap_or_default();
+            let mut shown = vec![name.to_string()];
+            shown.extend(sargs.iter().cloned());
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(_) => return exec_real(name, &args),
             };
-            let res = rt.block_on(remote(name, sargs));
+            let res = rt.block_on(remote(name, sargs, &cwd, &shown));
             // 不能直接丢弃运行时：它会等待还卡在读 stdin 的阻塞线程，命令明明结束了却退不出来
             rt.shutdown_background();
             match res {
-                Ok(Some(code)) => return code,
-                Ok(None) => {} // 不走本地：往下在服务器上运行
+                Ok(Remote::Done(code)) => return code,
+                Ok(Remote::Fallback { in_mount }) => {
+                    // 当前目录在挂载盘里、但这条命令留在服务器上：记成 S
+                    if in_mount {
+                        common::record('S', &cwd, &shown);
+                    }
+                }
                 Err(e) => {
                     eprintln!("rfs: {e:#}");
                     return 1;
@@ -121,6 +141,30 @@ fn run_command(name: &str, args: Vec<OsString>) -> i32 {
         }
     }
     exec_real(name, &args)
+}
+
+/// `rfs-run again [序号]`：重新运行历史里的一条。在记录时的目录里运行（目录不在了就用当前目录）。
+fn again_main(args: &[OsString]) -> i32 {
+    let spec = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    let a = match common::find_again(&spec) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("rfs-run: {e}");
+            return 1;
+        }
+    };
+    eprintln!("rfs: 重新运行 #{}：{}", a.index, a.cmdline);
+    if Path::new(&a.cwd).is_dir() {
+        let _ = std::env::set_current_dir(&a.cwd);
+    }
+    match a.argv {
+        Some(argv) if !argv.is_empty() => {
+            let rest: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+            run_command(&argv[0], rest)
+        }
+        // 命令行里有我们不认识的写法：整行交给 cmd
+        _ => run_command("cmd", vec![OsString::from("/C"), OsString::from(a.cmdline)]),
+    }
 }
 
 /// 连接 rfs-mounter 的命名管道。没有这个管道 = rfs-mounter 没运行；管道正忙（别的 rfs-run 正在连）时稍等重试。
@@ -138,16 +182,16 @@ async fn connect_pipe(name: &str) -> Option<NamedPipeClient> {
     None
 }
 
-/// 返回 `Ok(Some(退出码))`：命令已在本地执行完；`Ok(None)`：不走本地，请在服务器上照常运行。
-async fn remote(name: &str, args: Vec<String>) -> Result<Option<i32>> {
+/// 问 rfs-mounter：这条命令该不该在本地执行？`shown` 是要记进历史的那一行。
+async fn remote(name: &str, args: Vec<String>, cwd: &str, shown: &[String]) -> Result<Remote> {
+    let fallback = Remote::Fallback { in_mount: false };
     let Some(stream) = connect_pipe(&rfs_proto::exec_pipe_name()).await else {
-        return Ok(None);
+        return Ok(fallback);
     };
-    let cwd = match std::env::current_dir().ok().and_then(|c| c.to_str().map(String::from)) {
-        Some(c) => c,
-        None => return Ok(None),
-    };
-    common::session(stream, name, args, cwd, spawn_signals).await
+    if cwd.is_empty() {
+        return Ok(fallback);
+    }
+    common::session(stream, name, args, cwd.to_string(), spawn_signals, || common::record('L', cwd, shown)).await
 }
 
 /// Ctrl-C、Ctrl-Break、关闭窗口：转发给本地的命令（本地端会结束整棵进程树）。连按三次 Ctrl-C 直接放弃等待。
@@ -253,7 +297,8 @@ fn default_dir() -> Result<PathBuf> {
 }
 
 fn parse_setup(args: &[OsString]) -> Result<SetupArgs> {
-    common::parse_setup(args, DEFAULT_CMDS, default_dir, USAGE)
+    // Windows 没有钩子这回事（hook_default = false）；--hook / --mount-root 等被接受但忽略
+    common::parse_setup(args, DEFAULT_CMDS, default_dir, false, USAGE)
 }
 
 fn same_len(a: &Path, b: &Path) -> bool {
@@ -307,6 +352,77 @@ if($add){{
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+const RC_BEGIN: &str = "# >>> rfs-run >>>";
+const RC_END: &str = "# <<< rfs-run <<<";
+
+/// 去掉文件里我们管理的那一段，再（可选地）追加新的一段。
+fn replace_block(content: &str, block: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in content.lines() {
+        if line.trim() == RC_BEGIN {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if line.trim() == RC_END {
+                skipping = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if let Some(b) = block {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(RC_BEGIN);
+        out.push('\n');
+        out.push_str(b.trim_end());
+        out.push('\n');
+        out.push_str(RC_END);
+        out.push('\n');
+    }
+    out
+}
+
+/// “文档”文件夹的真实位置（可能被 OneDrive 重定向）：问 PowerShell 要。
+fn documents_dir() -> Result<PathBuf> {
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "[Environment]::GetFolderPath('MyDocuments')"])
+        .output()
+        .map_err(|e| anyhow!("无法运行 powershell：{e}"))?;
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || p.is_empty() {
+        return Err(anyhow!("没能得到“文档”文件夹的位置"));
+    }
+    Ok(PathBuf::from(p))
+}
+
+/// 在 Windows PowerShell 5.1 和 PowerShell 7 的“所有主机”profile 里加上（或去掉）我们的那一段。
+/// 去掉时只改已经存在的文件。返回改动过的文件。
+fn update_ps_profiles(block: Option<&str>) -> Result<Vec<String>> {
+    let docs = documents_dir()?;
+    let mut touched = Vec::new();
+    for sub in ["WindowsPowerShell", "PowerShell"] {
+        let p = docs.join(sub).join("profile.ps1");
+        let old = std::fs::read_to_string(&p).unwrap_or_default();
+        if block.is_none() && !p.exists() {
+            continue;
+        }
+        let new = replace_block(&old, block);
+        if new != old {
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::write(&p, new)?;
+            touched.push(p.display().to_string());
+        }
+    }
+    Ok(touched)
+}
+
 fn setup(args: &[OsString]) -> Result<()> {
     let a = parse_setup(args)?;
     std::fs::create_dir_all(&a.dir)?;
@@ -334,11 +450,26 @@ fn setup(args: &[OsString]) -> Result<()> {
         }
         made += 1;
     }
-    println!("已在 {} 里为 {made} 个命令建立代理。", a.dir.display());
+    if made > 0 {
+        println!("已在 {} 里为 {made} 个常用命令建立代理。", a.dir.display());
+    }
+    println!(
+        "其余命令的代理由 rfs-mounter.exe 按你电脑上的命令清单自动生成到 {}（需要 rfs-provider 带 --exec-allow '*'）。",
+        a.dir.display()
+    );
     if !skipped.is_empty() {
         println!("跳过（目录里已有同名的其他文件）：{}", skipped.join(", "));
     }
     if a.rc {
+        // PowerShell：命令历史放进 PSReadLine，按 ↑ 就能找回
+        match update_ps_profiles(Some(PS_PROFILE)) {
+            Ok(files) if !files.is_empty() => println!(
+                "已把命令历史接进 PowerShell（{}）：新开的 PowerShell 里按 ↑ 就能找回并重新运行 rfs-run 记下的命令。cmd.exe 没有这个能力，用 rfs-run history / again。",
+                files.join(", ")
+            ),
+            Ok(_) => {}
+            Err(e) => println!("没能写入 PowerShell 的 profile：{e:#}（不影响其他功能；rfs-run history / again 照样能用）"),
+        }
         let scope = ps_update_path(&a.dir, true)?;
         if scope.contains("machine") {
             println!("已把它加到系统 PATH 的最前面（排在 C:\\Program Files 里的 dotnet、node 之前）。");
@@ -383,6 +514,7 @@ fn remove(args: &[OsString]) -> Result<()> {
         let _ = std::fs::remove_file(&me);
     }
     let _ = std::fs::remove_dir(&dir); // 空了才会删掉
+    let _ = update_ps_profiles(None);
     let scope = ps_update_path(&dir, false).unwrap_or_default();
     println!("已删除 {n} 个代理；已从 PATH 里去掉：{}", if scope.is_empty() { "（没有需要清理的）" } else { scope.as_str() });
     Ok(())
@@ -427,6 +559,10 @@ fn doctor() -> i32 {
         };
         println!("  where {name}（第一个）：{st}");
     }
+    match common::history_file() {
+        Some(f) => println!("  命令历史：{}（{} 条）", f.display(), rfs_proto::history_read(&f).len()),
+        None => println!("  命令历史：已关闭（RFS_HISTORY=0）"),
+    }
     println!("  能否在本地执行，还取决于你的电脑：rfs-provider 要带 --exec-allow（并设置 --pin）。");
     0
 }
@@ -438,9 +574,21 @@ mod tests {
     #[test]
     fn setup_args() {
         let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
-        let a = parse_setup(&v(&["--dir", "C:\\x", "--add", "git", "--no-path"])).unwrap();
+        // 默认不预先建立任何代理（rfs-mounter 会按本地的命令清单自动生成）
+        let a = parse_setup(&v(&["--dir", "C:\\x", "--no-path"])).unwrap();
+        assert!(a.cmds.is_empty() && !a.rc && !a.hook);
+        let a = parse_setup(&v(&["--dir", "C:\\x", "--proxies", "--add", "git"])).unwrap();
         assert!(a.cmds.contains(&"cargo".to_string()) && a.cmds.contains(&"git".to_string()));
-        assert!(!a.rc);
         assert!(parse_setup(&v(&["--only", "a\\b", "--dir", "C:\\x"])).is_err());
+    }
+
+    #[test]
+    fn profile_block_roundtrip() {
+        let block = PS_PROFILE;
+        let base = "Set-Alias ll Get-ChildItem\n";
+        let once = replace_block(base, Some(block));
+        assert!(once.contains(RC_BEGIN) && once.contains("Sync-RfsHistory") && once.starts_with(base));
+        assert_eq!(replace_block(&once, Some(block)), once);
+        assert_eq!(replace_block(&once, None).trim_end(), base.trim_end());
     }
 }

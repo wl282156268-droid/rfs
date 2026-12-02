@@ -222,8 +222,324 @@ pub struct InventoryUpdate {
 
 // ------------------------------------------------------------------ 在本地执行命令
 
+// ------------------------------------------------------------------ 命令历史
+
+/// 把参数加上引号，使它能原样粘回 shell（bash / zsh / sh）里运行：只含安全字符的原样输出，否则用单引号包起来。
+pub fn shell_quote(arg: &str) -> String {
+    let safe = !arg.is_empty()
+        && arg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-'));
+    if safe {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+pub fn shell_join(argv: &[String]) -> String {
+    argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
+}
+
+/// `shell_join` 的逆运算：只认我们自己生成的写法（空格分隔；每个词是安全字符，或者若干段 `'…'` / `\'` 拼起来）。
+/// 不认识的写法（管道、重定向、变量）返回 None，调用方应当把整行交给 shell 去运行。
+pub fn shell_split(line: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut it = line.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            ' ' => {
+                if have {
+                    out.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            '\'' => {
+                have = true;
+                loop {
+                    match it.next()? {
+                        '\'' => break,
+                        ch => cur.push(ch),
+                    }
+                }
+            }
+            '\\' => {
+                // 只允许 \' （shell_quote 在单引号里写 '\'' 时会用到）
+                if it.next()? != '\'' {
+                    return None;
+                }
+                cur.push('\'');
+                have = true;
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-') => {
+                cur.push(c);
+                have = true;
+            }
+            _ => return None,
+        }
+    }
+    if have {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// 一条历史记录（命令在哪里执行的、在哪个目录、什么命令）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// 毫秒时间戳。
+    pub ts_ms: u64,
+    /// `L` 在你的电脑上执行；`S` 在服务器上执行。
+    pub place: char,
+    pub cwd: String,
+    /// 带引号的完整命令行（可以直接粘回 shell）。
+    pub cmdline: String,
+}
+
+impl HistoryEntry {
+    /// 一行文本：`时间戳\t位置\t目录\t命令行`。含制表符、换行等控制字符，或者太长的命令不记录（返回 None）。
+    pub fn to_line(&self) -> Option<String> {
+        let bad = |s: &str| s.chars().any(|c| c.is_control());
+        if bad(&self.cwd) || bad(&self.cmdline) || self.cmdline.is_empty() || self.cmdline.len() > 4096 || self.cwd.len() > 1024 {
+            return None;
+        }
+        Some(format!("{}\t{}\t{}\t{}", self.ts_ms, self.place, self.cwd, self.cmdline))
+    }
+
+    pub fn from_line(line: &str) -> Option<HistoryEntry> {
+        let mut p = line.splitn(4, '\t');
+        let ts_ms = p.next()?.parse().ok()?;
+        let place = p.next()?.chars().next().filter(|c| *c == 'L' || *c == 'S')?;
+        let cwd = p.next()?.to_string();
+        let cmdline = p.next()?.to_string();
+        if cmdline.is_empty() {
+            return None;
+        }
+        Some(HistoryEntry { ts_ms, place, cwd, cmdline })
+    }
+}
+
+// ------------------------------------------------------------------ 命令历史文件
+
+/// 历史文件最多保留的条数：写入时发现文件过大，就只留最近这么多条。
+pub const HISTORY_KEEP: usize = 2000;
+const HISTORY_TRIM_BYTES: u64 = 512 * 1024;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 追加一条记录（尽力而为：任何失败都忽略，记历史不能影响命令本身）。
+pub fn history_append(path: &std::path::Path, place: char, cwd: &str, argv: &[String]) {
+    use std::io::Write;
+    let entry = HistoryEntry { ts_ms: now_ms(), place, cwd: cwd.to_string(), cmdline: shell_join(argv) };
+    let Some(mut line) = entry.to_line() else { return };
+    line.push('\n');
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // 一次 write：多个进程同时追加时，每条记录都是完整的一行
+    let ok = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(line.as_bytes()))
+        .is_ok();
+    if ok && std::fs::metadata(path).map(|m| m.len() > HISTORY_TRIM_BYTES).unwrap_or(false) {
+        history_trim(path, HISTORY_KEEP);
+    }
+}
+
+/// 只保留最近 `keep` 条。
+pub fn history_trim(path: &std::path::Path, keep: usize) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= keep {
+        return;
+    }
+    let mut out = lines[lines.len() - keep..].join("\n");
+    out.push('\n');
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// 读出所有记录（按时间顺序，读不懂的行跳过）。
+pub fn history_read(path: &std::path::Path) -> Vec<HistoryEntry> {
+    std::fs::read_to_string(path)
+        .map(|t| t.lines().filter_map(HistoryEntry::from_line).collect())
+        .unwrap_or_default()
+}
+
+/// 把用户给的序号解析成下标：空 / `-1` / `!!` = 最后一条；`N` = 列表里显示的第 N 条（从 1 开始）；`-N` = 倒数第 N 条。
+pub fn history_pick(len: usize, spec: &str) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let s = spec.trim();
+    if s.is_empty() || s == "!!" {
+        return Some(len - 1);
+    }
+    if let Some(back) = s.strip_prefix('-') {
+        let n: usize = back.parse().ok()?;
+        return if n >= 1 && n <= len { Some(len - n) } else { None };
+    }
+    let n: usize = s.parse().ok()?;
+    if n >= 1 && n <= len {
+        Some(n - 1)
+    } else {
+        None
+    }
+}
+
+fn age_text(now: u64, ts: u64) -> String {
+    let s = now.saturating_sub(ts) / 1000;
+    match s {
+        0..=4 => "刚刚".to_string(),
+        5..=59 => format!("{s} 秒前"),
+        60..=3599 => format!("{} 分钟前", s / 60),
+        3600..=86399 => format!("{} 小时前", s / 3600),
+        _ => format!("{} 天前", s / 86400),
+    }
+}
+
+/// 列出最近 `n` 条：`序号  多久以前  L|S  命令    # 目录`。序号是在整个历史里的位置，可以直接给 `again`。
+pub fn history_format(entries: &[HistoryEntry], n: usize, now: u64) -> String {
+    let start = entries.len().saturating_sub(n);
+    let mut out = String::new();
+    for (i, e) in entries.iter().enumerate().skip(start) {
+        out.push_str(&format!("{:>5}  {:<8}  {}  {}    # {}\n", i + 1, age_text(now, e.ts_ms), e.place, e.cmdline, e.cwd));
+    }
+    out
+}
+
+pub fn history_now() -> u64 {
+    now_ms()
+}
+
+// ------------------------------------------------------------------ 连接地址
+
+/// 默认端口。
+pub const DEFAULT_PORT: u16 = 7000;
+
+/// 连接地址 `rfs://[名字@]主机[:端口][#指纹]`：把“连到哪、叫什么名字、怎么确认服务器是真的”合成一段，
+/// 复制一次就够。`rfs-mounter` 启动时打印它，`rfs-provider` 直接接受它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RfsUrl {
+    pub name: Option<String>,
+    /// 主机名或 IP（IPv6 不带方括号）。
+    pub host: String,
+    pub port: u16,
+    /// 服务器证书的 SHA-256 指纹，规范化成 64 位小写十六进制。
+    pub pin: Option<String>,
+}
+
+/// 解析证书指纹：64 位十六进制，可以带 `sha256:` 前缀，也可以用冒号分隔（和 openssl 的输出一样）。
+pub fn parse_pin(s: &str) -> std::result::Result<[u8; 32], String> {
+    let t = s.trim();
+    let t = t.strip_prefix("sha256:").or_else(|| t.strip_prefix("SHA256:")).unwrap_or(t);
+    let hex: Vec<u8> = t.bytes().filter(|b| *b != b':').collect();
+    if hex.len() != 64 {
+        return Err(format!("指纹必须是 64 位十六进制（SHA-256），当前长度 {}", hex.len()));
+    }
+    let val = |c: u8| -> std::result::Result<u8, String> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err("指纹里有非十六进制字符".to_string()),
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = val(hex[2 * i])? * 16 + val(hex[2 * i + 1])?;
+    }
+    Ok(out)
+}
+
+pub fn pin_to_hex(pin: &[u8; 32]) -> String {
+    pin.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn parse_rfs_url(s: &str) -> std::result::Result<RfsUrl, String> {
+    let t = s.trim();
+    let rest = match t.get(..6) {
+        Some(p) if p.eq_ignore_ascii_case("rfs://") => &t[6..],
+        _ => return Err("连接地址要以 rfs:// 开头".into()),
+    };
+    // 指纹放在 # 后面（# 在单词中间，shell 不会把它当成注释）
+    let (rest, frag) = match rest.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (rest, None),
+    };
+    let pin = match frag.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => Some(pin_to_hex(&parse_pin(f)?)),
+        None => None,
+    };
+    let rest = rest.trim_end_matches('/');
+    let (name, hostport) = match rest.split_once('@') {
+        Some((n, h)) => {
+            check_mount_name(n).map_err(|e| format!("连接地址里的名字 {n:?} 不合法：{e}"))?;
+            (Some(n.to_string()), h)
+        }
+        None => (None, rest),
+    };
+    let bad_port = || format!("连接地址里的端口不合法：{hostport:?}");
+    let (host, port) = if let Some(r) = hostport.strip_prefix('[') {
+        // [IPv6]:端口
+        let (h, after) = r.split_once(']').ok_or_else(|| "IPv6 地址缺少 ]".to_string())?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| bad_port())?,
+            None if after.is_empty() => DEFAULT_PORT,
+            None => return Err(bad_port()),
+        };
+        (h.to_string(), port)
+    } else if hostport.matches(':').count() > 1 {
+        return Err("IPv6 地址要写成 [::1]:7000 的形式".into());
+    } else if let Some((h, p)) = hostport.split_once(':') {
+        (h.to_string(), p.parse::<u16>().map_err(|_| bad_port())?)
+    } else {
+        (hostport.to_string(), DEFAULT_PORT)
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':'));
+    if !host_ok {
+        return Err(format!("连接地址里的主机 {host:?} 不合法"));
+    }
+    if port == 0 {
+        return Err(bad_port());
+    }
+    Ok(RfsUrl { name, host, port, pin })
+}
+
+pub fn format_rfs_url(name: Option<&str>, host: &str, port: u16, pin_hex: &str) -> String {
+    let h = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let mut s = String::from("rfs://");
+    if let Some(n) = name {
+        s.push_str(n);
+        s.push('@');
+    }
+    s.push_str(&h);
+    s.push(':');
+    s.push_str(&port.to_string());
+    if !pin_hex.is_empty() {
+        s.push('#');
+        s.push_str(pin_hex);
+    }
+    s
+}
+
 /// `--exec-allow` 里表示“任何命令”的写法。
 pub const EXEC_ANY: &str = "*";
+
+/// `ExecOut::Fallback` 的原因：当前目录根本不在 rfs 挂载里。rfs-run 据此知道这条命令和 rfs 无关，不记进命令历史。
+/// 其他原因（本地没开启、命令不在白名单、本地没有这个命令……）都表示“在挂载里、但留在服务器上运行”，会记成 S。
+pub const FALLBACK_OUTSIDE: &str = "outside-mount";
 
 /// 默认只在服务器上运行的命令（只有 `--exec-allow *` 时才起作用；明确列出的白名单不受影响）。
 /// 原则：只放“这台服务器本身”才有意义的东西——
@@ -574,6 +890,136 @@ mod tests {
         for bad in ["", "-x", ".x", "a b", "a/b", "a;b", "中文"] {
             assert!(check_exec_cmd(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn history_file_roundtrip_pick_and_trim() {
+        let dir = std::env::temp_dir().join(format!("rfs-hist-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("sub").join("history");
+        assert!(history_read(&f).is_empty());
+        history_append(&f, 'L', "/mnt/rfs/a", &["cargo".into(), "build".into(), "--features".into(), "a b".into()]);
+        history_append(&f, 'S', "/mnt/rfs/a", &["ls".into()]);
+        history_append(&f, 'L', "/mnt/rfs/a", &["bad\nline".into()]); // 含换行：不记
+        let all = history_read(&f);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].place, all[0].cmdline.as_str()), ('L', "cargo build --features 'a b'"));
+        // 命令行能还原成原来的参数
+        assert_eq!(shell_split(&all[0].cmdline).unwrap(), vec!["cargo", "build", "--features", "a b"]);
+        // 序号
+        assert_eq!(history_pick(2, ""), Some(1));
+        assert_eq!(history_pick(2, "!!"), Some(1));
+        assert_eq!(history_pick(2, "-1"), Some(1));
+        assert_eq!(history_pick(2, "-2"), Some(0));
+        assert_eq!(history_pick(2, "1"), Some(0));
+        assert_eq!(history_pick(2, "2"), Some(1));
+        for bad in ["0", "3", "-3", "-0", "x", "1.5"] {
+            assert_eq!(history_pick(2, bad), None, "{bad}");
+        }
+        assert_eq!(history_pick(0, ""), None);
+        // 显示：最近 n 条，序号是整体位置
+        let text = history_format(&all, 1, all[1].ts_ms + 90_000);
+        assert!(text.starts_with("    2  1 分钟前"), "{text}");
+        assert!(text.contains("  S  ls    # /mnt/rfs/a"), "{text}");
+        assert!(!text.contains("cargo"));
+        // 条数大于历史总数时全部列出，序号仍是整体位置
+        let all_text = history_format(&all, 100, all[1].ts_ms);
+        assert!(all_text.lines().count() == 2 && all_text.contains("    1  ") && all_text.contains("刚刚"), "{all_text}");
+        // 裁剪
+        for i in 0..10 {
+            history_append(&f, 'L', "/c", &["echo".into(), i.to_string()]);
+        }
+        history_trim(&f, 3);
+        let kept = history_read(&f);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[2].cmdline, "echo 9");
+        // 读不懂的行被跳过
+        std::fs::write(&f, "garbage\n1\tL\t/c\tgood\n").unwrap();
+        assert_eq!(history_read(&f).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_quoting_roundtrips() {
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["cargo", "build", "--release"],
+            vec!["echo", "hello world", "it's", "a\"b", "$HOME", "a;b", "", "中文"],
+            vec!["./gradlew", "--tests=com.x.Y#z", "-Dfoo=bar baz"],
+            vec!["''", "'", "\\", "a\\'b"],
+        ];
+        for c in cases {
+            let argv: Vec<String> = c.iter().map(|s| s.to_string()).collect();
+            let line = shell_join(&argv);
+            assert_eq!(shell_split(&line), Some(argv.clone()), "{line}");
+        }
+        assert_eq!(shell_join(&["echo".into(), "a b".into()]), "echo 'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        // 我们不认识的写法：交给 shell
+        for line in ["a | b", "a > b", "echo $HOME", "a && b", "echo \"x\"", "a\\ b", "'unterminated"] {
+            assert_eq!(shell_split(line), None, "{line}");
+        }
+        assert_eq!(shell_split(""), Some(vec![]));
+        assert_eq!(shell_split("  a   b "), Some(vec!["a".to_string(), "b".to_string()]));
+    }
+
+    #[test]
+    fn history_lines() {
+        let e = HistoryEntry { ts_ms: 1700000000123, place: 'L', cwd: "/mnt/rfs/alice/sub".into(), cmdline: "cargo build 'a b'".into() };
+        let line = e.to_line().unwrap();
+        assert_eq!(line, "1700000000123\tL\t/mnt/rfs/alice/sub\tcargo build 'a b'");
+        assert_eq!(HistoryEntry::from_line(&line), Some(e.clone()));
+        // 命令行里允许出现制表符以外的任何字符，包括 `\t` 之后的内容原样保留
+        let weird = HistoryEntry { cmdline: "echo 中文 'x y'".into(), ..e.clone() };
+        assert_eq!(HistoryEntry::from_line(&weird.to_line().unwrap()), Some(weird));
+        // 不记录：含换行/制表符/控制字符、空命令、过长
+        for bad in [
+            HistoryEntry { cmdline: "a\nb".into(), ..e.clone() },
+            HistoryEntry { cmdline: "a\tb".into(), ..e.clone() },
+            HistoryEntry { cwd: "/x\ny".into(), ..e.clone() },
+            HistoryEntry { cmdline: String::new(), ..e.clone() },
+            HistoryEntry { cmdline: "x".repeat(5000), ..e.clone() },
+        ] {
+            assert!(bad.to_line().is_none());
+        }
+        for bad in ["", "x", "1\tL\t/c", "abc\tL\t/c\tcmd", "1\tZ\t/c\tcmd", "1\tL\t/c\t"] {
+            assert!(HistoryEntry::from_line(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rfs_url_roundtrip_and_forms() {
+        let pin = "ab".repeat(32);
+        let u = parse_rfs_url(&format!("rfs://alice@example.com:7001#{pin}")).unwrap();
+        assert_eq!(u.name.as_deref(), Some("alice"));
+        assert_eq!((u.host.as_str(), u.port), ("example.com", 7001));
+        assert_eq!(u.pin.as_deref(), Some(pin.as_str()));
+        // 端口、名字、指纹都可以省略
+        let u = parse_rfs_url("rfs://203.0.113.5").unwrap();
+        assert_eq!((u.name, u.host.as_str(), u.port, u.pin), (None, "203.0.113.5", DEFAULT_PORT, None));
+        // 大小写不敏感的前缀、结尾的斜杠、指纹带冒号或 sha256: 前缀
+        let colon = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        let u = parse_rfs_url(&format!("RFS://h:9/#sha256:{colon}")).unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.pin.as_deref()), ("h", 9, Some(pin.as_str())));
+        // IPv6
+        let u = parse_rfs_url("rfs://bob@[2001:db8::1]:7000").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("2001:db8::1", 7000));
+        assert_eq!(parse_rfs_url("rfs://[::1]").unwrap().port, DEFAULT_PORT);
+        // 生成再解析，得到同一个结果
+        for (n, h, p) in [(Some("alice"), "example.com", 7000u16), (None, "::1", 9), (Some("a.b"), "10.0.0.2", 65535)] {
+            let s = format_rfs_url(n, h, p, &pin);
+            let u = parse_rfs_url(&s).unwrap();
+            assert_eq!((u.name.as_deref(), u.host.as_str(), u.port), (n, h, p), "{s}");
+            assert_eq!(u.pin.as_deref(), Some(pin.as_str()));
+        }
+        assert_eq!(format_rfs_url(None, "h", 7000, ""), "rfs://h:7000");
+        // 非法输入
+        for bad in [
+            "http://x", "rfs://", "rfs://:7000", "rfs://h:0", "rfs://h:99999", "rfs://h:abc",
+            "rfs://::1:7000", "rfs://[::1", "rfs://-bad@h", "rfs://a b@h", "rfs://h#zz", "rfs://h#abcd", "rfs://h ost",
+        ] {
+            assert!(parse_rfs_url(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(pin_to_hex(&parse_pin(&pin).unwrap()), pin);
     }
 
     #[test]

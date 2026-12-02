@@ -58,6 +58,8 @@ impl ExecCfg {
 /// 校验通过、可以直接启动的命令。
 #[derive(Debug)]
 struct Prepared {
+    /// 记进命令历史的程序：命令名，或者挂载目录里程序的本地路径（这样 `rfs-provider rerun` 能原样重新运行）。
+    shown0: String,
     /// 用来启动的程序（Unix 上是命令名，由系统按 PATH 查找；Windows 上是查到的完整路径）。
     program: OsString,
     /// 用于显示和日志的命令名。
@@ -232,7 +234,13 @@ fn prepare(cfg: &ExecCfg, spec: &ExecSpec) -> std::result::Result<Prepared, Stri
     } else {
         resolve_program(arg0)?
     };
-    Ok(Prepared { program, name, args, cwd, env: filter_env(cfg, &spec.env) })
+    let shown0 = if arg0.contains(['/', '\\']) { program.to_string_lossy().into_owned() } else { arg0.clone() };
+    Ok(Prepared { shown0, program, name, args, cwd, env: filter_env(cfg, &spec.env) })
+}
+
+/// 本地命令历史文件：`~/.rfs/provider/history`。
+pub fn history_path() -> Option<PathBuf> {
+    crate::profile::default_dir().map(|d| d.join("history"))
 }
 
 /// 本地 PATH 里有哪些命令（规范化后的名字），告诉服务器“这些命令本地有”：服务器据此决定哪些命令在本地跑，
@@ -542,6 +550,12 @@ pub async fn run(
         }
     };
     info!("exec: {} (cwd {})", prep.name, prep.cwd.display());
+    // 记进本地的命令历史：`rfs-provider history` 查看，`rfs-provider rerun` 在本地重新运行
+    if let Some(f) = history_path() {
+        let mut argv = vec![prep.shown0.clone()];
+        argv.extend(prep.args.iter().cloned());
+        rfs_proto::history_append(&f, 'L', &prep.cwd.to_string_lossy(), &argv);
+    }
 
     let pid = child.id();
     let mut stdin = child.stdin.take();

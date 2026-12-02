@@ -16,12 +16,16 @@ libc = { workspace = true }
 lru = { workspace = true }
 ring = { workspace = true }
 
-# 只在 Linux 上依赖 fuser：挂载端本来就跑在 Linux 服务器上。
-# 固定在 0.14：更新的版本接口有变化（挂载函数改成接收 Config）。
-# 关闭默认特性：不依赖 libfuse 开发包，运行时需要 fusermount3（fuse3 软件包）。
-# fuser 0.14 的构建脚本在非 Linux 上没有 libfuse 时会直接 panic，所以不能在 macOS 上依赖它。
+# fuser 固定在 0.14：更新的版本接口有变化（挂载函数改成接收 Config）。
+# Linux：关闭默认特性，不依赖 libfuse 开发包，运行时需要 fusermount3（fuse3 软件包）。
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.14", default-features = false, features = ["abi-7-28"] }
+
+# macOS：fuser 在非 Linux 上必须链接 libfuse，所以打开 libfuse 特性。构建机需要装 macFUSE（https://macfuse.github.io）
+# 或 FUSE-T（brew install --cask fuse-t，不需要内核扩展），并让 pkg-config 找得到它的 fuse.pc。
+# 这条路径我没有在真实的 macOS 上编译过，见 README“macOS 服务端”一节。
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { version = "0.14", default-features = false, features = ["libfuse"] }
 
 # ---------------------------------------------------------------------------
 # Windows：用 WinFsp 挂载。接口按 winfsp 0.12.6 的真实源码核对过（见 src/winfs.rs 开头）。

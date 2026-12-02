@@ -15,20 +15,33 @@ rfs-provider  ── 主动连出 (QUIC) ──▶  rfs-mounter ──FUSE──
 
 ## 状态
 
-**没有经过编译验证。** 这份代码是在一个没有外网的环境里写的，只做了括号配平之类的静态检查，没有 `cargo build` 过。
-第一次编译很可能要修几处小错误，请把报错贴给我。
+**Rust 代码没有经过编译验证。** 这些代码是在没有 Rust 工具链、没有外网的环境里写的，没有 `cargo build` 过，第一次编译很可能要修几处小错误，请把报错贴给我。
+**协议是 v6，与旧版本不兼容：三个程序要一起升级。**
 
-v0.3（多用户支持、`--name` 参数、协议升到 v2）同样是在没有 Rust 工具链的环境里改的，**没有编译、没有运行过**，
-只做了括号配平和 shell/YAML 语法检查。请先跑 `cargo test -p rfs-proto -p rfs-provider`，
-再用 `scripts/verify-multiuser.sh` 验证服务端行为。
-**v0.3 与旧版本的协议不兼容**：服务器端和本地端要一起升级。
+真实运行过的部分（在沙箱里）：
+- **LD_PRELOAD 钩子**（C）：`bash scripts/test-hook.sh`，35 项检查，只需要 cc 和 bash。覆盖 `execl/execlp/execle/execv/execvp/execve/execvpe/posix_spawn/posix_spawnp`、真实的 bash 和 Python `subprocess`，
+  以及 shell 集成脚本（`command_not_found`、命令历史能在交互式 bash 里按 ↑ 找回、不重复你亲手敲的命令）。musl/Alpine 上请在你的服务器上也跑一遍。
+- 引号处理、历史记录格式、序号解析这些纯算法：用 Python 复刻后核对过逻辑。
 
-v0.4（在本地电脑上执行服务器的命令：新增 `rfs-run`、`--exec-allow`、`--pin`，协议升到 v6；任何命令、Linux 和 Windows 服务端都支持）的 Rust 部分也是在没有 Rust 工具链的环境里写的，
-**没有编译、没有运行过**。请先跑 `cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`，
-再用 `scripts/verify-exec.sh` 做端到端验证（它会逐项检查下面“在本地执行命令”一节里承诺的行为）。
-其中 **LD_PRELOAD 钩子是 C 写的，已经在 glibc 上真实编译并测试过**（`bash scripts/test-hook.sh`，28 项检查，只需要 cc 和 bash；musl/Alpine 上请在你的服务器上也跑一遍）。
-Windows 服务端的命令转发没有任何自动化测试能在 Linux 上覆盖到命名管道和 PATH 设置的部分，请按 `BUILD-WINDOWS.md` 最后的检查清单在真实的 Windows 上过一遍。
-**v0.4 与旧版本的协议不兼容**，三个程序要一起升级。
+**没有验证过的部分：** 全部 Rust 代码；macOS 上的一切（C 钩子的 macOS 分支只通过了语法检查）；Windows 的命名管道、PATH 写入、PowerShell 集成；musl。
+编译后请依次运行：`cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`、`bash scripts/test-hook.sh`、`bash scripts/verify-exec.sh`（需要 FUSE 环境）；
+Windows 请按 `BUILD-WINDOWS.md` 末尾的清单，macOS 请按 `BUILD-MACOS.md` 的清单。
+
+## 三个平台，三个程序
+
+每个平台的发布包里都有同样的三个程序：`rfs-provider`（运行在**你的电脑**上）、`rfs-mounter`（运行在**服务器**上）、`rfs-run`（服务器上的命令入口，让命令在你的电脑上执行）。
+三个平台的功能尽量一致；操作系统本身限制了的地方，下表如实列出：
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| `rfs-provider`（你的电脑） | ✓ | ✓ | ✓ |
+| `rfs-mounter`（服务器） | FUSE（`fuse3`） | macFUSE 或 FUSE-T（**未验证**） | WinFsp |
+| `rfs-run` | ✓ | ✓ | ✓ |
+| 多个用户同时用 | ✓ | ✓ | 只有一个盘符，单用户 |
+| 在本地执行任何命令（按名字敲的） | LD_PRELOAD 钩子，**不用任何代理** | 自动生成的代理 + `command_not_found`；钩子可选 | 自动生成的代理 |
+| 在本地执行挂载目录里的程序（`./gradlew`、`target/debug/app`） | ✓ 钩子 | 开启钩子时（Homebrew 的 shell）；系统 shell 受 SIP 限制 | ✗ 需要写 `rfs-run.exe .\app.exe` |
+| 命令历史，按 ↑ 找回 | bash、zsh | zsh、bash | PowerShell（cmd 用 `rfs-run history`） |
+| 一行连接地址、记住连接 | ✓ | ✓ | ✓ |
 
 ## 构建
 
@@ -36,24 +49,41 @@ Windows 服务端的命令转发没有任何自动化测试能在 Linux 上覆�
 
 ```
 cargo build --release
-cargo test -p rfs-provider     # 本地端的单元测试：路径逃逸、符号链接逃逸、幂等、冲突、序号落盘
+cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run
 ```
 
-服务器上还需要安装 fuse3（提供 fusermount3），例如 `sudo apt install fuse3`，并保证当前用户可以使用 FUSE。
+服务器上的依赖：Linux 需要 fuse3（提供 fusermount3），例如 `sudo apt install fuse3`；macOS 需要 macFUSE 或 FUSE-T；Windows 需要 WinFsp。
+`scripts/build.sh` 在各系统上打出包含三个程序的发布包（见“打包与流水线”）。
 
 ## 运行
 
-服务器（先启动）。第二个参数是“挂载根目录”，不存在会自动创建，不需要为每个用户提前建目录：
+**服务器**（先启动）。什么参数都不用给：监听 UDP 7000，挂载根目录是 `~/rfs`（Windows 是盘符 `R:`），不存在会自动创建：
 
 ```
-./target/release/rfs-mounter 127.0.0.1:7000 ~/rfs
+rfs-mounter
 ```
 
-你的电脑。`--name` 是你的目录在服务器上的名字（必填，也可以用环境变量 `RFS_NAME`）：
+它启动后会打印一行**连接地址**（要的话再加一个 `--exec`，见下）：
 
 ```
-./target/release/rfs-provider 服务器地址:7000 /要共享的/项目目录 --name alice
+rfs-provider rfs://203.0.113.5:7000#3f9a…（64 位指纹）
 ```
+
+**你的电脑**：进入要共享的项目目录，把那一行粘贴过来就行（项目目录省略 = 当前目录，名字省略 = 你的系统用户名）：
+
+```
+cd 我的项目
+rfs-provider rfs://203.0.113.5:7000#3f9a…
+```
+
+连接地址 `rfs://[名字@]主机[:端口]#指纹` 把“连到哪、叫什么名字、怎么确认服务器是真的”合成一段，只需要复制一次：
+- **主机**可以是 IP 也可以是域名，每次重连都会重新解析，服务器换了 IP 也能连上；
+- 要换个名字：`rfs://alice@203.0.113.5:7000#…`，或者 `--name alice`；
+- **以后在这个目录里直接运行 `rfs-provider`**，它记得上次的连接地址和选项（存在 `~/.rfs/provider/`，`rfs-provider --forget` 忘掉，`--no-save` 不记）；
+- 服务器的地址检测不出公网地址时，横幅里会写 `<服务器地址>` 让你自己换；用 `--public-host 域名`（或环境变量 `RFS_PUBLIC_HOST`）可以让它直接打印对的。
+- 连不上时，最常见的原因是服务器的防火墙或云服务商的安全组没有放行 **UDP** 7000（不是 TCP）。
+
+旧写法仍然可用：`rfs-mounter 0.0.0.0:7000 ~/rfs`、`rfs-provider 主机:7000 /项目目录 --name alice --pin 指纹`。
 
 连上之后，服务器上的 `~/rfs/alice` 就是你电脑上那个目录。试试：
 
@@ -67,7 +97,20 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 
 不用时：在你电脑上按 Ctrl-C。服务器端会立即清空**你这个名字**的缓存，之后对 `~/rfs/alice` 的访问全部失败（ENOTCONN），直到你再次连上；别人的目录不受影响。
 在服务器上按 Ctrl-C 则会锁住所有人、清缓存，并逐个卸载（卸载后会删掉自己创建的空目录）。
-如果服务器端进程被 `kill -9`，挂载点会卡住，用 `fusermount3 -u ~/rfs/alice` 逐个手动卸载；残留时再次启动会报 `Transport endpoint is not connected`，处理方式相同。
+如果服务器端进程被 `kill -9`，挂载点会卡住，用 `fusermount3 -u ~/rfs/alice`（macOS 是 `umount -f`）逐个手动卸载；残留时再次启动会报 `Transport endpoint is not connected`，处理方式相同。
+
+## macOS 服务端
+
+`rfs-mounter` 也可以跑在 Mac 上（比如一台放在办公室的 Mac mini），用 macFUSE 或 FUSE-T 挂载。**这条路径我没有在真实的 macOS 上编译或运行过。**
+
+- 安装：[macFUSE](https://macfuse.github.io)（需要在“系统设置”里批准内核扩展）或 FUSE-T（`brew install --cask fuse-t`，不需要内核扩展）；编译还需要 `brew install pkgconf`，并让 pkg-config 找得到 `fuse.pc`（必要时设置 `PKG_CONFIG_PATH`）。
+- 挂载选项和 Linux 不同：卷名显示为 `rfs-<名字>`；加了 `noappledouble`、`noapplexattr`，免得生成 `._` 文件污染你的项目目录；
+  `allow_other` 默认不开（macFUSE 需要先在系统里放开），所以只有运行 `rfs-mounter` 的这个用户能访问挂载点；需要别的用户时设置 `RFS_ALLOW_OTHER=1`。
+- **命令转发**：macOS 的 SIP 会让系统自带的 shell（`/bin/zsh`、`/bin/bash`）丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认的做法是：
+  `rfs-mounter` 按你电脑上的命令清单自动生成同名符号链接（放在 `~/.rfs/bin`，`rfs-run setup` 会把它加进 PATH），再加上 zsh 的 `command_not_found_handler`。
+  位于系统目录（`/bin`、`/usr/bin`、`/sbin`、`/usr/sbin`）里的命令默认不生成代理，免得盖掉系统命令；想让其中某些也走本地：`RFS_SHIM_FORCE=git,python3`；`RFS_NO_PROXIES=1` 完全关掉。
+  用 Homebrew 的 bash / zsh 的话，可以 `rfs-run setup --hook` 打开钩子，这时挂载目录里的 `./gradlew` 之类也能拦截。钩子默认不开，是因为：架构对不上的进程会被 dyld 直接终止，风险比收益大（`setup` 会尽量编成 arm64 + x86_64 通用库）。
+- 命令历史接进 zsh（`~/.rfs/init.zsh`）。
 
 ## 多用户
 
@@ -97,7 +140,7 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 
 被服务器拒绝时（名字不在白名单、数量超限、协议版本不一致、被同名的另一个本地端顶掉），本地端会打印原因并**退出**，不会无限重连。
 
-Windows 服务端（WinFsp 只有一个盘符）目前仍是单用户：第一个连上来的名字占用它，其他名字会被拒绝。
+Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上来的名字占用它，其他名字会被拒绝。Linux 和 macOS 服务端支持多用户。
 
 **多用户安全须知（请读）：**
 
@@ -108,17 +151,22 @@ Windows 服务端（WinFsp 只有一个盘符）目前仍是单用户：第一�
 
 ## 在本地执行命令（rfs-run）
 
+（这一节是整个项目的核心用途；只想共享文件的话，前面的内容已经够了。）
+
 目标：文件和环境都在你的电脑上，服务器上在挂载目录里敲的**任何命令**——`cargo build`、`./gradlew test`、`zig build`、`python manage.py test`、`git status`、项目里的 `./build.sh`、刚在本地编出来的 `target/debug/app`——
 **命令本身也在你的电脑上跑**，输出和退出码原样回到服务器。Claude Code 在服务器上照常工作，不需要改任何习惯，也不需要事先告诉系统“有哪些命令”（开发环境是多变的）。
 
 ### 原理：拦截“启动程序”，而不是维护一份命令清单
 
-Linux 服务器上有三层，从强到弱：
+**能不用代理的地方，就不用代理。** 代理（在 PATH 里放一个同名的假命令）只能覆盖“按名字敲的命令”，而且每个命令都要有一份。所以每个平台用的是**该系统允许的最直接的办法**：
 
-1. **LD_PRELOAD 钩子**（`rfs-run/hook/rfs_hook.c`，`rfs-run setup` 用服务器上的 cc 编译）：钩住 `execve`、`execvp`、`posix_spawn` 这一族。
-   只要一个进程的**当前目录在挂载目录里**，它启动的任何程序——不论是按名字、绝对路径还是 `./x` 相对路径——都先交给 `rfs-run` 判断。覆盖 shell、Node、Python、Rust 等一切会启动子进程的程序。
-2. **command_not_found 处理**（bash 的 `command_not_found_handle`、zsh 的 `command_not_found_handler`）：服务器上根本没装、只有你的电脑上才有的命令（`zig`、`bazel`、公司内部工具）找不到时，转给 `rfs-run`。
-3. **PATH 里的同名代理**（`cargo`→`rfs-run` 等）：补充手段，给环境里没有 LD_PRELOAD 的进程（systemd 服务等）用。
+- **Linux：LD_PRELOAD 钩子，零代理。**（`rfs-run/hook/rfs_hook.c`，`rfs-run setup` 用服务器上的 cc 编译）：钩住 `execve`、`execvp`、`posix_spawn` 这一族。
+  只要一个进程的**当前目录在挂载目录里**，它启动的任何程序——不论是按名字、绝对路径还是 `./x` 相对路径——都先交给 `rfs-run` 判断。覆盖 shell、Node、Python、Rust 等一切会启动子进程的程序。
+  再加上 **command_not_found 处理**（bash 的 `command_not_found_handle`、zsh 的 `command_not_found_handler`）：服务器上根本没装、只有你的电脑上才有的命令（`zig`、`bazel`、公司内部工具）找不到时，转给 `rfs-run`。
+- **macOS：** 系统自带的 shell 受 SIP 保护，会丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认用 `command_not_found` 加**自动生成**的代理（见“macOS 服务端”）；用 Homebrew 的 shell 时可以打开钩子。
+- **Windows：** 没有任何和 LD_PRELOAD 等价的、不需要内核驱动的办法，用**自动生成**的代理（见“Windows 服务器”）。
+
+“自动生成”的意思是：你不需要维护任何清单。`rfs-mounter` 从你的电脑收到它 PATH 里所有命令的清单（装了新工具 30 秒内就更新），自己生成和删除代理。Linux 上想要代理（比如某些进程拿不到 LD_PRELOAD 的环境）可以 `rfs-run setup --proxies`。
 
 `rfs-run` 拿到命令后问 `rfs-mounter`，由它按下面的条件决定去向。**不满足任何一条，命令都原样在服务器上运行**（`exec`，argv、环境、工作目录都不变），所以没开这个功能、或者你的电脑没连上时，体验和以前完全一样。
 
@@ -136,23 +184,23 @@ Linux 服务器上有三层，从强到弱：
 
 ### 设置（各做一次）
 
-服务器（需要有 C 编译器：Alpine `apk add gcc musl-dev`，Debian/Ubuntu `apt install gcc`）：
+服务器（Linux 上需要有 C 编译器来编译钩子：Alpine `apk add gcc musl-dev`，Debian/Ubuntu `apt install gcc`；macOS 是 `xcode-select --install`）：
 
 ```
-rfs-mounter 0.0.0.0:7000 ~/rfs     # 启动日志里有 "server certificate fingerprint (rfs-provider --pin): <64 位十六进制>"
-rfs-run setup                      # 编译并启用钩子；root 装进 /usr/local/bin 和 /usr/local/lib，普通用户装进 ~/.rfs
+rfs-mounter            # 先启动，它会打印连接地址
+rfs-run setup          # 另开一个终端运行：编译并启用钩子（Linux）、安装 shell 集成脚本、建立代理目录
 ```
 
-你的电脑（`--pin` 和 `--exec-allow` 必须一起给）：
+你的电脑：把 rfs-mounter 打印的那一行粘贴过来，再加一个 `--exec`（任何命令；必须带指纹，连接地址里已经有了）：
 
 ```
-rfs-provider 服务器地址:7000 /项目目录 --name alice --pin <上面的指纹> --exec-allow '*'
+rfs-provider rfs://203.0.113.5:7000#3f9a… --exec
 ```
 
-`--exec-allow '*'` 就是“任何命令”。想收紧就改成明确的清单（`--exec-allow cargo,npm,dotnet`：只允许按名字启动清单里的命令，`./x` 这类带路径的不行），
-或者 `*` 加拒绝清单（`--exec-deny rm,git`）。
-设置之后**新开一个终端**（或 `. ~/.profile`），**在新终端里重新启动 Claude Code / VS Code 服务端**——它们要继承新的环境变量（LD_PRELOAD、RFS_HOOK_ROOT）。
-`rfs-run doctor` 检查整条链路：socket、钩子环境变量是否生效、当前目录是否在挂载里。
+`--exec` 就是 `--exec-allow '*'`，意思是“任何命令”。想收紧就用明确的清单（`--exec-allow cargo,npm,dotnet`：只允许按名字启动清单里的命令，`./x` 这类带路径的不行），
+或者 `--exec` 加拒绝清单（`--exec-deny rm,git`）。设置只需要给一次，之后在这个目录里直接运行 `rfs-provider` 就会沿用。
+设置之后**新开一个终端**（或 `. ~/.profile`），**在新终端里重新启动 Claude Code / VS Code 服务端**——它们要继承新的环境变量（LD_PRELOAD、RFS_HOOK_ROOT 等）。
+`rfs-run doctor` 检查整条链路：socket、钩子环境变量是否生效、当前目录是否在挂载里、命令历史。
 
 ### 哪些在本地、哪些留在服务器
 
@@ -186,11 +234,11 @@ rfs-provider 服务器地址:7000 /项目目录 --name alice --pin <上面的指
 ### Windows 服务器
 
 ```
-rfs-mounter.exe 0.0.0.0:7000 X:     # 启动日志里有指纹；X: 是挂载出来的盘符
-rfs-run.exe setup                   # 建议用管理员身份运行
+rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启动后打印一行连接地址
+rfs-run.exe setup       # 另开一个终端运行，建议用管理员身份
 ```
 
-本地端的命令一样（`--pin`、`--exec-allow '*'`）。Windows 没有 LD_PRELOAD 这样的机制，所以做法不同：
+你的电脑上的命令一样（粘贴连接地址，加 `--exec`）。Windows 没有 LD_PRELOAD 这样的机制，所以做法不同：
 
 - **按你电脑上的命令清单自动生成代理**：`rfs-mounter.exe` 收到你电脑的命令清单（并随着你装新工具持续更新）后，给每个命令在代理目录里生成一个 `rfs-run.exe` 的同名硬链接
   （`zig.exe`、`bazel.exe` ……，几乎不占空间）。Windows 自带的命令（System32 里已有的）不生成，免得盖掉系统命令；shell 和上面的“只在服务器上运行”清单同样不生成。
@@ -207,12 +255,25 @@ rfs-run.exe setup                   # 建议用管理员身份运行
 - **没有伪终端**：stdout 不是终端，所以彩色输出靠 `rfs-run` 在你于终端里敲命令时自动加上 `CARGO_TERM_COLOR=always` 之类的变量来保留；
   需要真正终端的交互程序（vim、`python` 无参数进入的 REPL）留在服务器上，不带参数且 stdin 是终端的命令也直接在服务器上运行。
 - **钩子的边界**（Linux）：对**静态链接**的程序自己启动子进程（比如 Go 编译出来的工具直接用系统调用）无效，对 setuid 程序无效，对没有继承 LD_PRELOAD 环境的进程无效
-  （这就是第 3 层 PATH 代理存在的原因）。注意只有**本机上启动的程序**才受影响：被拦截的命令一旦在你的电脑上跑起来，它的子进程当然也都在你的电脑上，不再经过钩子。
+  （这种环境里可以用 `rfs-run setup --proxies` 补上代理）。注意只有**本机上启动的程序**才受影响：被拦截的命令一旦在你的电脑上跑起来，它的子进程当然也都在你的电脑上，不再经过钩子。
 - **只看当前目录**：钩子判断的是进程的工作目录。在 `/tmp` 里运行 `~/rfs/alice/target/debug/app`（程序在挂载里、工作目录不在）不会被拦截。
 - **物理限制**：挂载目录里如果是在服务器上编出来的 Linux 程序，而你的电脑是 macOS / Windows，它在你的电脑上当然跑不了（`exec format error`）。反过来，在你电脑上编出来的程序现在能直接在本地跑，这正是目的。
 - 路径替换按“完整的路径段”匹配；路径里含空格时，Windows 项目路径里空格之后的反斜杠不会换成正斜杠。
 - 本机 socket 默认 `/tmp/rfs-exec-<用户id>.sock`、权限 0600，只有运行 rfs-mounter 的用户（和 root）能用。
   rfs-mounter 以 root 运行、你用别的用户登录时，给 rfs-mounter 设置 `RFS_EXEC_SOCK_MODE=666`（或 660 加合适的组）。
+
+## 命令历史：按 ↑ 重新运行
+
+每条经过 `rfs-run` 的命令都会记进历史，**包括 Claude Code 等工具替你运行的**，所以你在终端里按 ↑ 就能找回它们，回车重新运行——就像它们是你自己敲的一样。
+
+- **记录**：`~/.rfs/history`（Windows 是 `%USERPROFILE%\.rfs\history`），一行一条：时间、`L`/`S`、目录、命令。`L` = 在你的电脑上执行的，`S` = 在挂载目录里、但留在服务器上执行的；和 rfs 无关的命令（当前目录不在挂载里）不记。
+  命令一开始就记，所以长时间运行的命令（`npm run dev`）也能马上在历史里找到。文件超过 512 KB 时只保留最近 2000 条。含换行的命令不记。`RFS_HISTORY=0` 关闭，`RFS_HISTORY_FILE` 换位置。
+- **按 ↑**：`rfs-run setup` 安装的 shell 集成脚本（`~/.rfs/init.bash`、`init.zsh`）会在每次出现提示符时，把新记下的命令放进这个 shell 自己的历史里；刚打开 shell 时先放进最近 20 条（`RFS_HISTORY_IMPORT` 可改）。
+  你亲手敲的命令不会被重复放进去。PowerShell 的集成脚本写进 `profile.ps1`，放进 PSReadLine 的历史；cmd.exe 做不到这一点，用下面的命令。
+- **命令**（所有平台都有）：
+  - `rfs-run history [条数]` 列出最近的（默认 30 条）：`序号  多久以前  L|S  命令    # 目录`；
+  - `rfs-run again [序号]` 重新运行一条：不给序号 = 最后一条，`-2` = 倒数第二条；在记录时的目录里运行；
+  - 你的电脑上同样有：`rfs-provider history` 列出服务器让你的电脑执行过的所有命令，`rfs-provider rerun [序号]` 在本地、在记录时的目录里重新运行其中一条。
 
 ## 安全：请先读这一段
 
@@ -275,13 +336,21 @@ rfs-run.exe setup                   # 建议用管理员身份运行
 
 ## 打包与流水线
 
-`scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台（Linux musl 需要 Docker，产出 rfs-mounter、rfs-provider、rfs-run；macOS 只编译 rfs-provider；Windows 编译 rfs-provider.exe 和 rfs-mounter.exe）。
-`rfs-run` 装在服务器上：Linux 服务器用 Linux 包里的 `rfs-run`，Windows 服务器用 Windows 包里的 `rfs-run.exe`；macOS 不需要。
+`scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台。**每个平台的包里都有三个程序**：`rfs-provider`、`rfs-mounter`、`rfs-run`（Windows 是 `.exe`）：
+
+| 包 | 在哪里编 | 条件 |
+| --- | --- | --- |
+| `linux-x86_64-musl` | 任何装了 Docker 的系统 | 静态链接，Alpine 和普通 Linux 都能用 |
+| `macos-arm64` / `macos-x86_64` | macOS | 编 `rfs-mounter` 需要 macFUSE 或 FUSE-T 的开发文件 + pkg-config；缺少时直接报错并告诉你怎么装（`RFS_ALLOW_MISSING_MOUNTER=1` 可以先跳过，但这个包就不完整了） |
+| `windows-x86_64` | Windows（Git Bash） | MSVC 生成工具 + LLVM；运行 `rfs-mounter.exe` 的机器要装 WinFsp |
+
+你的电脑上用的是 `rfs-provider`，服务器上用的是 `rfs-mounter` 和 `rfs-run`，所以“你的电脑”和“服务器”可以是任意组合（比如 Mac 上的 provider 连 Linux 服务器）。
 
 `azure-pipelines.yml` 是对应的 Azure Pipelines 流水线：
 
 1. **检查**（Linux）：`cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`，并编译 rfs-mounter / rfs-provider / rfs-run。
-2. **打包**：Linux、macOS、Windows 各开一个 agent，都执行 `bash scripts/build.sh`，产物作为流水线 artifact。
+   同一步里还会运行 `bash scripts/test-hook.sh`（只需要 cc 和 bash，测 LD_PRELOAD 钩子和 shell 集成）。
+2. **打包**：Linux、macOS、Windows 各开一个 agent，都执行 `bash scripts/build.sh`，产物作为流水线 artifact。macOS 的 agent 会先尽力安装 FUSE-T / macFUSE 和 pkg-config。
    Windows 默认要求 rfs-mounter.exe 必须编过（`RFS_REQUIRE_WINDOWS_MOUNTER=1`），完整编译输出 `rfs-mounter-build.log` 始终随产物上传。
 3. **发布**：推送 `v*` tag 时，汇总各平台产物、压缩并生成 `SHA256SUMS`。
 
@@ -292,5 +361,5 @@ rfs-run.exe setup                   # 建议用管理员身份运行
 `scripts/` 下的 `verify-conflicts.sh`、`net-perf.sh`、`bench-cold-read.sh`、`diag-write-latency.sh` 都在装有 cargo 并能使用 FUSE 的 Linux 里运行
 （它们以 `mounter ... /mnt` + `provider ... --name rfs` 启动，所以挂载点仍是 `/mnt/rfs`）。
 新增的 `verify-multiuser.sh` 验证多用户隔离、同名顶替、白名单和名字校验。
-`test-hook.sh` 测试 LD_PRELOAD 钩子（只要 cc 和 bash，不需要 Rust 和 FUSE，28 项检查）。
-`verify-exec.sh` 验证在本地执行命令（含“任何命令”：项目脚本、只装在本地的命令、新装工具自动发现、shell 留在服务器、`--exec-deny`）：`--pin` 强制、命令确实在本地跑、退出码和 stdin/stdout/stderr、路径改写、不在白名单或挂载目录之外时退回服务器、符号链接代理、Ctrl-C 终止、指纹不对连不上、本地端离开后报错。
+`test-hook.sh` 测试 LD_PRELOAD 钩子和 shell 集成（命令历史、command_not_found，只要 cc 和 bash，不需要 Rust 和 FUSE，35 项检查）。
+`verify-exec.sh` 验证在本地执行命令（含“任何命令”：项目脚本、只装在本地的命令、新装工具自动发现、shell 留在服务器、`--exec-deny`）：`--pin` 强制、命令确实在本地跑、退出码和 stdin/stdout/stderr、路径改写、不在白名单或挂载目录之外时退回服务器、符号链接代理、Ctrl-C 终止、指纹不对连不上、本地端离开后报错、命令历史（`history`、`again`、provider 的 `history` / `rerun`）。

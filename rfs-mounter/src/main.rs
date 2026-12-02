@@ -8,10 +8,11 @@
 //! 按 Ctrl-C（Windows 上还包括关闭窗口、注销、关机）：先锁住所有用户的访问并清空缓存，再逐个卸载。
 
 mod cache;
-#[cfg(any(target_os = "linux", windows))]
+mod cli;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod exec;
 mod fscore;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fusefs;
 mod hub;
 mod net;
@@ -20,26 +21,26 @@ mod winfs;
 mod winutil;
 
 use anyhow::{anyhow, Result};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use fscore::Core;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use hub::Hub;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use rfs_proto::{
     check_exec_cmd, check_exec_entry, check_mount_name, read_frame, Hello, InventoryUpdate, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
     VERSION_CODE,
 };
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::net::SocketAddr;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::Duration;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use tracing::{info, warn};
 
 /// 服务器身份（自签证书 + 私钥）存放的目录：环境变量 RFS_IDENTITY_DIR，默认 `~/.rfs-mounter`。
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn identity_dir() -> Result<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("RFS_IDENTITY_DIR") {
         return Ok(std::path::PathBuf::from(d));
@@ -55,7 +56,7 @@ fn identity_dir() -> Result<std::path::PathBuf> {
 /// 读取已保存的服务器身份；没有就生成一份并保存。
 /// 固定下来是为了让证书指纹不随重启变化，本地端才能用 `--pin` 固定它、识别冒充者。
 /// 想换证书（比如私钥泄露）：删掉这个目录里的 cert.der 和 key.der，重启后会生成新的，本地端要换新指纹。
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn load_or_create_identity() -> Result<(Vec<u8>, Vec<u8>)> {
     use std::io::Write;
     let dir = identity_dir()?;
@@ -88,17 +89,18 @@ fn load_or_create_identity() -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((cert, key))
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// 自签证书。身份靠本地端的 `--pin` 指纹固定来确认。
-#[cfg(any(target_os = "linux", windows))]
-fn server_config() -> Result<quinn::ServerConfig> {
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn server_config() -> Result<(quinn::ServerConfig, String)> {
     let (cert, key) = load_or_create_identity()?;
     let fp = ring::digest::digest(&ring::digest::SHA256, &cert);
-    info!("server certificate fingerprint (rfs-provider --pin): {}", hex(fp.as_ref()));
+    let fp_hex = hex(fp.as_ref());
+    info!("server certificate fingerprint (rfs-provider --pin): {fp_hex}");
     let cert = rustls::pki_types::CertificateDer::from(cert);
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key);
     let mut cfg = quinn::ServerConfig::with_single_cert(vec![cert], key.into())?;
@@ -106,10 +108,10 @@ fn server_config() -> Result<quinn::ServerConfig> {
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
     tc.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     cfg.transport_config(Arc::new(tc));
-    Ok(cfg)
+    Ok((cfg, fp_hex))
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<()> {
     let conn = incoming.await?;
 
@@ -182,9 +184,9 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
     net.set_exec_allow(allow.clone());
     net.set_exec_deny(deny.clone());
     net.set_local_cmds(cmds.clone());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     exec::sync_shims(allow.clone(), deny.clone(), cmds);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     drop(cmds);
     if let Some(old) = net.replace_conn(Some(conn.clone())) {
         old.close(REPLACED_CODE.into(), b"replaced by a new connection with the same name");
@@ -199,9 +201,9 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
                     if upd_net.is_current(&upd_conn) {
                         let cmds = sanitize_cmds(u.local_cmds);
                         upd_net.set_local_cmds(cmds.clone());
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         exec::sync_shims(allow.clone(), deny.clone(), cmds);
-                        #[cfg(not(windows))]
+                        #[cfg(not(any(windows, target_os = "macos")))]
                         drop(cmds);
                     }
                 }
@@ -231,14 +233,14 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
 }
 
 /// 本地端报上来的命令清单来自对端，不能信任：限制数量，逐个检查格式。
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn sanitize_cmds(v: Vec<String>) -> Vec<String> {
     v.into_iter().take(8192).filter(|n| check_exec_cmd(n).is_ok()).collect()
 }
 
 /// 每个名字各自的块缓存上限（MB），默认 256。内存很小的机器（如 286MB 可用的 Alpine）可设为 32–64。
 /// 多用户时总占用 = 上限 × 同时使用的名字数，名字多的话请相应调小。
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn cache_bytes() -> Result<usize> {
     let bytes = match std::env::var("RFS_CACHE_MB") {
         Ok(v) => v.trim().parse::<usize>().map_err(|_| anyhow!("RFS_CACHE_MB 必须是整数（MB）"))? * 1024 * 1024,
@@ -249,7 +251,7 @@ fn cache_bytes() -> Result<usize> {
 }
 
 /// 名字数量上限，默认 16。环境变量 RFS_MAX_MOUNTS。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn max_mounts() -> Result<usize> {
     let n = match std::env::var("RFS_MAX_MOUNTS") {
         Ok(v) => v.trim().parse::<usize>().map_err(|_| anyhow!("RFS_MAX_MOUNTS 必须是正整数"))?,
@@ -263,7 +265,7 @@ fn max_mounts() -> Result<usize> {
 
 /// 名字白名单：环境变量 RFS_ALLOW=alice,bob。不设置则允许任何合法的名字。
 /// 在加上身份认证之前，这是限制“谁能在服务器上创建挂载点”的唯一手段。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn allow_list() -> Result<Option<std::collections::HashSet<String>>> {
     let Ok(v) = std::env::var("RFS_ALLOW") else {
         return Ok(None);
@@ -285,7 +287,7 @@ fn allow_list() -> Result<Option<std::collections::HashSet<String>>> {
 /// 等待“用户要我们退出”的信号。
 /// Windows 上除了 Ctrl-C，还要处理 Ctrl-Break、关闭控制台窗口、注销和关机，
 /// 否则直接点叉关窗口时不会走“锁住 + 清缓存 + 卸载”的流程。
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn shutdown_signal() {
     #[cfg(windows)]
     {
@@ -318,10 +320,13 @@ async fn shutdown_signal() {
 
 /// 监听 QUIC、接受本地端连接，直到收到退出信号；退出前先锁住所有用户的访问并清空缓存。
 /// 挂载/卸载由各平台的 main 负责。
-#[cfg(any(target_os = "linux", windows))]
-async fn serve(hub: Arc<Hub>, bind: SocketAddr) -> Result<()> {
-    let endpoint = quinn::Endpoint::server(server_config()?, bind)?;
-    info!("QUIC listening on {bind}; waiting for providers to connect");
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn serve(hub: Arc<Hub>, margs: &cli::MounterArgs) -> Result<()> {
+    let (cfg, fingerprint) = server_config()?;
+    let endpoint = quinn::Endpoint::server(cfg, margs.bind)?;
+    info!("QUIC listening on {}; waiting for providers to connect", margs.bind);
+    // 把“怎么连上来”直接打印出来：一行可以粘贴的连接地址
+    println!("{}", cli::banner(margs, &fingerprint, std::env::var("RFS_PUBLIC_HOST").ok().as_deref()));
 
     loop {
         tokio::select! {
@@ -348,13 +353,13 @@ async fn serve(hub: Arc<Hub>, bind: SocketAddr) -> Result<()> {
 }
 
 /// Linux 的挂载句柄：丢弃时先卸载 FUSE，再删掉我们创建的空目录。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct LinuxMount {
     session: Option<fuser::BackgroundSession>,
     path: std::path::PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for LinuxMount {
     fn drop(&mut self) {
         drop(self.session.take()); // 丢弃会话 = 卸载
@@ -363,7 +368,13 @@ impl Drop for LinuxMount {
 }
 
 /// 在 `<root>/<name>` 上挂载一个 FUSE 文件系统。`name` 已经通过 `check_mount_name`，所以只是单层的安全目录名。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn default_root() -> String {
+    std::env::var("HOME").map(|h| format!("{h}/rfs")).unwrap_or_else(|_| "./rfs".to_string())
+}
+
+/// 在 `<root>/<n>` 上挂载一个 FUSE 文件系统（Linux 用 fusermount3，macOS 用 macFUSE 或 FUSE-T）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn linux_mount(
     root: &std::path::Path,
     name: &str,
@@ -374,18 +385,37 @@ fn linux_mount(
     std::fs::create_dir_all(&path).map_err(|e| {
         anyhow!(
             "cannot create mount point {}: {e} (如果提示 Transport endpoint is not connected，\
-             说明上次异常退出留下了残留挂载，请先执行 fusermount3 -u {})",
+             说明上次异常退出留下了残留挂载，请先执行 {} {})",
             path.display(),
+            if cfg!(target_os = "macos") { "umount -f" } else { "fusermount3 -u" },
             path.display()
         )
     })?;
     let fs = fusefs::RfsFs::new(core, rt);
+    #[cfg(target_os = "linux")]
     let options = vec![
         fuser::MountOption::FSName("rfs".to_string()),
         fuser::MountOption::DefaultPermissions,
         // 允许非挂载者（如 alpine 用户）访问；需要 /etc/fuse.conf 中 user_allow_other（或以 root 运行）
         fuser::MountOption::AllowOther,
     ];
+    // macOS：卷名让 Finder 里显示成 rfs-<名字>；不生成 ._ 开头的 AppleDouble 文件和扩展属性，免得污染你的项目目录。
+    // allow_other 在 macFUSE 上需要先在系统里放开（sysctl vfs.generic.macfuse.tunables.allow_other=1），所以默认不加：
+    // 只有运行 rfs-mounter 的这个用户能访问挂载点。需要别的用户访问时设置环境变量 RFS_ALLOW_OTHER=1。
+    #[cfg(target_os = "macos")]
+    let options = {
+        let mut o = vec![
+            fuser::MountOption::FSName("rfs".to_string()),
+            fuser::MountOption::DefaultPermissions,
+            fuser::MountOption::CUSTOM(format!("volname=rfs-{name}")),
+            fuser::MountOption::CUSTOM("noappledouble".to_string()),
+            fuser::MountOption::CUSTOM("noapplexattr".to_string()),
+        ];
+        if std::env::var_os("RFS_ALLOW_OTHER").is_some() {
+            o.push(fuser::MountOption::AllowOther);
+        }
+        o
+    };
     let session = match fuser::spawn_mount2(fs, &path, &options) {
         Ok(s) => s,
         Err(e) => {
@@ -397,7 +427,7 @@ fn linux_mount(
     Ok(Box::new(LinuxMount { session: Some(session), path }))
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[tokio::main]
 async fn main() -> Result<()> {
     Err(anyhow!(
@@ -405,23 +435,14 @@ async fn main() -> Result<()> {
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::main]
 async fn main() -> Result<()> {
     use std::path::PathBuf;
 
     tracing_subscriber::fmt::init();
-    let mut args = std::env::args().skip(1);
-    let usage = "usage: rfs-mounter <listen-addr:port> <mount-root>\n\
-                 每个本地端用 --name <名字> 连上来后，会被挂载到 <mount-root>/<名字>\n\
-                 环境变量：RFS_ALLOW=a,b 只允许这些名字；RFS_MAX_MOUNTS=16 名字数量上限；\
-                 RFS_CACHE_MB=256 每个名字的块缓存上限；RFS_IDENTITY_DIR 证书存放目录（默认 ~/.rfs-mounter）；\
-                 RFS_EXEC_SOCK / RFS_EXEC_SOCK_MODE 命令转发的本机 socket 路径和权限";
-    let bind: SocketAddr = args.next().ok_or_else(|| anyhow!(usage))?.parse()?;
-    let root = PathBuf::from(args.next().ok_or_else(|| anyhow!(usage))?);
-    if args.next().is_some() {
-        return Err(anyhow!(usage));
-    }
+    let margs = cli::parse_args(std::env::args().skip(1).collect(), &default_root())?;
+    let root = PathBuf::from(&margs.root);
     std::fs::create_dir_all(&root)?;
     let root = std::fs::canonicalize(&root)?;
     info!("mount root: {}", root.display());
@@ -443,7 +464,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let res = serve(hub.clone(), bind).await;
+    let res = serve(hub.clone(), &margs).await;
     if let Some(s) = exec_srv {
         s.stop();
     }
@@ -483,11 +504,9 @@ async fn main() -> Result<()> {
     use net::Net;
 
     tracing_subscriber::fmt::init();
-    let mut args = std::env::args().skip(1);
-    let usage = "usage: rfs-mounter.exe <listen-addr:port> <drive-letter, e.g. X:>\n\
-                 Windows 上同一时间只服务一个名字（第一个连上来的本地端），其他名字会被拒绝";
-    let bind: SocketAddr = args.next().ok_or_else(|| anyhow!(usage))?.parse()?;
-    let mountpoint = args.next().ok_or_else(|| anyhow!(usage))?;
+    // Windows 上同一时间只服务一个名字（第一个连上来的本地端），其他名字会被拒绝；挂载点默认 R:
+    let margs = cli::parse_args(std::env::args().skip(1).collect(), "R:")?;
+    let mountpoint = margs.root.clone();
 
     // 没装 WinFsp 时给出明确提示后退出
     add_winfsp_to_path();
@@ -510,7 +529,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let res = serve(hub.clone(), bind).await;
+    let res = serve(hub.clone(), &margs).await;
     if let Some(s) = exec_srv {
         s.stop();
     }

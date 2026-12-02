@@ -3,6 +3,7 @@
 //! 按 Ctrl-C 退出时会通知服务器“我是主动离开的”，服务器立刻清空缓存并拒绝访问。
 
 mod exec;
+mod profile;
 
 use anyhow::{anyhow, Result};
 use rfs_proto::{
@@ -743,27 +744,9 @@ impl Provider {
 #[derive(Debug)]
 struct PinVerify(Arc<rustls::crypto::CryptoProvider>, Option<[u8; 32]>);
 
-/// 解析 `--pin`：64 位十六进制，可以带 `sha256:` 前缀，也可以用冒号分隔（和 openssl 的输出一样）。
+/// 解析 `--pin`（实现在 rfs-proto 里，和连接地址共用）。
 fn parse_pin(s: &str) -> Result<[u8; 32]> {
-    let t = s.trim();
-    let t = t.strip_prefix("sha256:").or_else(|| t.strip_prefix("SHA256:")).unwrap_or(t);
-    let hex: Vec<u8> = t.bytes().filter(|b| *b != b':').collect();
-    if hex.len() != 64 {
-        return Err(anyhow!("--pin 必须是 64 位十六进制（SHA-256 指纹），当前长度 {}", hex.len()));
-    }
-    let val = |c: u8| -> Result<u8> {
-        match c {
-            b'0'..=b'9' => Ok(c - b'0'),
-            b'a'..=b'f' => Ok(c - b'a' + 10),
-            b'A'..=b'F' => Ok(c - b'A' + 10),
-            _ => Err(anyhow!("--pin 里有非十六进制字符")),
-        }
-    };
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = val(hex[2 * i])? * 16 + val(hex[2 * i + 1])?;
-    }
-    Ok(out)
+    rfs_proto::parse_pin(s).map_err(|e| anyhow!("--pin：{e}"))
 }
 
 impl ServerCertVerifier for PinVerify {
@@ -962,22 +945,41 @@ async fn session(
     }
 }
 
-const USAGE: &str = "usage: rfs-provider <server-host:port> <export-root> --name <名字> [state-dir] [选项]\n\
-  --name         你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以用环境变量 RFS_NAME 代替\n\
-                 只允许字母、数字、-、_、.，且以字母或数字开头。多个人共用一台服务器时请各用各的名字\n\
-  --pin          服务器证书的 SHA-256 指纹（rfs-mounter 启动时会打印）；也可以用环境变量 RFS_PIN。\n\
-                 设置后只信任这个证书，防止有人冒充服务器\n\
-  --exec-allow   允许服务器在你的电脑上执行的命令，逗号分隔，例如 cargo,rustc,npm,node；\n\
-                 写 '*' 表示共享目录里运行的任何命令都在你的电脑上执行（开发环境多变时用这个）。\n\
-                 不设置 = 不允许执行任何命令。设置它时必须同时设置 --pin\n\
-  --exec-deny    不允许执行的命令，逗号分隔；优先于 --exec-allow（包括 '*'）\n\
-  --exec-env     除默认清单外，额外放行的环境变量名，逗号分隔（默认只放行 CI、NO_COLOR、RUST_BACKTRACE 等）\n\
-  --exec-max     同时执行的命令数上限，默认 4";
+const USAGE: &str = concat!(
+    "用法：\n",
+    "  rfs-provider rfs://[名字@]服务器地址[:端口]#指纹 [项目目录] [选项]\n",
+    "  rfs-provider                       （在连接过的目录里直接运行：沿用上次的设置）\n",
+    "  rfs-provider history [条数]        列出服务器让你的电脑执行过的命令\n",
+    "  rfs-provider rerun [序号]          在你的电脑上重新运行其中一条（不给序号 = 最后一条；-2 = 倒数第二条）\n",
+    "\n",
+    "最省事的方式：先在服务器上启动 rfs-mounter，它会打印一行 rfs://… 连接地址；\n",
+    "在你的电脑上进入要共享的项目目录，把那一行粘贴到 rfs-provider 后面就行（项目目录省略就是当前目录）。\n",
+    "以后在这个目录里直接运行 rfs-provider 即可，不用再粘贴。\n",
+    "\n",
+    "旧写法仍然可用：rfs-provider <主机:端口> <项目目录> --name <名字> [--pin 指纹] [state-dir]\n",
+    "主机可以是 IP 也可以是域名。\n",
+    "\n",
+    "选项：\n",
+    "  --name         你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以写在连接地址里（名字@），\n",
+    "                 或用环境变量 RFS_NAME。都不给就用你的系统用户名。只允许字母、数字、-、_、.，且以字母或数字开头\n",
+    "  --pin          服务器证书的 SHA-256 指纹；连接地址里已经带了就不用再给。也可以用环境变量 RFS_PIN。\n",
+    "                 设置后只信任这个证书，防止有人冒充服务器\n",
+    "  --exec         允许服务器在你的电脑上执行【任何命令】（等同于 --exec-allow '*'）。必须有指纹\n",
+    "  --exec-allow   只允许这些命令，逗号分隔，例如 cargo,npm；写 '*' 表示任何命令。设置它时必须同时有指纹\n",
+    "  --exec-deny    不允许执行的命令，逗号分隔；优先于 --exec-allow（包括 '*'）\n",
+    "  --exec-env     除默认清单外，额外放行的环境变量名，逗号分隔（默认只放行 CI、NO_COLOR、RUST_BACKTRACE 等）\n",
+    "  --exec-max     同时执行的命令数上限，默认 4\n",
+    "  --no-save      不记住这次的设置\n",
+    "  --forget       忘掉这个目录记住的设置，然后退出"
+);
 
 /// 命令行参数。
 #[derive(Debug)]
 struct Cli {
-    addr: SocketAddr,
+    /// `主机:端口`，主机可以是域名；每次重连都会重新解析，服务器换了 IP 也能连上。
+    server: String,
+    /// 是否把这次的设置记下来（`--no-save` 关掉）。
+    save: bool,
     root: String,
     state_dir: Option<PathBuf>,
     name: String,
@@ -1020,10 +1022,16 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     let mut exec_deny: Option<String> = None;
     let mut exec_env: Option<String> = None;
     let mut exec_max: Option<String> = None;
+    let mut exec_flag = false;
+    let mut no_save = false;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        if let Some(v) = opt_value(&a, "--name", Some("-n"), &mut it)? {
+        if a == "--exec" {
+            exec_flag = true;
+        } else if a == "--no-save" {
+            no_save = true;
+        } else if let Some(v) = opt_value(&a, "--name", Some("-n"), &mut it)? {
             name = Some(v);
         } else if let Some(v) = opt_value(&a, "--pin", None, &mut it)? {
             pin = Some(v);
@@ -1039,15 +1047,37 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
             pos.push(a);
         }
     }
-    if pos.len() < 2 || pos.len() > 3 {
+    if pos.is_empty() || pos.len() > 3 {
         return Err(anyhow!(USAGE));
     }
-    let name = name
-        .or(env_name)
-        .ok_or_else(|| anyhow!("缺少 --name（也可以设置环境变量 RFS_NAME）\n{USAGE}"))?;
-    check_mount_name(&name).map_err(|e| anyhow!("--name {name:?} 不合法：{e}"))?;
+    // 第一个位置参数：rfs:// 连接地址，或者旧写法的 主机:端口
+    let is_url = pos[0].get(..6).map(|p| p.eq_ignore_ascii_case("rfs://")).unwrap_or(false);
+    let (server, url_name, url_pin, root, state_dir) = if is_url {
+        let u = rfs_proto::parse_rfs_url(&pos[0]).map_err(|e| anyhow!("{e}\n{USAGE}"))?;
+        let server = if u.host.contains(':') {
+            format!("[{}]:{}", u.host, u.port)
+        } else {
+            format!("{}:{}", u.host, u.port)
+        };
+        (server, u.name, u.pin, pos.get(1).cloned().unwrap_or_else(|| ".".to_string()), pos.get(2).map(PathBuf::from))
+    } else {
+        if pos.len() < 2 {
+            return Err(anyhow!(USAGE));
+        }
+        (normalize_server(&pos[0])?, None, None, pos[1].clone(), pos.get(2).map(PathBuf::from))
+    };
 
+    let name = name
+        .or(url_name)
+        .or(env_name)
+        .ok_or_else(|| anyhow!("缺少名字：连接地址里写 名字@，或者用 --name（也可以设置环境变量 RFS_NAME）\n{USAGE}"))?;
+    check_mount_name(&name).map_err(|e| anyhow!("名字 {name:?} 不合法：{e}"))?;
+
+    let pin = pin.or(url_pin);
     let pin = pin.as_deref().map(parse_pin).transpose()?;
+    if exec_allow.is_none() && exec_flag {
+        exec_allow = Some("*".to_string());
+    }
     let exec_allow = exec_allow.as_deref().map(split_list).unwrap_or_default();
     for c in &exec_allow {
         check_exec_entry(c).map_err(|e| anyhow!("--exec-allow 里的 {c:?} 不合法：{e}"))?;
@@ -1075,11 +1105,149 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
             .ok_or_else(|| anyhow!("--exec-max 必须是正整数"))?,
     };
 
-    let mut pos = pos.into_iter();
-    let addr: SocketAddr = pos.next().unwrap().parse()?;
-    let root = pos.next().unwrap();
-    let state_dir = pos.next().map(PathBuf::from);
-    Ok(Cli { addr, root, state_dir, name, pin, exec_allow, exec_deny, exec_env, exec_max })
+    Ok(Cli {
+        server,
+        save: !no_save,
+        root,
+        state_dir,
+        name,
+        pin,
+        exec_allow,
+        exec_deny,
+        exec_env,
+        exec_max,
+    })
+}
+
+/// `rfs-provider history [条数]`
+fn history_cmd(args: &[String]) -> Result<()> {
+    let n = match args.first() {
+        None => 30,
+        Some(s) => s.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| anyhow!("用法：rfs-provider history [条数]"))?,
+    };
+    let f = exec::history_path().ok_or_else(|| anyhow!("找不到用户主目录"))?;
+    let entries = rfs_proto::history_read(&f);
+    if entries.is_empty() {
+        println!("还没有命令历史（{}）。", f.display());
+        return Ok(());
+    }
+    print!("{}", rfs_proto::history_format(&entries, n, rfs_proto::history_now()));
+    println!("（这些都是服务器让你的电脑执行过的命令；重新运行：rfs-provider rerun [序号]）");
+    Ok(())
+}
+
+/// `rfs-provider rerun [序号]`：在你的电脑上，在记录时的目录里重新运行一条。
+fn rerun_cmd(args: &[String]) -> Result<()> {
+    let f = exec::history_path().ok_or_else(|| anyhow!("找不到用户主目录"))?;
+    let entries = rfs_proto::history_read(&f);
+    let spec = args.first().map(String::as_str).unwrap_or("");
+    let i = rfs_proto::history_pick(entries.len(), spec)
+        .ok_or_else(|| anyhow!("没有这一条历史（共 {} 条）。先用 rfs-provider history 看看序号。", entries.len()))?;
+    let e = &entries[i];
+    eprintln!("重新运行 #{}：{}", i + 1, e.cmdline);
+    let mut cmd = match rfs_proto::shell_split(&e.cmdline) {
+        Some(argv) if !argv.is_empty() => {
+            let mut c = std::process::Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        }
+        // 命令行里有我们不认识的写法：交给系统的 shell
+        _ => {
+            #[cfg(windows)]
+            let mut c = std::process::Command::new("cmd");
+            #[cfg(windows)]
+            c.args(["/C", &e.cmdline]);
+            #[cfg(not(windows))]
+            let mut c = std::process::Command::new("sh");
+            #[cfg(not(windows))]
+            c.args(["-c", &e.cmdline]);
+            c
+        }
+    };
+    if std::path::Path::new(&e.cwd).is_dir() {
+        cmd.current_dir(&e.cwd);
+    }
+    let status = cmd.status().map_err(|err| anyhow!("无法运行：{err}"))?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+/// 旧写法里的 `主机:端口`：IP 或域名都行，端口必须有。
+fn normalize_server(s: &str) -> Result<String> {
+    if s.parse::<SocketAddr>().is_ok() {
+        return Ok(s.to_string());
+    }
+    let (h, p) = s
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("服务器地址要写成 主机:端口（或者 rfs:// 连接地址），当前是 {s:?}\n{USAGE}"))?;
+    let host_ok = !h.is_empty()
+        && h.len() <= 253
+        && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+    if !host_ok || p.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
+        return Err(anyhow!("服务器地址 {s:?} 不合法（要写成 主机:端口）\n{USAGE}"));
+    }
+    Ok(s.to_string())
+}
+
+/// 没有给名字时的默认值：系统用户名（只保留合法的字符）。拿不到或不合法就返回 None，由用户自己给。
+fn default_name() -> Option<String> {
+    let raw = ["USER", "USERNAME", "LOGNAME"].iter().find_map(|v| std::env::var(v).ok())?;
+    let n: String = raw
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    check_mount_name(&n).ok().map(|_| n)
+}
+
+/// 命令行里有没有位置参数（连接地址或目录）。没有的话，说明用户想沿用这个目录上次的设置。
+fn has_positional(args: &[String]) -> bool {
+    let takes_value = ["--name", "-n", "--pin", "--exec-allow", "--exec-deny", "--exec-env", "--exec-max"];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if takes_value.contains(&a.as_str()) {
+            it.next();
+        } else if !a.starts_with('-') {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析服务器地址（含域名）。每次重连都重新解析：服务器换了 IP、DNS 刚生效，都不用重启。优先 IPv4。
+async fn resolve_server(server: &str) -> Result<SocketAddr> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server)
+        .await
+        .map_err(|e| anyhow!("无法解析服务器地址 {server}：{e}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| anyhow!("服务器地址 {server} 没有解析出任何 IP"))
+}
+
+impl Cli {
+    /// 转成可以记下来的设置：连接地址（含名字和指纹）+ 目录 + 选项。
+    fn to_profile(&self, root_abs: &str) -> profile::Profile {
+        let (host, port) = match self.server.rsplit_once(':') {
+            Some((h, p)) => (
+                h.trim_start_matches('[').trim_end_matches(']'),
+                p.parse::<u16>().unwrap_or(rfs_proto::DEFAULT_PORT),
+            ),
+            None => (self.server.as_str(), rfs_proto::DEFAULT_PORT),
+        };
+        let pin_hex = self.pin.as_ref().map(rfs_proto::pin_to_hex).unwrap_or_default();
+        let join = |v: &Vec<String>| if v.is_empty() { None } else { Some(v.join(",")) };
+        profile::Profile {
+            url: rfs_proto::format_rfs_url(Some(&self.name), host, port, &pin_hex),
+            root: root_abs.to_string(),
+            exec_allow: join(&self.exec_allow),
+            exec_deny: join(&self.exec_deny),
+            exec_env: join(&self.exec_env),
+            exec_max: if self.exec_max == 4 { None } else { Some(self.exec_max.to_string()) },
+        }
+    }
 }
 
 fn default_state_dir() -> Result<PathBuf> {
@@ -1095,12 +1263,67 @@ fn default_state_dir() -> Result<PathBuf> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let cli = parse_cli(std::env::args().skip(1).collect(), std::env::var("RFS_NAME").ok())?;
-    let state_dir = match cli.state_dir {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::fs::canonicalize(".").ok();
+
+    // 命令历史：`history` 列出，`rerun` 在本地重新运行
+    match args.first().map(String::as_str) {
+        Some("history") => return history_cmd(&args[1..]),
+        Some("rerun") => return rerun_cmd(&args[1..]),
+        _ => {}
+    }
+
+    // `--forget`：忘掉这个目录记住的设置
+    if args.iter().any(|a| a == "--forget") {
+        let dir = profile::default_dir().ok_or_else(|| anyhow!("找不到用户主目录"))?;
+        let target = cwd.clone().ok_or_else(|| anyhow!("无法读取当前目录"))?;
+        println!(
+            "{}",
+            if profile::forget_in(&dir, &target) { "已忘掉这个目录记住的连接设置。" } else { "这个目录没有记住任何设置。" }
+        );
+        return Ok(());
+    }
+
+    // 没有给连接地址和目录：沿用当前目录上次的设置（命令行上的选项排在后面，可以覆盖它们）
+    let mut from_profile = false;
+    if !has_positional(&args) {
+        let saved = match (profile::default_dir(), &cwd) {
+            (Some(dir), Some(c)) => profile::load_in(&dir, c),
+            _ => None,
+        };
+        match saved {
+            Some(p) => {
+                let mut full = p.to_args();
+                full.extend(args);
+                args = full;
+                from_profile = true;
+            }
+            None => {
+                return Err(anyhow!(
+                    "这个目录还没有连接过，第一次需要给连接地址。\n\
+                     在服务器上启动 rfs-mounter，它会打印一行 rfs://… ，把它粘贴过来：\n\n  rfs-provider rfs://服务器地址:7000#指纹\n\n{USAGE}"
+                ));
+            }
+        }
+    }
+    let cli = parse_cli(args, std::env::var("RFS_NAME").ok().or_else(default_name))?;
+    let state_dir = match cli.state_dir.clone() {
         Some(d) => d,
         None => default_state_dir()?,
     };
     let provider = Arc::new(RwLock::new(Provider::new(&cli.root, &state_dir)?));
+    if from_profile {
+        info!("沿用这个目录上次的连接设置（{}）；想换：直接给新的连接地址；想忘掉：rfs-provider --forget", cli.server);
+    }
+    // 记住这次的设置（目录用规范化后的绝对路径），下次在这个目录里直接运行 rfs-provider 就行
+    if cli.save {
+        let root_abs = provider.read().unwrap().root.to_string_lossy().into_owned();
+        if let (Some(dir), Ok(real)) = (profile::default_dir(), std::fs::canonicalize(&root_abs)) {
+            if let Err(e) = profile::save_in(&dir, &real, &cli.to_profile(&root_abs)) {
+                warn!("没能记住这次的设置：{e}");
+            }
+        }
+    }
     info!(
         "exporting {} as {:?}; state in {}; applied_seq={}",
         cli.root,
@@ -1148,14 +1371,24 @@ async fn main() -> Result<()> {
         );
     }
 
-    let local: SocketAddr = if cli.addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
+    // 本地端口的地址族跟着服务器走；启动时解析不了（DNS 还没生效、网络没通）不要紧，先按 IPv4，之后每次重连再解析
+    let first = resolve_server(&cli.server).await;
+    if let Err(e) = &first {
+        warn!("{e}；会一直重试");
+    }
+    let local: SocketAddr = if matches!(&first, Ok(a) if a.is_ipv6()) { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
     let mut endpoint = quinn::Endpoint::client(local)?;
     endpoint.set_default_client_config(client_config(pin)?);
 
     // 指数退避加抖动：1 秒起步，每次翻倍，上限 60 秒；连上之后在 session 里复位
     let mut delay = Duration::from_secs(1);
     loop {
-        match session(&endpoint, cli.addr, &cli.name, provider.clone(), ex.clone(), &mut delay).await {
+        let attempt = async {
+            let addr = resolve_server(&cli.server).await?;
+            session(&endpoint, addr, &cli.name, provider.clone(), ex.clone(), &mut delay).await
+        }
+        .await;
+        match attempt {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) => {
@@ -1486,6 +1719,79 @@ mod tests {
             assert!(parse_cli(v(bad), None).is_err(), "{bad:?}");
         }
         assert!(parse_pin(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn cli_url_form_and_defaults() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pin = "cd".repeat(32);
+        // 最简单的写法：只有连接地址，目录默认是当前目录；名字和指纹都在地址里
+        let c = parse_cli(v(&[&format!("rfs://alice@example.com:7001#{pin}")]), None).unwrap();
+        assert_eq!((c.server.as_str(), c.name.as_str(), c.root.as_str()), ("example.com:7001", "alice", "."));
+        assert_eq!(c.pin, Some([0xcd; 32]));
+        assert!(c.save && c.exec_allow.is_empty());
+        // 指定目录和 state-dir；默认端口
+        let c = parse_cli(v(&["rfs://alice@host", "/proj", "/st"]), None).unwrap();
+        assert_eq!((c.server.as_str(), c.root.as_str(), c.state_dir), ("host:7000", "/proj", Some(PathBuf::from("/st"))));
+        // 没有名字：用后备名字（main 里是系统用户名）；都没有就报错
+        assert_eq!(parse_cli(v(&["rfs://host"]), Some("me".into())).unwrap().name, "me");
+        assert!(parse_cli(v(&["rfs://host"]), None).is_err());
+        // 命令行覆盖地址里的名字和指纹
+        let other = "11".repeat(32);
+        let c = parse_cli(v(&[&format!("rfs://alice@host#{pin}"), "--name", "bob", "--pin", &other]), None).unwrap();
+        assert_eq!((c.name.as_str(), c.pin), ("bob", Some([0x11; 32])));
+        // IPv6
+        let c = parse_cli(v(&["rfs://bob@[2001:db8::1]:7000"]), None).unwrap();
+        assert_eq!(c.server, "[2001:db8::1]:7000");
+        // --exec = 任何命令；明确的 --exec-allow 优先；--no-save
+        let c = parse_cli(v(&[&format!("rfs://a@h#{pin}"), "--exec", "--no-save"]), None).unwrap();
+        assert_eq!(c.exec_allow, vec!["*".to_string()]);
+        assert!(!c.save);
+        let c = parse_cli(v(&[&format!("rfs://a@h#{pin}"), "--exec", "--exec-allow", "cargo"]), None).unwrap();
+        assert_eq!(c.exec_allow, vec!["cargo".to_string()]);
+        // 旧写法：域名也行
+        let c = parse_cli(v(&["srv.example.com:7000", "/proj", "--name", "a"]), None).unwrap();
+        assert_eq!(c.server, "srv.example.com:7000");
+        for bad in ["srv.example.com", "srv:0", "srv:99999", "bad host:7000", ":7000"] {
+            assert!(parse_cli(v(&[bad, "/proj", "--name", "a"]), None).is_err(), "{bad:?}");
+        }
+        assert!(parse_cli(v(&["rfs://", "--name", "a"]), None).is_err());
+        assert!(parse_cli(v(&["http://x", "/p", "--name", "a"]), None).is_err());
+    }
+
+    #[test]
+    fn positional_detection_for_saved_settings() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(!has_positional(&v(&[])));
+        assert!(!has_positional(&v(&["--exec"])));
+        assert!(!has_positional(&v(&["--exec-deny", "rm", "--no-save"])));
+        assert!(!has_positional(&v(&["--name", "bob", "--pin", "xx"])));
+        assert!(has_positional(&v(&["rfs://h"])));
+        assert!(has_positional(&v(&["--exec", "/proj"])));
+        assert!(has_positional(&v(&["h:7000", "/p", "--name", "a"])));
+    }
+
+    #[test]
+    fn saved_profile_reproduces_the_same_settings() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pin = "ef".repeat(32);
+        let c = parse_cli(
+            v(&[&format!("rfs://alice@srv.example.com:7001#{pin}"), "/proj", "--exec", "--exec-deny", "rm", "--exec-max", "8"]),
+            None,
+        )
+        .unwrap();
+        let p = c.to_profile("/proj");
+        // 记下来的东西，原样喂回命令行，得到同样的设置
+        let c2 = parse_cli(p.to_args(), None).unwrap();
+        assert_eq!((c2.server.as_str(), c2.name.as_str(), c2.root.as_str()), ("srv.example.com:7001", "alice", "/proj"));
+        assert_eq!((c2.pin, c2.exec_allow, c2.exec_deny, c2.exec_max), (c.pin, c.exec_allow, c.exec_deny, 8));
+        // 没有给选项时，不会凭空多出命令执行的权限
+        let plain = parse_cli(v(&[&format!("rfs://a@h#{pin}")]), None).unwrap().to_profile("/p");
+        assert!(plain.exec_allow.is_none());
+        assert!(parse_cli(plain.to_args(), None).unwrap().exec_allow.is_empty());
+        // IPv6 地址来回不变
+        let c = parse_cli(v(&["rfs://a@[::1]:9"]), None).unwrap();
+        assert_eq!(parse_cli(c.to_profile("/p").to_args(), None).unwrap().server, "[::1]:9");
     }
 
     #[test]

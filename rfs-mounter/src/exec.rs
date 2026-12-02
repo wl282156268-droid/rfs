@@ -46,6 +46,55 @@ pub fn server_only_extra() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// macOS：SIP 会让系统自带的 shell（/bin/zsh、/bin/bash）丢掉 DYLD_INSERT_LIBRARIES，钩子管不到它们启动的命令，
+/// 所以和 Windows 一样，按本地的命令清单给每个命令生成一个同名的符号链接（指向 rfs-run），放在 `rfs-run setup` 建好并加进 PATH 的目录里
+/// （`RFS_SHIM_DIR` 可改，默认 `~/.rfs/bin`）。位于系统目录（/bin、/usr/bin、/sbin、/usr/sbin）里的命令默认不生成，
+/// 免得盖掉系统命令；确实想让某个系统命令也走本地，设置 `RFS_SHIM_FORCE=git,python3`。`RFS_NO_PROXIES=1` 完全关掉。
+/// Linux 上不需要：LD_PRELOAD 钩子直接拦截“启动程序”，不用任何代理。
+#[cfg(target_os = "macos")]
+pub fn sync_shims(allow: Vec<String>, deny: Vec<String>, cmds: Vec<String>) {
+    if std::env::var_os("RFS_NO_PROXIES").is_some() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let dir = match std::env::var_os("RFS_SHIM_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => match std::env::var_os("HOME") {
+                Some(h) => PathBuf::from(h).join(".rfs").join("bin"),
+                None => return,
+            },
+        };
+        if !dir.join("rfs-run").is_file() {
+            warn!("没有找到 {}：请先在这台 Mac 上运行 rfs-run setup", dir.join("rfs-run").display());
+            return;
+        }
+        let extra = server_only_extra();
+        let force: Vec<String> = std::env::var("RFS_SHIM_FORCE")
+            .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        let sys_dirs = ["/bin", "/usr/bin", "/sbin", "/usr/sbin"];
+        let mut made = 0;
+        for c in &cmds {
+            if !exec_routes_local(&allow, &deny, &extra, c) {
+                continue;
+            }
+            let link = dir.join(c);
+            if std::fs::symlink_metadata(&link).is_ok() {
+                continue;
+            }
+            if !force.iter().any(|f| f == c) && sys_dirs.iter().any(|d| Path::new(d).join(c).exists()) {
+                continue;
+            }
+            if std::os::unix::fs::symlink("rfs-run", &link).is_ok() {
+                made += 1;
+            }
+        }
+        if made > 0 {
+            info!("为本地的 {made} 个命令生成了代理（{}）", dir.display());
+        }
+    });
+}
+
 /// Windows 服务器没有办法在“启动进程”这一步拦截，所以按本地的命令清单给每个命令生成一个同名代理（rfs-run.exe 的硬链接），
 /// 放在 `rfs-run.exe setup` 建好并加进 PATH 的目录里（`RFS_SHIM_DIR` 可改，默认 `%USERPROFILE%\.rfs\bin`）。
 /// Windows 自带的命令（System32 里已经有的）不生成，免得盖掉系统命令。
@@ -268,7 +317,7 @@ async fn plan(hub: &Hub, target: &Target, req: &ShimRequest) -> Plan {
     let (slot, rel, server_prefix, server_win, mount_dir) = match target {
         Target::Root(root) => {
             let Some((name, rel)) = locate(root, &req.cwd) else {
-                return Plan::Fallback("当前目录不在 rfs 挂载目录里".into());
+                return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
             };
             let Some(slot) = hub.existing(&name).await else {
                 return Plan::Fallback(format!("{name} 还没有本地端连上来"));
@@ -278,7 +327,7 @@ async fn plan(hub: &Hub, target: &Target, req: &ShimRequest) -> Plan {
         }
         Target::Mount(mp) => {
             let Some(rel) = locate_windows(mp, &req.cwd) else {
-                return Plan::Fallback("当前目录不在 rfs 挂载点里".into());
+                return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
             };
             let Some(slot) = hub.fixed_slot() else {
                 return Plan::Fallback("没有可用的挂载".into());

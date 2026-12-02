@@ -41,6 +41,15 @@
 - `exec.rs`（mounter）里的转发逻辑是平台无关的泛型（`handle` / `run`），只有“监听”部分分 unix socket / 命名管道；`rfs-run` 同理，会话逻辑在 `common.rs`。
 - 不要在 `rfs-run` 里直接丢弃 tokio 运行时（会等阻塞的 stdin 读取线程）；用 `shutdown_background()`。
 
+## 平台一致性（不要破坏）
+
+- **每个平台的包里必须有三个程序**：rfs-provider、rfs-mounter、rfs-run。新增功能时三个平台都要考虑；做不到的地方（Windows 没法拦截按路径启动的程序、macOS 的 SIP）要在 README 的平台表里写明，不能悄悄缺失。
+- **能不用代理就不用代理**：Linux 靠 LD_PRELOAD 钩子，零代理。macOS / Windows 的代理是 rfs-mounter 按 `Hello.local_cmds` **自动生成**的（`exec.rs::sync_shims`），不是人维护的清单；新增“固定命令清单”的做法要三思。
+- **连接要尽量简单**：服务器启动后打印一行 `rfs://[名字@]主机[:端口]#指纹`（`rfs-mounter/src/cli.rs::banner`），provider 粘贴即可，并且按目录记住（`rfs-provider/src/profile.rs`）。`rfs_proto::parse_rfs_url` / `format_rfs_url` 是两端共用的唯一实现，改格式要同时改测试。
+- **命令历史**：`rfs-run` 在 `common::record` 里记（`L` = 本地执行，`S` = 在挂载里但留在服务器上，和 rfs 无关的不记）；格式和读写在 `rfs-proto`（`HistoryEntry`、`history_*`、`shell_quote` / `shell_split`）。
+  shell 集成脚本是 `rfs-run/shell/` 下的真实文件（`include_str!` 内置），`scripts/test-hook.sh` 直接加载它们来测——不要在 Rust 里再复制一份。
+  `init.bash` / `init.zsh` 只能由 bash / zsh 加载，会被 sh / dash 读到的配置（rc_block）里不能出现 bash 专用语法。
+
 ## 运行注意
 
 - 启动顺序：先启动 `rfs-mounter`（服务器端，Linux），再启动 `rfs-provider`（本地端）。

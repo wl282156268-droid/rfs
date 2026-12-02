@@ -9,7 +9,11 @@
  * 这样“挂载目录里运行的任何命令”——包括只装在你电脑上的工具、./gradlew 这样的项目脚本、
  * 刚在本地编出来的 target/debug/app——都不需要提前建立代理。
  *
- * 它由 `rfs-run setup` 用服务器上的 cc 编译（源码就内置在 rfs-run 里），环境变量：
+ * 它由 `rfs-run setup` 用服务器上的 cc 编译（源码就内置在 rfs-run 里）。
+ *   Linux：通过 LD_PRELOAD 加载，直接覆盖这些函数（`cc -shared -fPIC`）。
+ *   macOS：通过 DYLD_INSERT_LIBRARIES 加载，用 dyld 的 __interpose 机制替换（`cc -dynamiclib`）。注意：SIP 保护的程序
+ *          （/bin/zsh、/usr/bin 下的程序）会丢掉 DYLD_INSERT_LIBRARIES，所以 macOS 上默认不启用，主要靠 rfs-mounter 自动生成的代理。
+ * 环境变量：
  *   RFS_HOOK_ROOT     rfs 挂载根目录；没有设置就什么都不拦截
  *   RFS_RUN_BIN       rfs-run 的路径
  *   RFS_HOOK_SKIP     追加：这些命令名永远不拦截（逗号分隔）
@@ -31,22 +35,50 @@
 #define PATH_MAX 4096
 #endif
 
+#ifdef __APPLE__
+/* 动态库里不能直接引用 environ；用 _NSGetEnviron() */
+#include <crt_externs.h>
+#define ENVIRON (*_NSGetEnviron())
+/* macOS 的 dyld 不是靠“同名覆盖”，而是靠 __DATA,__interpose 表：定义同名的函数会和系统的冲突，所以用别的名字 */
+#define HOOK(n) rfs_hook_##n
+#define DYLD_INTERPOSE(_replacement, _replacee)                                              \
+    __attribute__((used)) static struct {                                                    \
+        const void *replacement;                                                             \
+        const void *replacee;                                                                \
+    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = {              \
+        (const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee};
+#else
 extern char **environ;
+#define ENVIRON environ
+#define HOOK(n) n
+#endif
 
 typedef int (*execve_fn)(const char *, char *const[], char *const[]);
+typedef int (*execvp_fn)(const char *, char *const[]);
 typedef int (*spawn_fn)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                         const posix_spawnattr_t *, char *const[], char *const[]);
 
 static execve_fn real_execve;
 static execve_fn real_execvpe;
+static execvp_fn real_execvp;
 static spawn_fn real_posix_spawn;
 static spawn_fn real_posix_spawnp;
 
 __attribute__((constructor)) static void rfs_hook_init(void) {
+#ifdef __APPLE__
+    /* dyld 的 interpose 不作用于本动态库自己，所以这里直接引用就是系统原来的函数 */
+    real_execve = execve;
+    real_execvp = execvp;
+    real_execvpe = NULL; /* macOS 没有 execvpe */
+    real_posix_spawn = posix_spawn;
+    real_posix_spawnp = posix_spawnp;
+#else
     real_execve = (execve_fn)dlsym(RTLD_NEXT, "execve");
+    real_execvp = (execvp_fn)dlsym(RTLD_NEXT, "execvp");
     real_execvpe = (execve_fn)dlsym(RTLD_NEXT, "execvpe");
     real_posix_spawn = (spawn_fn)dlsym(RTLD_NEXT, "posix_spawn");
     real_posix_spawnp = (spawn_fn)dlsym(RTLD_NEXT, "posix_spawnp");
+#endif
 }
 
 /* 永远不拦截的命令：shell、包装器、以及这套工具自己。它们留在服务器上，它们接着启动的命令会被单独判断。 */
@@ -92,6 +124,8 @@ static const char *redirect_target(const char *file) {
     if (getenv("RFS_HOOK_DISABLE")) return NULL;
     const char *bin = getenv("RFS_RUN_BIN");
     if (!bin || !*bin) return NULL;
+    /* 启动的就是 rfs-run 自己（不管它叫什么名字）：绝不拦截，否则 command_not_found 处理会无限递归 */
+    if (strcmp(file, bin) == 0) return NULL;
     const char *base = strrchr(file, '/');
     base = base ? base + 1 : file;
     if (is_skipped(base)) return NULL;
@@ -131,7 +165,10 @@ static int do_execve(int search, const char *file, char *const argv[], char *con
             return real_execve(bin, nargv, envp);
         }
     }
-    if (search && real_execvpe) return real_execvpe(file, argv, envp);
+    if (search) {
+        if (envp == ENVIRON && real_execvp) return real_execvp(file, argv);
+        if (real_execvpe) return real_execvpe(file, argv, envp);
+    }
     if (!real_execve) {
         errno = ENOSYS;
         return -1;
@@ -139,21 +176,23 @@ static int do_execve(int search, const char *file, char *const argv[], char *con
     return real_execve(file, argv, envp);
 }
 
-int execve(const char *file, char *const argv[], char *const envp[]) {
+int HOOK(execve)(const char *file, char *const argv[], char *const envp[]) {
     return do_execve(0, file, argv, envp);
 }
 
-int execv(const char *file, char *const argv[]) {
-    return do_execve(0, file, argv, environ);
+int HOOK(execv)(const char *file, char *const argv[]) {
+    return do_execve(0, file, argv, ENVIRON);
 }
 
-int execvp(const char *file, char *const argv[]) {
-    return do_execve(1, file, argv, environ);
+int HOOK(execvp)(const char *file, char *const argv[]) {
+    return do_execve(1, file, argv, ENVIRON);
 }
 
+#ifndef __APPLE__
 int execvpe(const char *file, char *const argv[], char *const envp[]) {
     return do_execve(1, file, argv, envp);
 }
+#endif
 
 /* execl 系列：把可变参数收成数组再调用上面的版本 */
 #define COLLECT_VA(arg0, last, argvname)                                         \
@@ -174,17 +213,17 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
         va_end(ap_);                                                             \
     }
 
-int execl(const char *path, const char *arg, ...) {
+int HOOK(execl)(const char *path, const char *arg, ...) {
     COLLECT_VA(arg, arg, args);
-    return do_execve(0, path, args, environ);
+    return do_execve(0, path, args, ENVIRON);
 }
 
-int execlp(const char *file, const char *arg, ...) {
+int HOOK(execlp)(const char *file, const char *arg, ...) {
     COLLECT_VA(arg, arg, args);
-    return do_execve(1, file, args, environ);
+    return do_execve(1, file, args, ENVIRON);
 }
 
-int execle(const char *path, const char *arg, ...) {
+int HOOK(execle)(const char *path, const char *arg, ...) {
     /* 最后一个参数是 envp，排在 NULL 之后 */
     int argc_ = 1;
     {
@@ -225,12 +264,23 @@ static int do_spawn(int search, pid_t *pid, const char *file,
     return real(pid, file, fa, attr, argv, envp);
 }
 
-int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
-                const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+int HOOK(posix_spawn)(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+                      const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     return do_spawn(0, pid, path, fa, attr, argv, envp);
 }
 
-int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
-                 const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+int HOOK(posix_spawnp)(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
+                       const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     return do_spawn(1, pid, file, fa, attr, argv, envp);
 }
+
+#ifdef __APPLE__
+DYLD_INTERPOSE(rfs_hook_execve, execve)
+DYLD_INTERPOSE(rfs_hook_execv, execv)
+DYLD_INTERPOSE(rfs_hook_execvp, execvp)
+DYLD_INTERPOSE(rfs_hook_execl, execl)
+DYLD_INTERPOSE(rfs_hook_execlp, execlp)
+DYLD_INTERPOSE(rfs_hook_execle, execle)
+DYLD_INTERPOSE(rfs_hook_posix_spawn, posix_spawn)
+DYLD_INTERPOSE(rfs_hook_posix_spawnp, posix_spawnp)
+#endif
