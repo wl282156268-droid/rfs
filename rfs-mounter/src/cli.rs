@@ -147,7 +147,7 @@ pub fn host_for_url(args: &MounterArgs, env_host: Option<&str>, guessed: Option<
     match guessed {
         Some(ip) if !is_private(&ip) => (ip.to_string(), None),
         Some(ip) => (
-            "<服务器地址>".to_string(),
+            ip.to_string(),
             Some(format!(
                 "这台服务器的本机地址是 {ip}（内网地址）。请把 <服务器地址> 换成它的公网 IP 或域名；\
                  下次可以用 --public-host 或环境变量 RFS_PUBLIC_HOST 直接写进去。"

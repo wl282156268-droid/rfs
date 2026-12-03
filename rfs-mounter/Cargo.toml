@@ -25,7 +25,7 @@ fuser = { version = "0.14", default-features = false, features = ["abi-7-28"] }
 # 或 FUSE-T（brew install --cask fuse-t，不需要内核扩展），并让 pkg-config 找得到它的 fuse.pc。
 # 这条路径我没有在真实的 macOS 上编译过，见 README“macOS 服务端”一节。
 [target.'cfg(target_os = "macos")'.dependencies]
-fuser = { version = "0.14", default-features = false, features = ["libfuse"] }
+fuser = { version = "0.14", default-features = false, features = ["libfuse", "abi-7-19"] }
 
 # ---------------------------------------------------------------------------
 # Windows：用 WinFsp 挂载。接口按 winfsp 0.12.6 的真实源码核对过（见 src/winfs.rs 开头）。
