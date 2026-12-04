@@ -103,7 +103,7 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 
 `rfs-mounter` 也可以跑在 Mac 上（比如一台放在办公室的 Mac mini），用 macFUSE 或 FUSE-T 挂载。**这条路径我没有在真实的 macOS 上编译或运行过。**
 
-- 安装：[macFUSE](https://macfuse.github.io)（需要在“系统设置”里批准内核扩展）或 FUSE-T（`brew install --cask fuse-t`，不需要内核扩展）；编译还需要 `brew install pkgconf`；`fuser` 通过 pkg-config 探测 `osxfuse`，FUSE-T 没有这个包，`scripts/build.sh` 会自动补一个（详见 `BUILD-MACOS.md`）。
+- 安装：[macFUSE](https://macfuse.github.io)（需要在“系统设置”里批准内核扩展）或 FUSE-T（`brew install --cask fuse-t`，不需要内核扩展）；编译还需要 `brew install pkgconf`。`scripts/build.sh` 默认优先 FUSE-T，可用 `RFS_MACOS_FUSE=fuse-t|macfuse` 显式指定；它会生成 FUSE-T 所需的 pkg-config 兼容层，并清理可能复用错后端的 `fuser` 缓存（详见 `BUILD-MACOS.md`）。
 - 挂载选项和 Linux 不同：卷名显示为 `rfs-<名字>`；加了 `noappledouble`、`noapplexattr`，免得生成 `._` 文件污染你的项目目录；
   `allow_other` 默认不开（macFUSE 需要先在系统里放开），所以只有运行 `rfs-mounter` 的这个用户能访问挂载点；需要别的用户时设置 `RFS_ALLOW_OTHER=1`。
 - **命令转发**：macOS 的 SIP 会让系统自带的 shell（`/bin/zsh`、`/bin/bash`）丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认的做法是：

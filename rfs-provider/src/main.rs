@@ -297,6 +297,10 @@ struct Provider {
     /// 发生冲突时，被拒绝的写入内容存放的目录，放在导出目录之外。
     conflict_dir: PathBuf,
     applied_seq: u64,
+    /// 导出根目录所在设备。其他设备上的目录（挂载在导出目录里的文件系统）不导出，
+    /// 否则把 rfs 自己的挂载点导出就会递归。
+    #[cfg(unix)]
+    root_dev: u64,
 }
 
 impl Provider {
@@ -324,7 +328,19 @@ impl Provider {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        Ok(Self { root, state_file, conflict_dir, applied_seq })
+        #[cfg(unix)]
+        let root_dev = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&root)?.dev()
+        };
+        Ok(Self {
+            root,
+            state_file,
+            conflict_dir,
+            applied_seq,
+            #[cfg(unix)]
+            root_dev,
+        })
     }
 
     /// 记录“这个序号已经处理过”。先写临时文件再原子替换，断电不会留下半截文件。
@@ -471,6 +487,14 @@ impl Provider {
     /// 绝对路径的链接只要实际解析后还在导出目录里，也照常显示（与之前的行为一致）。
     fn entry_nofollow(&self, p: &Path) -> R<Entry> {
         let md = std::fs::symlink_metadata(p)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.is_dir() && md.dev() != self.root_dev {
+                // 导出目录里挂着别的文件系统（最常见的是 rfs 自己的挂载点）：不导出，避免递归
+                return Err(Fail::new(Code::NotFound, "no such file"));
+            }
+        }
         if md.file_type().is_symlink() {
             let target = std::fs::read_link(p)?;
             let parent = p
@@ -530,6 +554,16 @@ impl Provider {
             Op::Sync { path } => {
                 let p = self.safe(&path)?;
                 if let Ok(f) = OpenOptions::new().write(true).open(&p) {
+                    // std 的 sync_all 在 macOS 上是 F_FULLFSYNC（强制刷盘并清设备缓存），单次可能要几秒，
+                    // 还会在持读锁时卡住后面的写入；普通 fsync 就够用。
+                    #[cfg(target_os = "macos")]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+                            return Err(std::io::Error::last_os_error().into());
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     f.sync_all()?;
                 }
                 Ok(Reply::Done { dup: false, entry: None })
@@ -907,14 +941,25 @@ async fn session(
                             other => other,
                         };
                         // 磁盘读写是阻塞调用，放到阻塞线程池；只读操作并发，修改操作串行
-                        let reply = tokio::task::spawn_blocking(move || {
+                        let reply = match tokio::task::spawn_blocking(move || {
                             if op.is_read_only() {
-                                p.read().unwrap().handle_read(op)
+                                p.read().unwrap_or_else(|e| e.into_inner()).handle_read(op)
                             } else {
-                                p.write().unwrap().handle_mut(op)
+                                p.write().unwrap_or_else(|e| e.into_inner()).handle_mut(op)
                             }
                         })
-                        .await?;
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                // 处理函数 panic：立刻回一个错误。否则对端什么也等不到，会反复重试到超时
+                                warn!("处理请求时 panic：{e}");
+                                Reply::Failed {
+                                    code: Code::Io,
+                                    msg: format!("provider internal error: {e}"),
+                                }
+                            }
+                        };
                         write_frame(&mut tx, &Response { id, reply }).await?;
                         tx.finish()?;
                         Ok(())

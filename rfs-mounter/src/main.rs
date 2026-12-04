@@ -53,6 +53,66 @@ fn identity_dir() -> Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(home).join(".rfs-mounter"))
 }
 
+/// 日志同时写到终端（标准错误）和一个文件：环境变量 RFS_LOG_FILE 指定路径，默认 `<identity_dir>/rfs-mounter.log`。
+/// 文件日志在终端卡住或被关掉时仍然保留。
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn init_logging() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing::Level;
+
+    struct Tee(Arc<Mutex<std::fs::File>>);
+
+    impl Write for Tee {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = std::io::stderr().write_all(buf);
+            if let Ok(mut f) = self.0.lock() {
+                let _ = f.write_all(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if let Ok(mut f) = self.0.lock() {
+                f.flush()
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    // 排查问题时用 RFS_LOG=debug：fuser 会把收到的每个 FUSE 请求记一行，卡住时最后一行就是出事的请求。
+    let log_level = match std::env::var("RFS_LOG").ok().as_deref() {
+        Some("trace") => Level::TRACE,
+        Some("debug") => Level::DEBUG,
+        _ => Level::INFO,
+    };
+    let path = std::env::var_os("RFS_LOG_FILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| identity_dir().ok().map(|d| d.join("rfs-mounter.log")));
+    let file = path.and_then(|p| {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        std::fs::OpenOptions::new().create(true).append(true).open(&p).ok().map(|f| (p, f))
+    });
+    match file {
+        Some((p, f)) => {
+            let f = Arc::new(Mutex::new(f));
+            tracing_subscriber::fmt()
+                .with_max_level(log_level)
+                .with_ansi(false)
+                .with_writer(move || Tee(f.clone()))
+                .init();
+            info!("日志同时写入 {}", p.display());
+        }
+        None => {
+            tracing_subscriber::fmt().with_max_level(log_level).init();
+            warn!("无法打开日志文件，日志只输出到终端");
+        }
+    }
+}
+
 /// 读取已保存的服务器身份；没有就生成一份并保存。
 /// 固定下来是为了让证书指纹不随重启变化，本地端才能用 `--pin` 固定它、识别冒充者。
 /// 想换证书（比如私钥泄露）：删掉这个目录里的 cert.der 和 key.der，重启后会生成新的，本地端要换新指纹。
@@ -314,7 +374,18 @@ async fn shutdown_signal() {
     }
     #[cfg(not(windows))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
     }
 }
 
@@ -340,7 +411,12 @@ async fn serve(hub: Arc<Hub>, margs: &cli::MounterArgs) -> Result<()> {
                 });
             }
             _ = shutdown_signal() => {
-                info!("shutting down");
+                info!("shutting down（再按一次 Ctrl-C 或发送 SIGTERM 可强制退出）");
+                tokio::spawn(async {
+                    shutdown_signal().await;
+                    warn!("收到第二次退出信号，不再等待卸载，强制退出");
+                    std::process::exit(130);
+                });
                 break;
             }
         }
@@ -414,6 +490,14 @@ fn linux_mount(
         if std::env::var_os("RFS_ALLOW_OTHER").is_some() {
             o.push(fuser::MountOption::AllowOther);
         }
+        // 额外的挂载选项（逗号分隔，原样传给 FUSE-T / macFUSE），用于试验，例如 RFS_MOUNT_OPTS=backend=smb。
+        // 写错的选项会让挂载失败，错误会写进日志。
+        if let Ok(extra) = std::env::var("RFS_MOUNT_OPTS") {
+            for opt in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                tracing::info!("额外挂载选项：{opt}");
+                o.push(fuser::MountOption::CUSTOM(opt.to_string()));
+            }
+        }
         o
     };
     let session = match fuser::spawn_mount2(fs, &path, &options) {
@@ -440,11 +524,33 @@ async fn main() -> Result<()> {
 async fn main() -> Result<()> {
     use std::path::PathBuf;
 
-    tracing_subscriber::fmt::init();
+    init_logging();
     let margs = cli::parse_args(std::env::args().skip(1).collect(), &default_root())?;
-    let root = PathBuf::from(&margs.root);
-    std::fs::create_dir_all(&root)?;
-    let root = std::fs::canonicalize(&root)?;
+    info!("rfs-mounter 启动（pid {}），挂载根目录 {}", std::process::id(), margs.root);
+    let path = PathBuf::from(&margs.root);
+    // 残留的 FUSE 挂载会让 stat 永远阻塞，所以放进阻塞线程并限时
+    let canon = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&path)?;
+            std::fs::canonicalize(&path)
+        }),
+    )
+    .await;
+    let canon = match canon {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!(
+                "访问挂载根目录 {} 超时（5 秒），它很可能是上次异常退出留下的残留挂载。请先执行 {} {}，然后重试",
+                margs.root,
+                if cfg!(target_os = "macos") { "umount -f" } else { "fusermount3 -u" },
+                margs.root
+            );
+            // 卡住的线程在内核里，tokio 运行时收尾会一直等它，所以这里直接退出
+            std::process::exit(1);
+        }
+    };
+    let root = canon??;
     info!("mount root: {}", root.display());
 
     // 各个名字的挂载点在第一次有本地端用这个名字连上来时才创建
@@ -469,9 +575,18 @@ async fn main() -> Result<()> {
         s.stop();
     }
     let slots = hub.lock_all().await; // serve 出错提前返回时，也要保证先锁住再卸载
-    hub::unmount_all(slots).await;
-    info!("unmounted, cache wiped");
-    res
+    match tokio::time::timeout(Duration::from_secs(10), hub::unmount_all(slots)).await {
+        Ok(()) => info!("unmounted, cache wiped"),
+        Err(_) => warn!("卸载超时（10 秒），挂载点可能正被占用；放弃等待。之后可执行 umount -f <挂载点> 清理"),
+    }
+    // 卸载线程若还卡在内核里，tokio 运行时收尾会一直等它，所以直接退出
+    match res {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::exit(1)
+        }
+    }
 }
 
 /// 把 WinFsp 的安装目录（…\\WinFsp\\bin）临时加到本进程的 PATH 前面：
@@ -503,7 +618,7 @@ fn add_winfsp_to_path() {
 async fn main() -> Result<()> {
     use net::Net;
 
-    tracing_subscriber::fmt::init();
+    init_logging();
     // Windows 上同一时间只服务一个名字（第一个连上来的本地端），其他名字会被拒绝；挂载点默认 R:
     let margs = cli::parse_args(std::env::args().skip(1).collect(), "R:")?;
     let mountpoint = margs.root.clone();

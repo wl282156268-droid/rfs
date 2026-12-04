@@ -7,10 +7,12 @@
 - 平台能力边界：
   - Linux x86_64 musl 产物只能通过 Docker 生成（`rust:alpine`，`--platform linux/amd64`），任何宿主都走同一个容器。
   - `rfs-mounter` 在 Linux 上用 FUSE（`fuser` 的 `target_os = "linux"` 依赖，不需要 libfuse 开发包），在 macOS 上用 macFUSE / FUSE-T（`fuser` 的 `libfuse` 特性），在 Windows 上用 WinFsp（`winfs.rs`）。
-  - macOS 上 `fuser 0.14` 的 build.rs 固定用 pkg-config 探测 `osxfuse >= 2.6.0`（不是 `fuse` / `fuse-t`）：macFUSE 自带 `osxfuse.pc`，FUSE-T 只有 `fuse-t.pc`。
-    `build.sh::ensure_macos_fuse_pc` 负责：已有则不动；只有库没有 `.pc` 就生成垫片 `osxfuse.pc`；`RFS_INSTALL_DEPS=1` 且什么都没有时用 brew 安装。
+  - macOS 上 `fuser 0.14` 的 build.rs 先用 pkg-config 探测 `fuse`，失败后再探测 `osxfuse >= 2.6.0`：macFUSE 自带 `osxfuse.pc`，FUSE-T 只有 `fuse-t.pc`。
+    `build.sh::ensure_macos_fuse_pc` 负责：`RFS_MACOS_FUSE=fuse-t|macfuse` 显式选后端（默认 auto 优先 FUSE-T）；FUSE-T 同时生成指向 `libfuse-t.dylib` 的 `fuse.pc` / `osxfuse.pc`，避免误链接残留的 macFUSE；后端变化时清理 `fuser` 缓存；`RFS_INSTALL_DEPS=1` 且什么都没有时用 brew 安装。
     fuser 只有手写 FFI、不编译 C，所以只要链接得到 dylib 即可。这条逻辑**不要**拆成单独的脚本，也不要在流水线里再放“尽力而为”的预装步骤（`|| true` 会吞掉真正的失败原因）。
     这条路径未在真实 macOS 上验证；`RFS_ALLOW_MISSING_MOUNTER=1` 可以先跳过 mounter，但包就不完整（流水线参数 `allowMissingMacMounter`）。
+  - **macOS 上 fuser 必须打补丁**（`build.sh::prepare_patched_fuser`）：FUSE-T 的通道是流式的，一个请求会分几次 read 才到齐，而 fuser 0.14 假设一次 read 就是完整请求，遇到“半个请求”就报 `Short read of FUSE request` 并退出会话，挂载随之被拆掉；反过来几个请求挤在同一次 read 里时，后面的会被丢掉、永远得不到应答（日志里请求编号不连续）。补丁在通道是流式 socket 时按请求长度逐个读（访达里表现为“服务器连接已中断”/`Device not configured`）。补丁只改 `Channel::receive`（读到请求头里的长度为止），通过 `cargo --config` 临时替换，不改仓库依赖；升级 fuser 大版本时要重新核对。
+  - **FUSE-T 会发 `LOOKUP ".."` / `LOOKUP "."`**（NFS 的 LOOKUPP），内核 FUSE 不会：`fusefs.rs::lookup` 必须把它们解析成上一级 / 自身，不能当普通文件名交给 provider（provider 会按“越界路径”回 EACCES，表现为访达进不去文件夹、`ls` 报 Permission denied）。
   - Windows 服务端（rfs-mounter.exe）编译需要 MSVC + LLVM(libclang)；**不需要**预装 WinFsp（winfsp-rs 默认自带导入库）。运行时要装 WinFsp，且 `winfsp-x64.dll` 在 exe 旁边（build.sh 会放进产物）。
   - `RFS_REQUIRE_WINDOWS_MOUNTER=1`：mounter 编译失败即报错（流水线默认）；`0`：只警告并继续产出 `rfs-provider.exe`。完整编译输出写进 `dist/windows-x86_64/rfs-mounter-build.log`。
   - `winfs.rs` 已按 winfsp 0.12.6 真实 trait 核对（`read/write` 返回 `u32`，`FILE_ACCESS_RIGHTS` 等是 `u32`，不依赖 `windows` crate）；仍未在真实 Windows 上验证，升级 winfsp 大版本要重新核对。

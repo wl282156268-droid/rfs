@@ -8,15 +8,22 @@ use crate::cache::{join, parent_of, TTL};
 use crate::fscore::{Core, FsErr};
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use rfs_proto::{Entry, SetTime};
 use std::ffi::OsStr;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tracing::warn;
+
+/// “没有这个扩展属性”的错误码：macOS 是 ENOATTR（93），Linux 是 ENODATA。
+#[cfg(target_os = "macos")]
+const ENOATTR: i32 = libc::ENOATTR;
+#[cfg(not(target_os = "macos"))]
+const ENOATTR: i32 = libc::ENODATA;
 
 fn errno(e: FsErr) -> i32 {
     match e {
@@ -86,6 +93,27 @@ impl RfsFs {
     pub fn new(core: Arc<Core>, rt: Handle) -> Self {
         Self { core, rt }
     }
+
+    /// 把一次文件操作交给 tokio 执行。任务如果 panic 会记一条错误日志
+    /// （Reply 被丢弃时 fuser 会自动回 EIO，所以内核不会一直等下去）。
+    fn go<F>(&self, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let start = std::time::Instant::now();
+        let h = self.rt.spawn(async move {
+            fut.await;
+            let d = start.elapsed();
+            if d > Duration::from_secs(2) {
+                tracing::warn!("有一个 fuse 请求耗时 {:.1} 秒", d.as_secs_f32());
+            }
+        });
+        self.rt.spawn(async move {
+            if let Err(e) = h.await {
+                tracing::error!("fuse 请求处理任务异常退出：{e}");
+            }
+        });
+    }
 }
 
 /// 单次写请求的上限。fuser 默认值是 16MB，但内核实际按 4KB 拆分写入，
@@ -105,12 +133,18 @@ impl Filesystem for RfsFs {
         let core = self.core.clone();
         let (uid, gid) = (req.uid(), req.gid());
         let name = name.to_string_lossy().into_owned();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(pp) = core.path_of(parent) else {
                 reply.error(libc::ENOENT);
                 return;
             };
-            let path = join(&pp, &name);
+            // FUSE-T（NFS）会对目录发 LOOKUP "." / ".."（NFS 的 LOOKUPP），内核 FUSE 不会。
+            // ".." 要回上一级目录的属性，根目录的上一级还是它自己；以前把 ".." 当成越界路径，回了 EACCES。
+            let path = match name.as_str() {
+                "." => pp.clone(),
+                ".." => parent_of(&pp),
+                _ => join(&pp, &name),
+            };
             match core.stat(&path).await {
                 Ok(e) => {
                     let ino = core.ino_for(&path);
@@ -124,7 +158,7 @@ impl Filesystem for RfsFs {
     fn getattr(&mut self, req: &Request<'_>, ino: u64, reply: ReplyAttr) {
         let core = self.core.clone();
         let (uid, gid) = (req.uid(), req.gid());
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -159,7 +193,7 @@ impl Filesystem for RfsFs {
         let core = self.core.clone();
         let (uid, gid) = (req.uid(), req.gid());
         let (atime, mtime) = (to_set_time(atime), to_set_time(mtime));
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -196,7 +230,7 @@ impl Filesystem for RfsFs {
 
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
         let core = self.core.clone();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -220,7 +254,7 @@ impl Filesystem for RfsFs {
         let (uid, gid) = (req.uid(), req.gid());
         let name = link_name.to_string_lossy().into_owned();
         let target = target.to_string_lossy().into_owned();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(pp) = core.path_of(parent) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -234,7 +268,7 @@ impl Filesystem for RfsFs {
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
         let core = self.core.clone();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -274,7 +308,7 @@ impl Filesystem for RfsFs {
         reply: ReplyData,
     ) {
         let core = self.core.clone();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -300,7 +334,7 @@ impl Filesystem for RfsFs {
     ) {
         let core = self.core.clone();
         let data = data.to_vec();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -333,7 +367,7 @@ impl Filesystem for RfsFs {
         reply: ReplyEmpty,
     ) {
         let core = self.core.clone();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -354,7 +388,7 @@ impl Filesystem for RfsFs {
         mut reply: ReplyDirectory,
     ) {
         let core = self.core.clone();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -397,7 +431,7 @@ impl Filesystem for RfsFs {
         let core = self.core.clone();
         let (uid, gid) = (req.uid(), req.gid());
         let name = name.to_string_lossy().into_owned();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(pp) = core.path_of(parent) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -421,7 +455,7 @@ impl Filesystem for RfsFs {
         let core = self.core.clone();
         let (uid, gid) = (req.uid(), req.gid());
         let name = name.to_string_lossy().into_owned();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(pp) = core.path_of(parent) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -436,7 +470,7 @@ impl Filesystem for RfsFs {
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let core = self.core.clone();
         let name = name.to_string_lossy().into_owned();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(pp) = core.path_of(parent) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -451,7 +485,7 @@ impl Filesystem for RfsFs {
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let core = self.core.clone();
         let name = name.to_string_lossy().into_owned();
-        self.rt.spawn(async move {
+        self.go(async move {
             let Some(pp) = core.path_of(parent) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -480,7 +514,7 @@ impl Filesystem for RfsFs {
         let core = self.core.clone();
         let name = name.to_string_lossy().into_owned();
         let newname = newname.to_string_lossy().into_owned();
-        self.rt.spawn(async move {
+        self.go(async move {
             let (Some(pp), Some(np)) = (core.path_of(parent), core.path_of(newparent)) else {
                 reply.error(libc::ENOENT);
                 return;
@@ -490,6 +524,66 @@ impl Filesystem for RfsFs {
                 Err(en) => reply.error(errno(en)),
             }
         });
+    }
+
+    fn destroy(&mut self) {
+        // 内核 / FUSE-T 结束会话时会走到这里。日志里出现它，说明挂载是被对端拆掉的，不是我们主动退出。
+        tracing::warn!("fuse 会话已结束（destroy）：挂载点被卸载，或 FUSE-T 断开了连接");
+    }
+
+    fn forget(&mut self, _req: &Request<'_>, _ino: u64, _nlookup: u64) {}
+
+    // 访达、预览、NFS 客户端会频繁调用下面这些；fuser 默认回 ENOSYS，FUSE-T 对此很敏感，所以显式回应。
+    fn access(&mut self, _req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
+        reply.ok();
+    }
+
+    fn fsyncdir(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _fh: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn getxattr(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _name: &OsStr,
+        _size: u32,
+        reply: ReplyXattr,
+    ) {
+        reply.error(ENOATTR);
+    }
+
+    fn listxattr(&mut self, _req: &Request<'_>, _ino: u64, size: u32, reply: ReplyXattr) {
+        if size == 0 {
+            reply.size(0);
+        } else {
+            reply.data(&[]);
+        }
+    }
+
+    // 不保存扩展属性：设置时假装成功（访达新建文件夹、拷贝文件时会写 FinderInfo 等），读取时报“没有”。
+    fn setxattr(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _name: &OsStr,
+        _value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn removexattr(&mut self, _req: &Request<'_>, _ino: u64, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(ENOATTR);
     }
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {

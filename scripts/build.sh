@@ -13,8 +13,9 @@
 #                      （brew install --cask fuse-t）的开发文件，以及 pkg-config（brew install pkgconf）。
 #                      每个平台都必须有 rfs-provider、rfs-mounter、rfs-run 三个程序，所以 rfs-mounter 编译失败默认直接报错；
 #                      只想先要 rfs-provider 和 rfs-run 时，设置 RFS_ALLOW_MISSING_MOUNTER=1。完整编译输出写进 rfs-mounter-build.log。
-#                      fuser 0.14 在 macOS 上固定用 pkg-config 探测 `osxfuse >= 2.6.0`：macFUSE 自带 osxfuse.pc；
-#                      FUSE-T 只有 fuse-t.pc，本脚本会自动生成一个指向它的 osxfuse.pc（见 ensure_macos_fuse_pc）。
+#                      fuser 0.14 在 macOS 上先探测 `fuse`，再探测 `osxfuse >= 2.6.0`。FUSE-T 只有 fuse-t.pc，
+#                      本脚本会同时生成指向 libfuse-t 的 fuse.pc / osxfuse.pc，避免误链接机器上残留的 macFUSE。
+#                      RFS_MACOS_FUSE=fuse-t|macfuse 可显式指定后端；默认 auto 优先 FUSE-T。
 #                      在 CI 里（检测到 TF_BUILD / CI）默认开启，本机可设置 RFS_INSTALL_DEPS=1，脚本会在找不到 FUSE 时用 brew 安装 pkgconf 和 macFUSE / FUSE-T。
 #   windows-x86_64     需要在 Windows 上运行（Git Bash / MSYS2 下执行本脚本）。
 #                      编译 rfs-mounter.exe 需要：MSVC 生成工具、LLVM（libclang，winfsp-sys 的 bindgen 要用）。
@@ -28,6 +29,8 @@
 # 流水线里给每个系统各开一个 agent，都执行 `bash scripts/build.sh` 即可。
 #
 # 用法：bash scripts/build.sh
+#       RFS_MACOS_FUSE=fuse-t bash scripts/build.sh   # 强制使用 FUSE-T
+#       RFS_MACOS_FUSE=macfuse bash scripts/build.sh   # 强制使用 macFUSE
 # ============================================================================
 set -euo pipefail
 
@@ -40,6 +43,14 @@ DIST="$ROOT/dist"
 HOST="${RFS_HOST_OS:-$(uname -s)}"  # RFS_HOST_OS 仅用于脚本自测
 ARCH="$(uname -m)"
 BUILT=0
+
+# macOS 的 FUSE 后端：auto 优先使用已安装的 FUSE-T，找不到再用 macFUSE。
+# 需要明确指定时用 RFS_MACOS_FUSE=fuse-t 或 RFS_MACOS_FUSE=macfuse。
+MACOS_FUSE_BACKEND="${RFS_MACOS_FUSE:-auto}"
+case "$MACOS_FUSE_BACKEND" in
+  auto|macfuse|fuse-t) ;;
+  *) echo "RFS_MACOS_FUSE 只能是 auto、macfuse 或 fuse-t（当前：${MACOS_FUSE_BACKEND}）" >&2; exit 1 ;;
+esac
 
 log() { echo "==> $*"; }
 skip() { echo "!! 跳过 $*"; }
@@ -111,21 +122,40 @@ want_install_deps() {
 }
 
 find_macos_fuse_lib() {
+  local wanted="${1:-}"
   local dirs="${RFS_FUSE_LIB_DIRS:-/usr/local/lib:/opt/homebrew/lib:/opt/local/lib}"
-  local name d IFS=:
+  local names name d
+  case "$wanted" in
+    macfuse) names="osxfuse fuse" ;;
+    fuse-t) names="fuse-t" ;;
+    *) return 1 ;;
+  esac
   FUSE_LIB_DIR=""; FUSE_LIB_NAME=""
-  for name in osxfuse fuse fuse-t; do
-    for d in $dirs; do
+  for name in $names; do
+    for d in ${dirs//:/ }; do
       if [[ -e "$d/lib$name.dylib" ]]; then
         FUSE_LIB_DIR="$d"; FUSE_LIB_NAME="$name"
+        MACOS_FUSE_BACKEND="$wanted"
         return 0
       fi
     done
   done
+
+  # 非标准安装目录：FUSE-T 的 pkg-config 文件里通常也记录了 libdir。
+  if [[ "$wanted" == "fuse-t" ]] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists fuse-t 2>/dev/null; then
+    local libdir
+    libdir="$(pkg-config --variable=libdir fuse-t 2>/dev/null || true)"
+    if [[ -n "$libdir" && -e "$libdir/libfuse-t.dylib" ]]; then
+      FUSE_LIB_DIR="$libdir"; FUSE_LIB_NAME="fuse-t"
+      MACOS_FUSE_BACKEND="fuse-t"
+      return 0
+    fi
+  fi
   return 1
 }
 
 install_macos_fuse() {
+  local wanted="${1:-auto}"
   if ! command -v brew >/dev/null 2>&1; then
     echo "!! 没有 brew，无法自动安装 FUSE（请手动安装 macFUSE 或 FUSE-T）" >&2
     return 1
@@ -135,17 +165,23 @@ install_macos_fuse() {
     log "安装 pkgconf"
     brew install pkgconf || true
   fi
-  # 每一步之后都重新找库：cask 的退出码不可靠（例如内核扩展未批准也会让安装报错，但库文件已经装好）
-  log "安装 macFUSE（cask）"
-  brew install --cask macfuse || true
-  find_macos_fuse_lib && return 0
-  log "安装 FUSE-T（cask）"
-  brew install --cask fuse-t || true
-  find_macos_fuse_lib && return 0
-  log "安装 FUSE-T（macos-fuse-t 的 tap）"
-  brew tap macos-fuse-t/homebrew-cask || true
-  brew install --cask fuse-t || true
-  find_macos_fuse_lib && return 0
+
+  # 每一步之后都重新找库：cask 的退出码不可靠（例如内核扩展未批准也会让安装报错，但库文件已经装好）。
+  # auto 优先装 FUSE-T；明确要求 macfuse 时只装 macFUSE。
+  if [[ "$wanted" == "auto" || "$wanted" == "fuse-t" ]]; then
+    log "安装 FUSE-T（cask）"
+    brew install --cask fuse-t || true
+    find_macos_fuse_lib fuse-t && return 0
+    log "安装 FUSE-T（macos-fuse-t 的 tap）"
+    brew tap macos-fuse-t/homebrew-cask || true
+    brew install --cask fuse-t || true
+    find_macos_fuse_lib fuse-t && return 0
+  fi
+  if [[ "$wanted" == "auto" || "$wanted" == "macfuse" ]]; then
+    log "安装 macFUSE（cask）"
+    brew install --cask macfuse || true
+    find_macos_fuse_lib macfuse && return 0
+  fi
   return 1
 }
 
@@ -170,6 +206,19 @@ dump_macos_fuse_diag() {
   } >&2
 }
 
+write_macos_fuse_pc() {
+  local pcdir="$1" package="$2" libname="$3" description="$4"
+  {
+    echo "prefix=${FUSE_LIB_DIR%/lib}"
+    echo "libdir=$FUSE_LIB_DIR"
+    echo "Name: $package"
+    echo "Description: $description"
+    echo "Version: 2.9.9"
+    echo "Libs: -L\${libdir} -l${libname}"
+    echo "Cflags:"
+  } > "$pcdir/$package.pc"
+}
+
 ensure_macos_fuse_pc() {
   if ! command -v pkg-config >/dev/null 2>&1; then
     if want_install_deps && command -v brew >/dev/null 2>&1; then
@@ -183,57 +232,236 @@ ensure_macos_fuse_pc() {
     fi
   fi
 
-  # 情况 1：macFUSE 自带 osxfuse.pc，已经能用
-  if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
-    echo "pkg-config 已能找到 osxfuse $(pkg-config --modversion osxfuse)，无需处理"
-    return 0
-  fi
-
-  # 情况 2：库已装好，只是没有 osxfuse.pc（典型：FUSE-T）→ 生成一个
-  if ! find_macos_fuse_lib; then
-    # 情况 3：一个库都没有 → 需要的话先装
-    if want_install_deps; then
-      install_macos_fuse || true
-    fi
-    find_macos_fuse_lib || { dump_macos_fuse_diag; return 1; }
-  fi
-
-  # 安装 macFUSE 后可能已经自带了 osxfuse.pc（只是原来的 PKG_CONFIG_PATH 里没有它所在的目录）
-  local d
-  for d in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig /usr/local/share/pkgconfig /opt/local/lib/pkgconfig; do
-    if [[ -f "$d/osxfuse.pc" ]]; then
-      export PKG_CONFIG_PATH="$d${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-      if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
-        echo "使用 $d/osxfuse.pc（$(pkg-config --modversion osxfuse)）"
-        return 0
+  # auto：优先 FUSE-T，其次 macFUSE。显式指定时严格按指定后端处理。
+  if [[ "$MACOS_FUSE_BACKEND" == "auto" ]]; then
+    if pkg-config --exists fuse-t 2>/dev/null || find_macos_fuse_lib fuse-t; then
+      MACOS_FUSE_BACKEND="fuse-t"
+    elif pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null || find_macos_fuse_lib macfuse; then
+      MACOS_FUSE_BACKEND="macfuse"
+    else
+      if want_install_deps; then
+        install_macos_fuse auto || true
+      fi
+      if pkg-config --exists fuse-t 2>/dev/null || find_macos_fuse_lib fuse-t; then
+        MACOS_FUSE_BACKEND="fuse-t"
+      elif find_macos_fuse_lib macfuse; then
+        MACOS_FUSE_BACKEND="macfuse"
+      else
+        dump_macos_fuse_diag
+        return 1
       fi
     fi
-  done
-
-  local pcdir
-  pcdir="$(mktemp -d "${TMPDIR:-/tmp}/rfs-pc.XXXXXX")"
-  {
-    echo "prefix=${FUSE_LIB_DIR%/lib}"
-    echo "libdir=$FUSE_LIB_DIR"
-    echo "Name: osxfuse"
-    echo "Description: osxfuse 兼容层（由 scripts/build.sh 生成），实际链接 lib${FUSE_LIB_NAME}"
-    echo "Version: 2.9.9"
-    echo "Libs: -L\${libdir} -l${FUSE_LIB_NAME}"
-    echo "Cflags:"
-  } > "$pcdir/osxfuse.pc"
-  export PKG_CONFIG_PATH="$pcdir${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-
-  if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
-    echo "已生成 $pcdir/osxfuse.pc → $FUSE_LIB_DIR/lib${FUSE_LIB_NAME}.dylib"
-    return 0
   fi
-  echo "!! 生成的 osxfuse.pc 仍然无法被 pkg-config 识别" >&2
-  cat "$pcdir/osxfuse.pc" >&2
-  dump_macos_fuse_diag
-  return 1
+
+  if [[ "$MACOS_FUSE_BACKEND" == "fuse-t" ]]; then
+    if ! find_macos_fuse_lib fuse-t; then
+      if want_install_deps; then
+        install_macos_fuse fuse-t || true
+      fi
+      find_macos_fuse_lib fuse-t || { dump_macos_fuse_diag; return 1; }
+    fi
+
+    # fuser 0.14 在 macOS 上先探测 fuse，再探测 osxfuse。FUSE-T 只有 fuse-t.pc，
+    # 所以这里同时生成 fuse.pc 和 osxfuse.pc，并把临时目录放到 PKG_CONFIG_PATH 最前面。
+    # 这样即使机器上还残留 macFUSE，也只会链接 FUSE-T 的 libfuse-t.dylib。
+    local pcdir
+    pcdir="$(mktemp -d "${TMPDIR:-/tmp}/rfs-fuse-t-pc.XXXXXX")"
+    write_macos_fuse_pc "$pcdir" fuse fuse-t "FUSE-T compatibility package (fuse)"
+    write_macos_fuse_pc "$pcdir" osxfuse fuse-t "FUSE-T compatibility package (osxfuse)"
+    export PKG_CONFIG_PATH="$pcdir${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+    if pkg-config --exists 'fuse >= 2.6.0' 2>/dev/null && pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
+      echo "使用 FUSE-T：${FUSE_LIB_DIR}/lib${FUSE_LIB_NAME}.dylib（pkg-config: ${pcdir}）"
+      return 0
+    fi
+    echo "!! 生成的 FUSE-T pkg-config 兼容层仍然无法识别" >&2
+    cat "$pcdir/fuse.pc" "$pcdir/osxfuse.pc" >&2
+    dump_macos_fuse_diag
+    return 1
+  fi
+
+  # macFUSE：优先使用自带的 osxfuse.pc；只有库没有 .pc 时才补一个。
+  if ! pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
+    if ! find_macos_fuse_lib macfuse; then
+      if want_install_deps; then
+        install_macos_fuse macfuse || true
+      fi
+      find_macos_fuse_lib macfuse || { dump_macos_fuse_diag; return 1; }
+    fi
+    local d
+    for d in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig /usr/local/share/pkgconfig /opt/local/lib/pkgconfig; do
+      if [[ -f "$d/osxfuse.pc" ]]; then
+        export PKG_CONFIG_PATH="$d${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
+          echo "使用 $d/osxfuse.pc（$(pkg-config --modversion osxfuse)）"
+          return 0
+        fi
+      fi
+    done
+    local pcdir
+    pcdir="$(mktemp -d "${TMPDIR:-/tmp}/rfs-macfuse-pc.XXXXXX")"
+    write_macos_fuse_pc "$pcdir" osxfuse "$FUSE_LIB_NAME" "macFUSE compatibility package (osxfuse)"
+    export PKG_CONFIG_PATH="$pcdir${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    if pkg-config --exists 'osxfuse >= 2.6.0' 2>/dev/null; then
+      echo "已生成 $pcdir/osxfuse.pc → $FUSE_LIB_DIR/lib${FUSE_LIB_NAME}.dylib"
+      return 0
+    fi
+    echo "!! 生成的 macFUSE osxfuse.pc 仍然无法被 pkg-config 识别" >&2
+    cat "$pcdir/osxfuse.pc" >&2
+    dump_macos_fuse_diag
+    return 1
+  fi
+  echo "pkg-config 已能找到 osxfuse $(pkg-config --modversion osxfuse)，无需处理"
+  return 0
 }
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# macOS：给 fuser 0.14 打补丁（只在编译 rfs-mounter 时，通过 cargo --config 临时替换，不改仓库里的依赖）。
+#
+# 现象：用 FUSE-T 时，访达一预览 / 写 .DS_Store，rfs-mounter 日志里出现
+#     ERROR fuser::request: Short read of FUSE request (80 < 6224)
+#     WARN  fuse 会话已结束（destroy）
+# 之后挂载点就变成 "Device not configured"，访达弹出“服务器连接已中断”。
+# 原因：内核的 /dev/fuse 保证一次 read 就是一个完整请求，fuser 也是这样假设的；FUSE-T 的通道是流式的，
+# 一个请求可能分几次才到齐（先是 80 字节的头，6144 字节的数据随后才到）。fuser 把“半个请求”当作非法请求，
+# 直接退出会话循环，挂载就被拆掉了。
+# 反过来也会出问题：几个请求挤在同一次 read 里时，fuser 只处理第一个，后面的被丢掉，丢掉的请求永远得不到应答，
+# 访达 / cat 就一直等（表现为日志里请求编号不连续，然后弹“连接已中断”）。
+# 做法：把 fuser 的源码复制一份到 target/patched-fuser，把 Channel::receive 改成：如果通道是流式 socket（FUSE-T），
+# 先读 4 字节拿请求长度，再正好读完这一个请求；否则（内核 /dev/fuse、macFUSE：一次 read 就是完整请求）保持原行为。
+# 需要 python3（xcode-select --install 会装上）；复制的是 cargo 已经下载好的 fuser 源码。
+FUSER_PATCH_CFG=""
+prepare_patched_fuser() {
+  command -v python3 >/dev/null 2>&1 || { echo "给 fuser 打补丁需要 python3（xcode-select --install 会装上）" >&2; return 1; }
+  local manifest src dst="$ROOT/target/patched-fuser/fuser"
+  manifest="$(cargo metadata --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["manifest_path"] for p in d["packages"] if p["name"]=="fuser"))')" || return 1
+  src="$(dirname "$manifest")"
+  [[ -f "$src/src/channel.rs" ]] || { echo "找不到 fuser 源码：$src/src/channel.rs" >&2; return 1; }
+  rm -rf "$dst"
+  mkdir -p "$(dirname "$dst")"
+  cp -R "$src" "$dst"
+  chmod -R u+w "$dst"
+  python3 - "$dst/src/channel.rs" <<'PY'
+import re, sys
+path = sys.argv[1]
+s = open(path, encoding="utf-8").read()
+if "fn receive_raw" in s:
+    sys.exit(0)
+pat = re.compile(r"pub fn receive\(\s*&self,\s*buffer:\s*&mut \[u8\]\s*\)\s*->\s*io::Result<usize>\s*\{")
+m = pat.search(s)
+if not m:
+    sys.exit("fuser 补丁失败：在 channel.rs 里找不到 Channel::receive（fuser 版本和 0.14.0 不一致？）：" + path)
+# 沿用原函数里读文件描述符的写法（self.0.as_raw_fd() 之类），不自己猜字段名
+fd = re.search(r"libc::read\(\s*([^,]+?)\s*,", s[m.end():])
+if not fd:
+    sys.exit("fuser 补丁失败：在 Channel::receive 里找不到 libc::read 的文件描述符参数：" + path)
+fd_expr = fd.group(1)
+new = '''pub fn receive(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+        if !ANNOUNCED.swap(true, Ordering::Relaxed) {
+            log::info!("fuser 补丁已生效：Channel::receive 对流式通道（FUSE-T）按请求长度逐个读取");
+        }
+        if !self.is_stream() {
+            // 内核 /dev/fuse、macFUSE：一次 read 就是一个完整请求，保持原行为
+            return self.receive_raw(buffer);
+        }
+        // FUSE-T 的通道是流式 socket，没有消息边界：一个请求可能分几次才到，几个请求也可能挤在同一次 read 里。
+        // 所以先读 4 字节拿到请求长度，再正好读完这一个请求，绝不多读
+        // （多读的部分会被丢掉，对应的请求永远得不到应答，访达就一直等）。
+        let n = self.receive_exact(&mut buffer[..4], true)?;
+        if n < 4 {
+            return Ok(n);
+        }
+        let len = u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+        if len < 4 || len > buffer.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("FUSE 请求长度不合法：{len}"),
+            ));
+        }
+        if len > 4 {
+            let m = self.receive_exact(&mut buffer[4..len], false)?;
+            if m < len - 4 {
+                return Ok(4 + m);
+            }
+        }
+        Ok(len)
+    }
+
+    /// 这个通道是不是流式 socket（FUSE-T）。
+    fn is_stream(&self) -> bool {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static KIND: AtomicU8 = AtomicU8::new(0);
+        match KIND.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let mut ty: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let r = unsafe {
+                    libc::getsockopt(
+                        @FD@,
+                        libc::SOL_SOCKET,
+                        libc::SO_TYPE,
+                        &mut ty as *mut libc::c_int as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                let stream = r == 0 && ty == libc::SOCK_STREAM;
+                KIND.store(if stream { 1 } else { 2 }, Ordering::Relaxed);
+                log::info!("fuser 通道类型：{}", if stream { "流式 socket（FUSE-T）" } else { "非流式（内核 /dev/fuse 或 macFUSE）" });
+                stream
+            }
+        }
+    }
+
+    /// 正好读满 buf。返回读到的字节数，只有遇到 EOF 才会小于 buf.len()。
+    /// idle_ok = true：还没读到任何字节时可以一直等（空闲）；读到一部分之后，最多等 10 秒后续数据。
+    fn receive_exact(&self, buf: &mut [u8], idle_ok: bool) -> io::Result<usize> {
+        let mut got = 0usize;
+        while got < buf.len() {
+            if got > 0 || !idle_ok {
+                let mut pfd = libc::pollfd { fd: @FD@, events: libc::POLLIN, revents: 0 };
+                let r = unsafe { libc::poll(&mut pfd, 1, 10_000) };
+                if r == 0 {
+                    log::error!("FUSE 请求只收到 {}/{} 字节，等了 10 秒没有后续数据", got, buf.len());
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "FUSE 请求不完整"));
+                }
+                if r < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            match self.receive_raw(&mut buf[got..]) {
+                Ok(0) => return Ok(got),
+                Ok(n) => got += n,
+                Err(e) => match e.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    _ => return Err(e),
+                },
+            }
+        }
+        Ok(got)
+    }
+
+    fn receive_raw(&self, buffer: &mut [u8]) -> io::Result<usize> {'''.replace("@FD@", fd_expr)
+s = s[:m.start()] + new + s[m.end():]
+open(path, "w", encoding="utf-8").write(s)
+PY
+  FUSER_PATCH_CFG="$ROOT/target/patched-fuser/config.toml"
+  printf '[patch.crates-io]\nfuser = { path = "%s" }\n' "$dst" >"$FUSER_PATCH_CFG"
+  echo "fuser 已打补丁：$dst"
+}
+
 build_macos() {
   local arch_dir
   case "$ARCH" in
@@ -250,22 +478,71 @@ build_macos() {
   local files="rfs-provider rfs-run"
   # rfs-mounter 链接 macFUSE / FUSE-T 的 libfuse：这是 macOS 上唯一可能因为缺少系统组件而失败的一步
   local mlog="$out/rfs-mounter-build.log"
-  log "检查 macFUSE / FUSE-T（pkg-config 的 osxfuse）"
+  log "检查 macOS FUSE 后端（${MACOS_FUSE_BACKEND}）"
   # 找不到时不在这里退出：继续让 cargo 编译一次，错误会写进 rfs-mounter-build.log，再统一按
   # RFS_ALLOW_MISSING_MOUNTER 处理（默认失败）
   local fuse_rc=0
   ensure_macos_fuse_pc || fuse_rc=$?
-  [[ $fuse_rc -ne 0 ]] && echo "!! 没有可用的 macFUSE / FUSE-T，下面的 rfs-mounter 编译预计会失败" >&2
+  [[ $fuse_rc -ne 0 ]] && echo "!! 没有可用的 macOS FUSE 后端，下面的 rfs-mounter 编译预计会失败" >&2
+  if [[ $fuse_rc -ne 0 && -n "${RFS_MACOS_FUSE:-}" ]]; then
+    echo "!! 明确指定了 RFS_MACOS_FUSE=${RFS_MACOS_FUSE}，但该后端不可用；不会退回链接另一个 FUSE 实现。" >&2
+    exit 1
+  fi
+
+  # fuser 的 build.rs 会缓存第一次链接到的后端。显式指定后端、或 auto 检测到的后端变化时，
+  # 必须清掉 fuser 的构建产物，否则可能复用上一次 macFUSE/FUSE-T 的链接结果。
+  if [[ $fuse_rc -eq 0 ]]; then
+    local previous_backend=""
+    [[ -f "$out/FUSE-BACKEND.txt" ]] && previous_backend="$(head -n 1 "$out/FUSE-BACKEND.txt")"
+    if [[ -n "${RFS_MACOS_FUSE:-}" || "$previous_backend" != "$MACOS_FUSE_BACKEND" ]]; then
+      log "清理 fuser 构建缓存（上次：${previous_backend:-无}，本次：${MACOS_FUSE_BACKEND}）"
+      cargo clean -p fuser
+    fi
+  fi
+
   {
-    echo "build.sh 版本标记：macfuse-diag-v3；ensure_macos_fuse_pc 返回 $fuse_rc"
-    echo "RFS_INSTALL_DEPS=${RFS_INSTALL_DEPS:-（未设置）}  自动安装=$(want_install_deps && echo 开 || echo 关)  TF_BUILD=${TF_BUILD:-无}  agent 架构：$(uname -m)  macOS：$(sw_vers -productVersion 2>/dev/null || echo ?)"
+    echo "build.sh 版本标记：macfuse-diag-v4；ensure_macos_fuse_pc 返回 ${fuse_rc}；backend=${MACOS_FUSE_BACKEND}"
+    echo "RFS_MACOS_FUSE=${RFS_MACOS_FUSE:-（未设置）}  RFS_INSTALL_DEPS=${RFS_INSTALL_DEPS:-（未设置）}  自动安装=$(want_install_deps && echo 开 || echo 关)  TF_BUILD=${TF_BUILD:-无}  agent 架构：$(uname -m)  macOS：$(sw_vers -productVersion 2>/dev/null || echo ?)"
     echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-（未设置）}"
     pkg-config --list-all 2>/dev/null | grep -i fuse || echo "pkg-config 里没有 fuse 相关的包"
     echo
   } >"$mlog" 2>&1
-  if cargo build --release -p rfs-mounter >>"$mlog" 2>&1; then
-    cp "$ROOT/target/release/rfs-mounter" "$out/"
-    files="rfs-mounter $files"
+  fix_macos_mounter_links() {
+    local bin="$1" dep leaf real dir
+    if otool -l "$bin" | grep -q LC_RPATH; then
+      return 0
+    fi
+    while read -r dep; do
+      leaf="${dep#@rpath/}"
+      real=""
+      for dir in "$(pkg-config --variable=libdir fuse 2>/dev/null)" /usr/local/lib /opt/homebrew/lib; do
+        [[ -n "$dir" && -f "$dir/$leaf" ]] && { real="$dir/$leaf"; break; }
+      done
+      if [[ -z "$real" ]]; then
+        echo "!! 找不到 $leaf，无法把 $dep 改成绝对路径；rfs-mounter 启动时会因 dyld 找不到库而失败。" >&2
+        return 1
+      fi
+      install_name_tool -change "$dep" "$real" "$bin" || return 1
+    done < <(otool -L "$bin" | awk '$1 ~ /^@rpath\//{print $1}')
+  }
+  # 用打过补丁的 fuser 编译（见 prepare_patched_fuser）。--config 的 [patch] 会改写 Cargo.lock，编译完恢复原样。
+  local lock_bak="$ROOT/target/Cargo.lock.rfs-bak" build_ok=0
+  mkdir -p "$ROOT/target"
+  [[ -f "$ROOT/Cargo.lock" ]] && cp "$ROOT/Cargo.lock" "$lock_bak"
+  if prepare_patched_fuser >>"$mlog" 2>&1; then
+    RFS_MACOS_FUSE_BACKEND="$MACOS_FUSE_BACKEND" cargo build --release --config "$FUSER_PATCH_CFG" -p rfs-mounter >>"$mlog" 2>&1 && build_ok=1
+  fi
+  [[ -f "$lock_bak" ]] && cp "$lock_bak" "$ROOT/Cargo.lock"
+  if [[ $build_ok -eq 1 ]]; then
+    # 新文件而不是原地覆盖：内核会缓存旧文件的代码签名状态，原地覆盖后会拒绝加载。
+    # 依赖改成绝对路径并重新签名：没有 LC_RPATH 时 dyld 找不到 @rpath/libfuse-t.dylib，
+    # 启动失败后进程会卡在退出路径（UE）。install_name_tool 会破坏签名，所以必须重签。
+    rm -f "$out/rfs-mounter"
+    cp "$ROOT/target/release/rfs-mounter" "$out/rfs-mounter"
+    fix_macos_mounter_links "$out/rfs-mounter" || exit 1
+    codesign --force -s - "$out/rfs-mounter" || exit 1
+    printf '%s\n' "$MACOS_FUSE_BACKEND" > "$out/FUSE-BACKEND.txt"
+    files="rfs-mounter FUSE-BACKEND.txt $files"
     rm -f "$mlog"
   else
     # 把全部诊断集中打印在最后：无论日志怎么折叠 / 截取尾部，都能看到
@@ -326,7 +603,7 @@ ensure_winfsp_dll() {
 # 从完整编译输出里挑出 error 段落，方便在流水线日志里直接看到原因
 show_compile_errors() {
   local f="$1"
-  echo "---------------- rfs-mounter 编译错误摘要（完整输出：$f）----------------" >&2
+  echo "---------------- rfs-mounter 编译错误摘要（完整输出：${f}）----------------" >&2
   grep -E -A8 '^error(\[E[0-9]+\])?:' "$f" 2>/dev/null | head -n 120 >&2 || true
   echo "---------------------------------------------------------------------------" >&2
 }

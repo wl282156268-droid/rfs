@@ -156,13 +156,21 @@ impl Net {
         };
         match tokio::time::timeout(left, fut).await {
             Ok(Ok(r)) => Ok(r),
-            _ => Err(NetErr::Down),
+            Ok(Err(e)) => {
+                tracing::debug!("请求出错：{e:#}");
+                Err(NetErr::Down)
+            }
+            Err(_) => {
+                tracing::debug!("请求超时（{} 秒内没有应答）", left.as_secs());
+                Err(NetErr::Down)
+            }
         }
     }
 
     /// 发一个请求，失败就等一下重发，直到 `total` 用完。
     pub async fn rpc(&self, op: Op, total: Duration) -> Result<Reply, NetErr> {
         let deadline = Instant::now() + total;
+        let mut warned = false;
         loop {
             match self.attempt(&op, deadline).await {
                 Ok(r) => return Ok(r),
@@ -170,6 +178,10 @@ impl Net {
                 Err(NetErr::Down) => {
                     if Instant::now() >= deadline {
                         return Err(NetErr::Down);
+                    }
+                    if !warned {
+                        warned = true;
+                        tracing::warn!("请求失败，每 200 毫秒重试一次（最多 {} 秒）：本地端没有及时应答", total.as_secs());
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }

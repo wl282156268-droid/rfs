@@ -9,14 +9,23 @@ macOS 的发布包里有 `rfs-provider`、`rfs-mounter`、`rfs-run` 三个程序
 2. `rfs-mounter` 依赖 FUSE，二选一：
    - **macFUSE**：<https://macfuse.github.io>，安装后在“系统设置 → 隐私与安全性”里批准系统扩展，需要重启；
    - **FUSE-T**：`brew install --cask fuse-t`，不需要内核扩展（用本地 NFS 实现），更省事。
-3. 编译：`brew install pkgconf`。`fuser` 在 macOS 上用的是 `libfuse` 特性，它的构建脚本固定执行
-   `pkg-config --libs --cflags osxfuse 'osxfuse >= 2.6.0'`（注意是 **osxfuse**，不是 `fuse` 或 `fuse-t`）：
+3. 编译：`brew install pkgconf`。`fuser` 在 macOS 上用的是 `libfuse` 特性，它的构建脚本会先探测 `fuse`，
+   失败后再探测 `osxfuse >= 2.6.0`：
    - macFUSE 自带 `osxfuse.pc`，一般直接可用；
-   - FUSE-T 只有 `fuse-t.pc`，**没有** `osxfuse.pc`。`scripts/build.sh` 发现这种情况会自动在临时目录生成一个指向
-     `libfuse-t.dylib` 的 `osxfuse.pc`，不用手工处理。
+   - FUSE-T 只有 `fuse-t.pc`，**没有** `fuse.pc` / `osxfuse.pc`。`scripts/build.sh` 会在临时目录同时生成指向
+     `libfuse-t.dylib` 的 `fuse.pc` 和 `osxfuse.pc`，避免误链接机器上残留的 macFUSE。
    自己排查时：`pkg-config --list-all | grep -i fuse` 看有哪些包；`ls /usr/local/lib | grep -i fuse` 看动态库在不在。
 4. `bash scripts/build.sh`，产物在 `dist/macos-<arch>/`（附带本文档 `README-MACOS.md`）。
-   在干净的机器 / CI 上加 `RFS_INSTALL_DEPS=1`，找不到 FUSE 时脚本会用 brew 安装 pkgconf 和 macFUSE / FUSE-T
+   默认 `auto` 会优先使用已安装的 FUSE-T；也可以显式指定：
+
+   ```bash
+   RFS_MACOS_FUSE=fuse-t bash scripts/build.sh
+   # 或
+   RFS_MACOS_FUSE=macfuse bash scripts/build.sh
+   ```
+
+   脚本会记录实际使用的后端到 `dist/macos-<arch>/FUSE-BACKEND.txt`，并在后端变化时清理 `fuser` 构建缓存。
+   在干净的机器 / CI 上加 `RFS_INSTALL_DEPS=1`，找不到 FUSE 时脚本会用 brew 安装 pkgconf 和 FUSE-T / macFUSE
    （装的是编译需要的库文件；挂载还要按上面第 2 步批准系统扩展）。
    编译失败时，完整输出和 FUSE 诊断信息在 `dist/macos-<arch>/rfs-mounter-build.log`；
    只想先要 `rfs-provider` 和 `rfs-run` 时设置 `RFS_ALLOW_MISSING_MOUNTER=1`（这个包就缺少 `rfs-mounter`）。
@@ -35,7 +44,17 @@ macOS 的发布包里有 `rfs-provider`、`rfs-mounter`、`rfs-run` 三个程序
 8. 新开终端，在 `~/rfs/<名字>` 里敲一个只装在“你的电脑”上的命令，应当在本地执行；`rfs-run history` 里应当有记录，按 ↑ 能找回。
 9. （可选）`rfs-run setup --hook` 编译钩子；在 Homebrew 的 bash 里，`./脚本` 应当被拦截。系统自带的 `/bin/zsh` 里**不会**被拦截，这是 SIP 的限制，不是 bug。
 
+## 排查
+
+- `RFS_LOG=debug ./rfs-mounter`：把 fuser 收到的每个 FUSE 请求都记进日志（也写入 `~/.rfs-mounter/rfs-mounter.log`）。挂载卡死时，日志最后一行就是出事的请求。
+- 日志里有 `fuser 补丁已生效` 说明这个 rfs-mounter 带了 FUSE-T 请求重组补丁；没有这一行说明是旧的二进制。
+
+- `RFS_MOUNT_OPTS=...`：给 FUSE-T / macFUSE 传额外的挂载选项（逗号分隔，原样传入），仅用于试验。注意：`backend=smb` 在这套实现上不能用（只有 OPENDIR、没有 READDIR，`ls` 报 Permission denied）。
+- 挂载卡死时，同时看 rfs-mounter 和 rfs-provider 两个终端的输出：provider 处理请求时出错或 panic，mounter 这边只会看到“请求失败，每 200 毫秒重试一次”。
+
 ## 已知限制
+
+- 同一台 Mac 上自己连自己时，provider 导出的目录**不要包含挂载根目录**（默认 `~/rfs`）。例如把项目放在 `~/rfs` 里并导出它，挂载点 `~/rfs/<名字>` 就会出现在导出目录里，访达一浏览就递归、卡死。provider 现在会隐藏导出目录里位于其他设备上的目录，但最好还是分开放。
 
 - SIP 保护的程序（`/bin/*`、`/usr/bin/*` 里的 shell 和命令）会丢掉 `DYLD_INSERT_LIBRARIES`，所以钩子在系统自带的 shell 里不起作用；默认靠自动生成的代理 + `command_not_found_handler`。
 - 挂载目录里按路径启动的程序（`./gradlew`）在系统 shell 里不会被拦截；需要时写 `rfs-run ./gradlew`，或者换成 Homebrew 的 shell 并开启钩子。

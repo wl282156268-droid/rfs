@@ -140,6 +140,10 @@ pub struct Core {
     /// 每个路径一把读取锁：同一文件的并发读只取一次块，后到的读请求等待后直接命中缓存。
     /// 否则内核并发发出的读各自算缺失块，区间会重叠，重复拉取（见 docs/perf/write-read-report.md）。
     fetch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 写类操作的“读基准版本 → 发送 → 更新基准版本”必须整体串行。
+    /// 否则两个并发写（FUSE-T / NFS 客户端会并行发 WRITE）读到同一个旧基准，
+    /// 后到的那个会被本地端当成“文件被改过”而拒绝（ESTALE），数据被丢进冲突目录。
+    write_gate: tokio::sync::Mutex<()>,
 }
 
 impl Core {
@@ -150,6 +154,7 @@ impl Core {
             inodes: Mutex::new(Inodes::new()),
             ra: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             fetch_locks: Mutex::new(HashMap::new()),
+            write_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -184,7 +189,18 @@ impl Core {
 
     /// 只读请求。本地端返回的错误转成 FsErr。
     pub async fn query(&self, op: Op) -> Result<Reply, FsErr> {
-        match self.net.rpc(op, READ_DEADLINE).await {
+        let desc = match &op {
+            Op::Stat { path } => format!("stat {path}"),
+            Op::ListDir { path } => format!("listdir {path}"),
+            Op::Read { path, offset, len } => format!("read {path} off={offset} len={len}"),
+            Op::Sync { path } => format!("sync {path}"),
+            _ => String::from("other"),
+        };
+        let t0 = std::time::Instant::now();
+        debug!("rpc → {desc}");
+        let res = self.net.rpc(op, READ_DEADLINE).await;
+        debug!("rpc ← {desc}（{} 毫秒，{}）", t0.elapsed().as_millis(), if res.is_ok() { "ok" } else { "失败" });
+        match res {
             Ok(Reply::Failed { code, msg }) => {
                 debug!("provider error: {msg}");
                 Err(FsErr::from(code))
@@ -357,6 +373,7 @@ impl Core {
 
     /// 直写：等本地端确认写好再返回。带上基准版本做冲突检测。
     pub async fn write(&self, path: &str, offset: u64, data: Vec<u8>) -> Result<usize, FsErr> {
+        let _gate = self.write_gate.lock().await;
         let len = data.len();
         let base = self.cache.lock().unwrap().version(path);
         let p = path.to_string();
@@ -388,6 +405,7 @@ impl Core {
     }
 
     pub async fn set_len(&self, path: &str, len: u64) -> Result<Entry, FsErr> {
+        let _gate = self.write_gate.lock().await;
         let p = path.to_string();
         let e = self
             .mutate_entry(move |seq| Op::SetLen { path: p, len, seq })
@@ -419,6 +437,7 @@ impl Core {
     /// - 改成功后把基准版本更新成新的修改时间，否则下一次写入会被误判为冲突；
     /// - 只改访问时间不影响版本，基准版本不动。
     pub async fn set_times(&self, path: &str, atime: SetTime, mtime: SetTime) -> Result<Entry, FsErr> {
+        let _gate = self.write_gate.lock().await;
         let sets_mtime = !matches!(mtime, SetTime::Omit);
         let base = if sets_mtime { self.cache.lock().unwrap().version(path) } else { None };
         let p = path.to_string();
