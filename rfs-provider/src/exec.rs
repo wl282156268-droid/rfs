@@ -69,6 +69,30 @@ struct Prepared {
     env: Vec<(String, String)>,
 }
 
+/// 组装要启动的进程。`via_sh`（Unix）：用 /bin/sh 运行这个文件（没有 #! 的脚本）。
+fn make_cmd(prep: &Prepared, via_sh: bool) -> tokio::process::Command {
+    let mut cmd = if via_sh {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg(&prep.program);
+        c
+    } else {
+        tokio::process::Command::new(&prep.program)
+    };
+    cmd.args(&prep.args)
+        .current_dir(&prep.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &prep.env {
+        cmd.env(k, v);
+    }
+    cmd.env("RFS_EXEC", "1");
+    #[cfg(unix)]
+    cmd.process_group(0); // 自成一组：停止时可以把整棵进程树一起停掉
+    cmd
+}
+
 /// Windows 的规范化路径带 `\\?\` 前缀，cmd.exe 不认（会把工作目录退回到系统目录），去掉它。
 fn strip_verbatim(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
@@ -522,21 +546,16 @@ pub async fn run(
         }
     };
 
-    let mut cmd = tokio::process::Command::new(&prep.program);
-    cmd.args(&prep.args)
-        .current_dir(&prep.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in &prep.env {
-        cmd.env(k, v);
-    }
-    cmd.env("RFS_EXEC", "1");
+    let spawned = make_cmd(&prep, false).spawn();
+    // 没有 #! 的脚本：execve 返回 ENOEXEC。shell 和 execvp 遇到这种情况会交给 /bin/sh 运行，这里保持一致，
+    // 否则同一个脚本在服务器上能跑、在你的电脑上却报 Exec format error。
     #[cfg(unix)]
-    cmd.process_group(0); // 自成一组：停止时可以把整棵进程树一起停掉
+    let spawned = match spawned {
+        Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => make_cmd(&prep, true).spawn(),
+        other => other,
+    };
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
             let msg = if e.kind() == std::io::ErrorKind::NotFound {

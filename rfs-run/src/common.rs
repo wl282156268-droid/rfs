@@ -8,7 +8,7 @@ use rfs_proto::{
 };
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -73,8 +73,11 @@ pub fn record(place: char, cwd: &str, argv: &[String]) {
 }
 
 /// 历史里显示的命令：在当前目录里的程序写成 `./相对路径`，其他保持原样。
+#[cfg_attr(windows, allow(dead_code))] // Windows 版按名字记录，不需要它
 pub fn display_argv(cwd: &str, argv0: &str, args: &[String]) -> Vec<String> {
-    let first = match argv0.strip_prefix(cwd).and_then(|r| r.strip_prefix('/')) {
+    // 当前目录未知（空）时不能当成前缀：否则任何绝对路径都会被写成 ./...
+    let under_cwd = if cwd.is_empty() { None } else { argv0.strip_prefix(cwd).and_then(|r| r.strip_prefix('/')) };
+    let first = match under_cwd {
         Some(rest) if !rest.is_empty() => format!("./{rest}"),
         _ => argv0.to_string(),
     };
@@ -244,10 +247,14 @@ pub struct SetupArgs {
     pub cmds: Vec<String>,
     /// 是否修改 PATH（Linux：shell 配置文件；Windows：环境变量）。
     pub rc: bool,
-    /// Linux：rfs 挂载根目录（要拦截的目录）。不给就从 rfs-mounter 记下的文件里读。
+    /// Linux / macOS：rfs 挂载根目录（要拦截的目录）。不给就从 rfs-mounter 记下的文件里读。Windows 上不用。
+    #[cfg_attr(windows, allow(dead_code))]
     pub mount_root: Option<PathBuf>,
     /// Linux / macOS：是否启用“钩子”（Linux 的 LD_PRELOAD、macOS 的 DYLD_INSERT_LIBRARIES），拦截该目录里启动的任何程序。
     pub hook: bool,
+    /// `--auto`：rfs-mounter 在第一个开启了命令执行的本地端连上来时自动调用。内容和上次一样就什么都不做；
+    /// 你运行过 `rfs-run remove` 的话也不做（手动 `rfs-run setup` 会恢复自动设置）。
+    pub auto: bool,
 }
 
 /// 解析 `rfs-run setup` 的参数。`default_cmds` 是默认代理的命令，`default_dir` 是各平台的默认目录。
@@ -266,6 +273,7 @@ pub fn parse_setup(
     let mut mount_root: Option<PathBuf> = None;
     let mut hook = hook_default;
     let mut proxies = false;
+    let mut auto = false;
     let split = |v: &str| -> Vec<String> {
         v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
     };
@@ -286,6 +294,7 @@ pub fn parse_setup(
             "--no-hook" => hook = false,
             "--hook" => hook = true,
             "--proxies" => proxies = true,
+            "--auto" => auto = true,
             other => return Err(anyhow!("不认识的参数 {other}\n{usage}")),
         }
     }
@@ -308,5 +317,97 @@ pub fn parse_setup(
         Some(d) => d,
         None => default_dir()?,
     };
-    Ok(SetupArgs { dir, cmds, rc, mount_root, hook })
+    Ok(SetupArgs { dir, cmds, rc, mount_root, hook, auto })
+}
+
+// ------------------------------------------------------------------ 自动设置的记录
+
+/// `~/.rfs`（Windows 是 `%USERPROFILE%\.rfs`）。
+pub fn rfs_home() -> Result<PathBuf> {
+    let vars = if cfg!(windows) { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] };
+    let home = vars.iter().find_map(|v| std::env::var_os(v)).ok_or_else(|| anyhow!("找不到用户主目录"))?;
+    Ok(PathBuf::from(home).join(".rfs"))
+}
+
+/// 上一次设置的内容摘要：内容没变（同一个版本的 rfs-run、同样的目录和选项）时，`setup --auto` 不用再做一遍。
+const STAMP: &str = "setup.stamp";
+/// `rfs-run remove` 留下的标记：你明确撤销过，rfs-mounter 就不再自动设置。
+const OPT_OUT: &str = "no-auto-setup";
+
+/// 把这些内容压成一个摘要（FNV-1a，只用来判断“有没有变化”，不涉及安全）。
+pub fn digest(parts: &[&[u8]]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in p.iter().chain(std::iter::once(&0xffu8)) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// 这份 rfs-run 自身的标识：版本 + 文件大小 + 修改时间（升级或重新编译后就不同）。
+pub fn self_identity() -> String {
+    let md = std::env::current_exe().and_then(std::fs::metadata);
+    let (len, mtime) = match md {
+        Ok(m) => (
+            m.len(),
+            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+        ),
+        Err(_) => (0, 0),
+    };
+    format!("{}:{len}:{mtime}", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn stamp_matches(want: &str) -> bool {
+    rfs_home()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join(STAMP)).ok())
+        .map(|s| s.trim() == want)
+        .unwrap_or(false)
+}
+
+pub fn write_stamp(want: &str) {
+    if let Ok(d) = rfs_home() {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join(STAMP), want);
+    }
+}
+
+/// `remove`：删掉记录，并记下“不要再自动设置”；`opt_out = false`（手动 setup）：清掉这个标记。
+pub fn set_opt_out(opt_out: bool) {
+    let Ok(d) = rfs_home() else { return };
+    let _ = std::fs::remove_file(d.join(STAMP));
+    if opt_out {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(
+            d.join(OPT_OUT),
+            "你运行过 rfs-run remove，所以 rfs-mounter 不再自动设置。手动运行 rfs-run setup 会删掉这个文件并恢复。\n",
+        );
+    } else {
+        let _ = std::fs::remove_file(d.join(OPT_OUT));
+    }
+}
+
+pub fn opted_out() -> bool {
+    rfs_home().map(|d| d.join(OPT_OUT).exists()).unwrap_or(false)
+}
+
+// ------------------------------------------------------------------ 路径
+
+/// 把路径变成绝对路径并去掉 `.` 和 `..`（只做字符串层面的处理，不解析符号链接）。两个平台通用：
+/// Linux 上 `./gradlew` → `/srv/rfs/alice/gradlew`，Windows 上 `.\app.exe` → `X:\app.exe`。
+pub fn abs_lexical(cwd: &Path, file: &str) -> String {
+    let p = cwd.join(file);
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().into_owned()
 }

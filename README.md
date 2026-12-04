@@ -39,7 +39,11 @@ Windows 请按 `BUILD-WINDOWS.md` 末尾的清单，macOS 请按 `BUILD-MACOS.md
 | `rfs-run` | ✓ | ✓ | ✓ |
 | 多个用户同时用 | ✓ | ✓ | 只有一个盘符，单用户 |
 | 在本地执行任何命令（按名字敲的） | LD_PRELOAD 钩子，**不用任何代理** | 自动生成的代理 + `command_not_found`；钩子可选 | 自动生成的代理 |
-| 在本地执行挂载目录里的程序（`./gradlew`、`target/debug/app`） | ✓ 钩子 | 开启钩子时（Homebrew 的 shell）；系统 shell 受 SIP 限制 | ✗ 需要写 `rfs-run.exe .\app.exe` |
+| 在本地执行挂载目录里的程序（`./gradlew`、`target/debug/app`） | ✓ 钩子 | 开启钩子时（Homebrew 的 shell）；系统 shell 受 SIP 限制 | 拦截不到，需要显式写 `rfs-run.exe .\app.exe` |
+| 本地端（`--exec`）连上后自动完成服务器设置 | ✓ 编译钩子 + shell 集成 | ✓ 代理目录 + shell 集成 | ✓ 代理目录 + PATH（写系统 PATH 要管理员身份） |
+| 代理随本地的命令清单自动增删 | 不需要代理 | ✓ | ✓ |
+| 严格模式 `RFS_EXEC_STRICT=1`（本地端不可用时报错，不退回服务器） | ✓ | ✓ | ✓ |
+| 提醒“在挂载里工作、但没拿到新环境”的进程 | ✓ 扫描 `/proc`，日志里点名 | ✗ 用 `rfs-run doctor` 自查 | ✗ 用 `rfs-run doctor` 自查 |
 | 命令历史，按 ↑ 找回 | bash、zsh | zsh、bash | PowerShell（cmd 用 `rfs-run history`） |
 | 一行连接地址、记住连接 | ✓ | ✓ | ✓ |
 
@@ -80,7 +84,7 @@ rfs-provider rfs://203.0.113.5:7000#3f9a…
 - **主机**可以是 IP 也可以是域名，每次重连都会重新解析，服务器换了 IP 也能连上；
 - 要换个名字：`rfs://alice@203.0.113.5:7000#…`，或者 `--name alice`；
 - **以后在这个目录里直接运行 `rfs-provider`**，它记得上次的连接地址和选项（存在 `~/.rfs/provider/`，`rfs-provider --forget` 忘掉，`--no-save` 不记）；
-- 服务器的地址检测不出公网地址时，横幅里会写 `<服务器地址>` 让你自己换；用 `--public-host 域名`（或环境变量 `RFS_PUBLIC_HOST`）可以让它直接打印对的。
+- 服务器只检测到内网地址时，横幅里照用它（同一内网、Tailscale 里能直接连）并提醒你从外网连接要换成公网地址；什么都检测不到时写 `<服务器地址>` 让你自己换。用 `--public-host 域名`（或环境变量 `RFS_PUBLIC_HOST`）可以让它直接打印对的。
 - 连不上时，最常见的原因是服务器的防火墙或云服务商的安全组没有放行 **UDP** 7000（不是 TCP）。
 
 旧写法仍然可用：`rfs-mounter 0.0.0.0:7000 ~/rfs`、`rfs-provider 主机:7000 /项目目录 --name alice --pin 指纹`。
@@ -107,7 +111,8 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 - 挂载选项和 Linux 不同：卷名显示为 `rfs-<名字>`；加了 `noappledouble`、`noapplexattr`，免得生成 `._` 文件污染你的项目目录；
   `allow_other` 默认不开（macFUSE 需要先在系统里放开），所以只有运行 `rfs-mounter` 的这个用户能访问挂载点；需要别的用户时设置 `RFS_ALLOW_OTHER=1`。
 - **命令转发**：macOS 的 SIP 会让系统自带的 shell（`/bin/zsh`、`/bin/bash`）丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认的做法是：
-  `rfs-mounter` 按你电脑上的命令清单自动生成同名符号链接（放在 `~/.rfs/bin`，`rfs-run setup` 会把它加进 PATH），再加上 zsh 的 `command_not_found_handler`。
+  `rfs-mounter` 按你电脑上的命令清单自动生成同名符号链接（放在 `~/.rfs/bin`，自动设置时会把它加进 PATH），再加上 zsh 的 `command_not_found_handler`。
+  你电脑上卸载了的命令，代理也会被删掉（只删它自己生成的，记在 `~/.rfs/bin/.rfs-auto-shims`；你用 `rfs-run setup --add` 建的、目录里别的文件不动）。
   位于系统目录（`/bin`、`/usr/bin`、`/sbin`、`/usr/sbin`）里的命令默认不生成代理，免得盖掉系统命令；想让其中某些也走本地：`RFS_SHIM_FORCE=git,python3`；`RFS_NO_PROXIES=1` 完全关掉。
   用 Homebrew 的 bash / zsh 的话，可以 `rfs-run setup --hook` 打开钩子，这时挂载目录里的 `./gradlew` 之类也能拦截。钩子默认不开，是因为：架构对不上的进程会被 dyld 直接终止，风险比收益大（`setup` 会尽量编成 arm64 + x86_64 通用库）。
 - 命令历史接进 zsh（`~/.rfs/init.zsh`）。
@@ -182,13 +187,13 @@ Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上�
 - 在 `*` 模式下，命令不属于“只在服务器上运行”的默认清单（见下）；
 - 按名字找的命令，你的电脑 PATH 里真的有它（本地没有就留在服务器上）；挂载目录里的程序（`./gradlew`）则直接用你电脑上的那个文件。
 
-### 设置（各做一次）
+### 设置
 
-服务器（Linux 上需要有 C 编译器来编译钩子：Alpine `apk add gcc musl-dev`，Debian/Ubuntu `apt install gcc`；macOS 是 `xcode-select --install`）：
+服务器：只要启动 `rfs-mounter`（`rfs-run` 要和它放在同一个目录，发布的包里本来就是这样）。
+Linux 上需要有 C 编译器来编译钩子：Alpine `apk add gcc musl-dev`，Debian/Ubuntu `apt install gcc`；macOS 是 `xcode-select --install`。
 
 ```
-rfs-mounter            # 先启动，它会打印连接地址
-rfs-run setup          # 另开一个终端运行：编译并启用钩子（Linux）、安装 shell 集成脚本、建立代理目录
+rfs-mounter            # 它会打印连接地址
 ```
 
 你的电脑：把 rfs-mounter 打印的那一行粘贴过来，再加一个 `--exec`（任何命令；必须带指纹，连接地址里已经有了）：
@@ -197,10 +202,29 @@ rfs-run setup          # 另开一个终端运行：编译并启用钩子（Linu
 rfs-provider rfs://203.0.113.5:7000#3f9a… --exec
 ```
 
+**连上之后服务器这边自动完成设置**：第一个带 `--exec` 的本地端连上来时，`rfs-mounter` 运行一次 `rfs-run setup --auto`——
+Linux 编译并启用钩子，三个平台都会建好代理目录、写好 PATH 和 shell 集成脚本；macOS / Windows 随后按你电脑上的命令清单生成代理。
+过程写在 rfs-mounter 的日志里。内容没变时（同一个版本、同样的目录）什么都不做，所以每次重启都可以放心地自动运行。
+- 设置写进的是**运行 rfs-mounter 的那个用户**的配置（`~/.profile`、`~/.bashrc`、`~/.zshrc`；Windows 是 PATH 和 PowerShell profile）。
+  你在服务器上用另一个用户工作的话，用那个用户手动运行一次 `rfs-run setup`。
+- 不想让它改配置：`RFS_AUTO_SETUP=0`，之后手动运行 `rfs-run setup`。运行过 `rfs-run remove` 也会停止自动设置（手动 `rfs-run setup` 恢复）。
+- Windows：自动设置时 rfs-mounter.exe 是什么身份就写哪个 PATH。代理要排在 `C:\Program Files` 里的命令前面，必须写**系统 PATH**，
+  所以请用管理员身份启动 rfs-mounter.exe，或者用管理员身份手动运行一次 `rfs-run.exe setup`。
+
 `--exec` 就是 `--exec-allow '*'`，意思是“任何命令”。想收紧就用明确的清单（`--exec-allow cargo,npm,dotnet`：只允许按名字启动清单里的命令，`./x` 这类带路径的不行），
-或者 `--exec` 加拒绝清单（`--exec-deny rm,git`）。设置只需要给一次，之后在这个目录里直接运行 `rfs-provider` 就会沿用。
-设置之后**新开一个终端**（或 `. ~/.profile`），**在新终端里重新启动 Claude Code / VS Code 服务端**——它们要继承新的环境变量（LD_PRELOAD、RFS_HOOK_ROOT 等）。
+或者 `--exec` 加拒绝清单（`--exec-deny rm,git`）。选项只需要给一次，之后在这个目录里直接运行 `rfs-provider` 就会沿用。
+
+**唯一要你动手的一步**：第一次设置之后，**新开一个终端**（或 `. ~/.profile`），**在新终端里重新启动 Claude Code / VS Code 服务端**——
+已经在运行的进程拿不到新的环境（LD_PRELOAD、RFS_HOOK_ROOT、PATH），这是操作系统决定的，没法替它们改。
+Linux 上 rfs-mounter 每 30 秒检查一次：哪个进程在挂载目录里工作、却没有加载钩子，就在日志里点名提醒（`RFS_HOOK_WATCH=0` 关闭）。
+macOS / Windows 上没有这项检查，用 `rfs-run doctor` 自查。之后再连接、重启 rfs-mounter，都不需要再做任何事。
 `rfs-run doctor` 检查整条链路：socket、钩子环境变量是否生效、当前目录是否在挂载里、命令历史。
+
+**确保在你的电脑上执行（严格模式）**：默认情况下，本地端没连上、或者连上了但没带 `--exec` 时，挂载目录里的命令会照常在服务器上运行（和没装这套工具一样）。
+如果你希望“在挂载目录里，该在本地跑的命令就一定在本地跑，跑不了就报错”，在服务器上启动 rfs-mounter 时设置 `RFS_EXEC_STRICT=1`：
+- 本地端还没连上 / 没开启命令执行时，命令报错退出（`rfs: … 命令没有执行`），不会悄悄在服务器上运行；
+- 本地端断线、主动退出时本来就报错，不受影响；
+- 有意留在服务器上的仍然留在服务器上：shell 和包装器（不然 `bash -c` 都跑不了）、“只在服务器上运行”的清单、你的 `--exec-deny`、明确白名单之外的命令，以及你电脑上根本没有的命令。
 
 ### 哪些在本地、哪些留在服务器
 
@@ -219,7 +243,7 @@ rfs-provider rfs://203.0.113.5:7000#3f9a… --exec
 
 ### 其他行为
 
-- **新装的工具自动发现**：`rfs-provider` 把你电脑 PATH 里有哪些命令告诉服务器，并且每 30 秒看一眼，装了新工具不用重启任何东西。
+- **新装的工具自动发现**：`rfs-provider` 把你电脑 PATH 里有哪些命令告诉服务器，并且每 30 秒看一眼，装了新工具不用重启任何东西；卸载了的，macOS / Windows 上的代理也会跟着删掉。
 - **工作目录对应**：服务器上的 `~/rfs/alice/sub` ↔ 你电脑上的 `<项目目录>/sub`。
 - **路径替换**：命令参数里的服务器路径（`~/rfs/alice/...`，含 `--manifest-path=...` 这种）会换成本地路径；
   输出里出现的本地项目路径（编译错误、Python/Node 的堆栈）会换成服务器路径，Claude Code 才能顺着报错找到文件。
@@ -234,21 +258,22 @@ rfs-provider rfs://203.0.113.5:7000#3f9a… --exec
 ### Windows 服务器
 
 ```
-rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启动后打印一行连接地址
-rfs-run.exe setup       # 另开一个终端运行，建议用管理员身份
+rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启动后打印一行连接地址。建议用管理员身份启动（自动设置要写系统 PATH）
 ```
 
 你的电脑上的命令一样（粘贴连接地址，加 `--exec`）。Windows 没有 LD_PRELOAD 这样的机制，所以做法不同：
 
 - **按你电脑上的命令清单自动生成代理**：`rfs-mounter.exe` 收到你电脑的命令清单（并随着你装新工具持续更新）后，给每个命令在代理目录里生成一个 `rfs-run.exe` 的同名硬链接
   （`zig.exe`、`bazel.exe` ……，几乎不占空间）。Windows 自带的命令（System32 里已有的）不生成，免得盖掉系统命令；shell 和上面的“只在服务器上运行”清单同样不生成。
-  代理目录（默认 `%USERPROFILE%\.rfs\bin`，`RFS_SHIM_DIR` 可改）由 `rfs-run.exe setup` 建好并加进 PATH。
+  代理目录（默认 `%USERPROFILE%\.rfs\bin`，`RFS_SHIM_DIR` 可改）由自动设置（或手动 `rfs-run.exe setup`）建好并加进 PATH。
+  你电脑上卸载了的命令，代理也会被删掉；`rfs-run.exe` 升级后，旧代理会换成新版本（正在运行的那几个下次再换）。
 - **PATH**：Windows 的 PATH 是“系统在前、用户在后”。代理要排在 `C:\Program Files\dotnet`、`nodejs` 这些系统级安装之前，就必须写进**系统 PATH**，所以 `setup` 需要管理员身份；
   不是管理员时它会退而写用户 PATH，并明确提醒你（那种情况下系统级安装的命令仍会排在前面，代理不生效）。新开的终端、重新连接的 VS Code 才会看到新的 PATH。
 - **路径替换**：服务器路径是 `X:\...`。参数里的 `X:\src\a.rs`、`x:/src/a.rs`（不区分大小写）会换成本地路径；输出里的本地路径会换成 `X:\...`（反斜杠），所以报错点得开。
 - **本机通道**：命名管道 `\\.\pipe\rfs-exec-<用户名>`，只接受本机连接，默认权限下只有同一用户、管理员和 SYSTEM 能写入。
 - **退回服务器**：不在挂载盘里、本地没有这个命令等情况，`rfs-run.exe` 会找到 PATH 里真正的命令（跳过代理目录）启动它，等它结束并带回退出码。
-- **做不到的**：Windows 上没法在“启动进程”这一步拦截，所以**挂载盘里按路径启动的程序**（`.\app.exe`、`.\build.bat`）仍在服务器上运行；按名字敲的命令都能覆盖。需要时显式写 `rfs-run.exe .\app.exe`。
+- **做不到的**：Windows 上没法在“启动进程”这一步拦截，所以**挂载盘里按路径启动的程序**（`.\app.exe`、`.\build.bat`）仍在服务器上运行；按名字敲的命令都能覆盖。
+  需要时显式写 `rfs-run.exe .\app.exe`：它会把程序的绝对路径（`X:\...`）交给 rfs-mounter，在你的电脑上运行对应的那个文件。
 
 ### 限制
 
@@ -320,17 +345,17 @@ rfs-run.exe setup       # 另开一个终端运行，建议用管理员身份
   - 符号链接按链接本身显示（`ls -l`、`readlink` 正常），目标在属性里，不增加请求次数。
   - 不能对符号链接本身 chmod 或改时间（`touch -h`、`chmod -h`）。
 - **暂不支持**：硬链接、扩展属性、`RENAME_EXCHANGE`。
-- **协议升到 v3**，服务器端和本地端必须一起升级（旧版本连上来会收到版本不匹配的提示）。
+- **协议版本号**（`rfs_proto::PROTO_VERSION`）变化时，服务器端和本地端必须一起升级（旧版本连上来会收到版本不匹配的提示）。
 - `statfs` 返回的是假容量。
 
 ## 还没做的事
 
 - 服务器对本地端的身份认证（共享密钥或双向 TLS），并把“名字”和身份绑定起来（现在名字只是目录名）。服务器身份已经可以用 `--pin` 固定。
-- 命令执行的伪终端（交互程序、REPL）；Windows 服务端的命令转发。
+- 命令执行的伪终端（交互程序、REPL）。
 - Windows 服务端的多用户（需要每个用户一个盘符或挂载到目录）。
 - 本地文件变化主动推送缓存失效。
 - 写入合并与可选的异步回写。
-- macOS 的挂载端（Windows 挂载端 rfs-mounter.exe 已写好但尚未在真实 Windows 上验证；本地端 provider 三个平台都能编译运行）。
+- 在真实的 macOS / Windows 上验证服务端（rfs-mounter 的 macOS、Windows 版本已写好，但都没在真机上跑过；本地端 provider 三个平台都能编译运行）。
 - 把导出目录的真实容量传给 `statfs`。
 - 用 `openat` 彻底消除符号链接竞态。
 

@@ -1,9 +1,12 @@
-//! 命令转发（Linux 与 Windows 服务端）：本机上的 `rfs-run` 把“在某个目录里运行某命令”的请求发到这里，
+//! 命令转发（Linux、macOS 与 Windows 服务端）：本机上的 `rfs-run` 把“在某个目录里运行某命令”的请求发到这里，
 //! 这里判断它是否在挂载目录之内，是的话就通过 QUIC 交给对应的本地端去执行，并把输出实时转回去。
 //!
 //! 能不能在本地执行，完全由本地端在握手里声明的白名单（`rfs-provider --exec-allow`）决定；
 //! 不在挂载目录里、没开启、不在白名单里，一律回复 `Fallback`，由 `rfs-run` 在服务器上照常运行——
-//! 所以没有开启这个功能时，服务器上的体验和以前完全一样。
+//! 所以没有开启这个功能时，服务器上的体验和以前完全一样。`RFS_EXEC_STRICT=1` 时，挂载目录里本该在本地执行的命令
+//! 在本地端不可用时报错，不退回服务器（见 [`strict`]）。
+//!
+//! 第一个开启了命令执行的本地端连上来时，自动运行一次 `rfs-run setup --auto`（[`ensure_setup`]），不用再手动设置。
 //!
 //! 本机通道：
 //!   - Linux：unix socket，默认权限 0600（只有运行 rfs-mounter 的用户能用）。
@@ -41,101 +44,347 @@ impl ExecServer {
 
 /// 只在服务器上运行的命令的追加清单（`RFS_SERVER_ONLY=a,b`），在默认清单之外。
 pub fn server_only_extra() -> Vec<String> {
-    std::env::var("RFS_SERVER_ONLY")
+    env_list("RFS_SERVER_ONLY")
+}
+
+fn env_list(var: &str) -> Vec<String> {
+    std::env::var(var)
         .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
         .unwrap_or_default()
 }
 
-/// macOS：SIP 会让系统自带的 shell（/bin/zsh、/bin/bash）丢掉 DYLD_INSERT_LIBRARIES，钩子管不到它们启动的命令，
-/// 所以和 Windows 一样，按本地的命令清单给每个命令生成一个同名的符号链接（指向 rfs-run），放在 `rfs-run setup` 建好并加进 PATH 的目录里
-/// （`RFS_SHIM_DIR` 可改，默认 `~/.rfs/bin`）。位于系统目录（/bin、/usr/bin、/sbin、/usr/sbin）里的命令默认不生成，
-/// 免得盖掉系统命令；确实想让某个系统命令也走本地，设置 `RFS_SHIM_FORCE=git,python3`。`RFS_NO_PROXIES=1` 完全关掉。
-/// Linux 上不需要：LD_PRELOAD 钩子直接拦截“启动程序”，不用任何代理。
-#[cfg(target_os = "macos")]
+/// 环境变量是不是“打开”（设置了，并且不是 0 / false / no / off / 空）。
+fn env_on(var: &str) -> bool {
+    match std::env::var(var) {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"),
+        Err(_) => false,
+    }
+}
+
+/// 严格模式（`RFS_EXEC_STRICT=1`）：当前目录在挂载里、命令也该在本地执行，但本地端没连上 / 没开启命令执行时，
+/// 直接报错，而不是悄悄在服务器上运行。shell、包装器这类“只在服务器上运行”的命令不受影响（否则 `bash -c` 都跑不了）。
+pub fn strict() -> bool {
+    env_on("RFS_EXEC_STRICT")
+}
+
+// ------------------------------------------------------------------ 自动设置
+
+/// 自动设置只做一次（同一个 rfs-mounter 进程里）；完成后才能生成代理（代理目录和 rfs-run 都是 setup 建的）。
+static SETUP: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+/// 和 rfs-mounter 放在一起的 rfs-run（三个程序在同一个包、同一个目录里）。
+fn sibling_rfs_run() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let p = exe.parent()?.join(if cfg!(windows) { "rfs-run.exe" } else { "rfs-run" });
+    p.is_file().then_some(p)
+}
+
+/// 第一个开启了命令执行的本地端连上来时调用：自动运行一次 `rfs-run setup --auto`
+/// （Linux 编译并启用钩子；三个平台都会建好代理目录、写好 PATH / shell 集成脚本）。
+/// setup 可以重复运行，`--auto` 在内容没变时什么都不做。`RFS_AUTO_SETUP=0` 关掉，改为手动运行 `rfs-run setup`。
+/// `mount_root`：Linux / macOS 的挂载根目录（钩子要拦截的目录）；Windows 为 None。
+pub async fn ensure_setup(mount_root: Option<PathBuf>) {
+    SETUP
+        .get_or_init(|| async move {
+            run_auto_setup(mount_root.clone()).await;
+            #[cfg(target_os = "linux")]
+            if let Some(root) = mount_root {
+                hook_watch::start(root);
+            }
+        })
+        .await;
+}
+
+async fn run_auto_setup(mount_root: Option<PathBuf>) {
+    if std::env::var("RFS_AUTO_SETUP").map(|v| matches!(v.trim(), "0" | "false" | "no" | "off")).unwrap_or(false) {
+        info!("RFS_AUTO_SETUP=0：不自动设置；需要时请手动运行 rfs-run setup");
+        return;
+    }
+    let Some(bin) = sibling_rfs_run() else {
+        warn!(
+            "没有在 rfs-mounter 旁边找到 rfs-run，没法自动设置“在本地执行命令”；请把 rfs-run 和 rfs-mounter 放在同一个目录，或手动运行 rfs-run setup"
+        );
+        return;
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("setup").arg("--auto");
+    if let Some(r) = &mount_root {
+        cmd.arg("--mount-root").arg(r);
+    }
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    info!("自动设置“在本地执行命令”：{} setup --auto", bin.display());
+    // 编译钩子可能要几秒；给足时间，但不能让它永远挂着
+    match tokio::time::timeout(Duration::from_secs(180), cmd.output()).await {
+        Ok(Ok(out)) => {
+            for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
+                if !line.trim().is_empty() {
+                    info!("rfs-run setup: {line}");
+                }
+            }
+            if !out.status.success() {
+                warn!("自动设置没有完成（rfs-run setup 退出码 {:?}），见上面的输出；可以手动运行 rfs-run setup 重试", out.status.code());
+            }
+        }
+        Ok(Err(e)) => warn!("无法运行 {}：{e}", bin.display()),
+        Err(_) => warn!("rfs-run setup 超过 180 秒没有结束，已放弃；可以手动运行 rfs-run setup 重试"),
+    }
+}
+
+/// Linux：找出“工作目录在挂载里、却没有加载钩子”的进程（典型的是 rfs-run setup 之前就启动的 Claude Code、终端），
+/// 在日志里点名提醒重启它们——否则它们启动的命令会悄悄在服务器上运行。只看同一用户的进程；
+/// 静态链接的程序（没有动态加载器，本来就加载不了钩子）不算。每个进程只提醒一次。`RFS_HOOK_WATCH=0` 关闭。
+#[cfg(target_os = "linux")]
+mod hook_watch {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+
+    pub fn start(root: PathBuf) {
+        if std::env::var("RFS_HOOK_WATCH").map(|v| v.trim() == "0").unwrap_or(false) {
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut told: HashSet<u32> = HashSet::new();
+            loop {
+                let found = scan(Path::new("/proc"), &root, unsafe { libc::geteuid() }, std::process::id());
+                // 进程退出后 pid 可能被复用：只记着还活着的
+                told.retain(|p| Path::new(&format!("/proc/{p}")).exists());
+                for p in found.into_iter().filter(|p| !p.hooked) {
+                    if !told.insert(p.pid) {
+                        continue;
+                    }
+                    warn!(
+                        "进程 {}（pid {}）在 {} 里工作，但没有加载 rfs 钩子：它启动的命令都会在服务器上运行，而不是你的电脑上。\
+                         它多半是在 rfs-run setup 之前启动的——请新开一个终端（或 `. ~/.profile`）后重新启动它（Claude Code / VS Code 服务端同理）",
+                        p.comm,
+                        p.pid,
+                        p.cwd.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+    }
+
+    #[derive(Debug)]
+    pub struct Proc {
+        pub pid: u32,
+        pub comm: String,
+        pub cwd: PathBuf,
+        pub hooked: bool,
+    }
+
+    /// 扫描 `proc`（测试时可以换成假的目录），返回工作目录在 `root/<名字>/...` 里、属于 `uid` 的动态链接进程。
+    pub fn scan(proc: &Path, root: &Path, uid: u32, me: u32) -> Vec<Proc> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(proc) else { return out };
+        for e in rd.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if pid == me {
+                continue;
+            }
+            let dir = e.path();
+            match std::fs::metadata(&dir) {
+                Ok(m) if m.uid() == uid => {}
+                _ => continue,
+            }
+            let Ok(cwd) = std::fs::read_link(dir.join("cwd")) else { continue };
+            match cwd.strip_prefix(root) {
+                Ok(rest) if rest.components().next().is_some() => {}
+                _ => continue,
+            }
+            let Ok(maps) = std::fs::read_to_string(dir.join("maps")) else { continue };
+            // 没有动态加载器（ld-linux*.so、ld-musl*.so）= 静态链接，本来就加载不了钩子
+            let dynamic = maps.lines().any(|l| {
+                l.rsplit('/').next().map(|f| f.starts_with("ld-linux") || f.starts_with("ld-musl") || f.starts_with("ld.so")).unwrap_or(false)
+            });
+            if !dynamic {
+                continue;
+            }
+            let hooked = maps.contains("librfs_hook");
+            let comm = std::fs::read_to_string(dir.join("comm")).map(|s| s.trim().to_string()).unwrap_or_default();
+            out.push(Proc { pid, comm, cwd, hooked });
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------ 自动生成的代理（macOS / Windows）
+
+/// 代理目录：`RFS_SHIM_DIR`，默认 `~/.rfs/bin`（Windows 是 `%USERPROFILE%\.rfs\bin`）。和 `rfs-run setup` 的默认目录一致。
+#[cfg(any(target_os = "macos", windows))]
+fn shim_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("RFS_SHIM_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    // root 运行时 rfs-run setup 用 /usr/local/bin（macOS）
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        return Some(PathBuf::from("/usr/local/bin"));
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(PathBuf::from(home).join(".rfs").join("bin"))
+}
+
+/// 自动生成的代理记在这个清单里：只有清单里的才会被自动删掉，你用 `rfs-run setup --proxies/--add` 建的、
+/// 或者目录里别的文件，一律不动。
+#[cfg(any(target_os = "macos", windows))]
+const SHIM_MANIFEST: &str = ".rfs-auto-shims";
+
+/// 同一时间只做一次同步（连接和清单更新可能同时触发）。
+#[cfg(any(target_os = "macos", windows))]
+static SHIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 按本地的命令清单同步代理：该有的补上，清单里有、但本地已经没有（或不再允许）的删掉。
+/// 做不到时（目录或 rfs-run 不在）只警告，不影响文件挂载。
+#[cfg(any(target_os = "macos", windows))]
 pub fn sync_shims(allow: Vec<String>, deny: Vec<String>, cmds: Vec<String>) {
-    if std::env::var_os("RFS_NO_PROXIES").is_some() {
+    if env_on("RFS_NO_PROXIES") {
         return;
     }
     tokio::task::spawn_blocking(move || {
-        let dir = match std::env::var_os("RFS_SHIM_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => match std::env::var_os("HOME") {
-                Some(h) => PathBuf::from(h).join(".rfs").join("bin"),
-                None => return,
-            },
-        };
-        if !dir.join("rfs-run").is_file() {
-            warn!("没有找到 {}：请先在这台 Mac 上运行 rfs-run setup", dir.join("rfs-run").display());
-            return;
-        }
-        let extra = server_only_extra();
-        let force: Vec<String> = std::env::var("RFS_SHIM_FORCE")
-            .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
-            .unwrap_or_default();
-        let sys_dirs = ["/bin", "/usr/bin", "/sbin", "/usr/sbin"];
-        let mut made = 0;
-        for c in &cmds {
-            if !exec_routes_local(&allow, &deny, &extra, c) {
-                continue;
-            }
-            let link = dir.join(c);
-            if std::fs::symlink_metadata(&link).is_ok() {
-                continue;
-            }
-            if !force.iter().any(|f| f == c) && sys_dirs.iter().any(|d| Path::new(d).join(c).exists()) {
-                continue;
-            }
-            if std::os::unix::fs::symlink("rfs-run", &link).is_ok() {
-                made += 1;
-            }
-        }
-        if made > 0 {
-            info!("为本地的 {made} 个命令生成了代理（{}）", dir.display());
-        }
-    });
-}
-
-/// Windows 服务器没有办法在“启动进程”这一步拦截，所以按本地的命令清单给每个命令生成一个同名代理（rfs-run.exe 的硬链接），
-/// 放在 `rfs-run.exe setup` 建好并加进 PATH 的目录里（`RFS_SHIM_DIR` 可改，默认 `%USERPROFILE%\.rfs\bin`）。
-/// Windows 自带的命令（System32 里已经有的）不生成，免得盖掉系统命令。
-#[cfg(windows)]
-pub fn sync_shims(allow: Vec<String>, deny: Vec<String>, cmds: Vec<String>) {
-    tokio::task::spawn_blocking(move || {
-        let dir = match std::env::var_os("RFS_SHIM_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => match std::env::var_os("USERPROFILE") {
-                Some(h) => PathBuf::from(h).join(".rfs").join("bin"),
-                None => return,
-            },
-        };
-        let me = dir.join("rfs-run.exe");
+        let _g = SHIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = shim_dir() else { return };
+        let me = dir.join(if cfg!(windows) { "rfs-run.exe" } else { "rfs-run" });
         if !me.is_file() {
             warn!(
-                "没有找到 {}：请先在这台服务器上运行 rfs-run.exe setup，否则本地命令的代理不会自动生成",
+                "没有找到 {}：本地命令的代理没有生成。自动设置失败了（见上面的日志），或者设置了 RFS_AUTO_SETUP=0；请运行 rfs-run setup",
                 me.display()
             );
             return;
         }
         let extra = server_only_extra();
-        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let sys_dirs = [root.join("System32"), root.clone()];
-        let mut made = 0;
-        for c in &cmds {
-            if !exec_routes_local(&allow, &deny, &extra, c) {
-                continue;
-            }
-            let link = dir.join(format!("{c}.exe"));
-            if link.exists() || sys_dirs.iter().any(|d| d.join(format!("{c}.exe")).exists()) {
-                continue;
-            }
-            if std::fs::hard_link(&me, &link).is_ok() || std::fs::copy(&me, &link).is_ok() {
-                made += 1;
-            }
-        }
-        if made > 0 {
-            info!("为本地的 {made} 个命令生成了代理（{}）", dir.display());
+        let force = env_list("RFS_SHIM_FORCE");
+        let wanted: Vec<String> = cmds
+            .iter()
+            .filter(|c| exec_routes_local(&allow, &deny, &extra, c))
+            .filter(|c| force.iter().any(|f| f == *c) || !shadows_system(c))
+            .cloned()
+            .collect();
+        let old = read_manifest(&dir);
+        let (made, removed, kept) = sync_dir(&dir, &me, &wanted, &old);
+        write_manifest(&dir, &kept);
+        if made > 0 || removed > 0 {
+            info!("本地命令的代理：新增 {made} 个，删除 {removed} 个，共 {} 个（{}）", kept.len(), dir.display());
         }
     });
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn read_manifest(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(SHIM_MANIFEST))
+        .map(|s| s.lines().map(str::trim).filter(|l| rfs_proto::check_exec_cmd(l).is_ok()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn write_manifest(dir: &Path, names: &[String]) {
+    let mut s = names.join("\n");
+    s.push('\n');
+    let _ = std::fs::write(dir.join(SHIM_MANIFEST), s);
+}
+
+/// 盖住系统自带的命令（macOS 的 /bin、/usr/bin……，Windows 的 System32）的代理默认不生成。
+#[cfg(target_os = "macos")]
+fn shadows_system(c: &str) -> bool {
+    ["/bin", "/usr/bin", "/sbin", "/usr/sbin"].iter().any(|d| Path::new(d).join(c).exists())
+}
+
+#[cfg(windows)]
+fn shadows_system(c: &str) -> bool {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    [root.join("System32"), root].iter().any(|d| d.join(format!("{c}.exe")).exists())
+}
+
+#[cfg(unix)]
+fn shim_path(dir: &Path, c: &str) -> PathBuf {
+    dir.join(c)
+}
+
+#[cfg(windows)]
+fn shim_path(dir: &Path, c: &str) -> PathBuf {
+    dir.join(format!("{c}.exe"))
+}
+
+/// 这个文件是不是我们生成的、而且是最新的代理。
+#[cfg(unix)]
+fn shim_state(p: &Path, _me: &Path) -> Option<bool> {
+    // 符号链接指向同目录的 rfs-run：永远是最新的
+    std::fs::read_link(p).ok().map(|t| t == Path::new("rfs-run"))
+}
+
+/// Windows：代理是 rfs-run.exe 的硬链接（或副本）。rfs-run.exe 升级后旧代理还是旧内容，要换掉。
+/// 返回 None = 文件不存在；Some(true) = 最新；Some(false) = 旧的（或别的文件，由调用方按清单判断）。
+#[cfg(windows)]
+fn shim_state(p: &Path, me: &Path) -> Option<bool> {
+    let a = std::fs::metadata(p).ok()?;
+    let b = std::fs::metadata(me).ok()?;
+    Some(a.len() == b.len() && a.modified().ok() == b.modified().ok())
+}
+
+#[cfg(unix)]
+fn make_shim(p: &Path, _me: &Path) -> bool {
+    std::os::unix::fs::symlink("rfs-run", p).is_ok()
+}
+
+#[cfg(windows)]
+fn make_shim(p: &Path, me: &Path) -> bool {
+    // 硬链接几乎不占空间；不支持时才复制
+    std::fs::hard_link(me, p).is_ok() || std::fs::copy(me, p).is_ok()
+}
+
+/// 返回 (新增数, 删除数, 现在清单里的名字)。
+#[cfg(any(unix, windows))]
+fn sync_dir(dir: &Path, me: &Path, wanted: &[String], old: &[String]) -> (usize, usize, Vec<String>) {
+    let (mut made, mut removed) = (0, 0);
+    let mut kept: Vec<String> = Vec::new();
+    // 1. 不再需要的：只删清单里记着的（我们自己生成的）
+    for c in old {
+        if wanted.contains(c) {
+            continue;
+        }
+        let p = shim_path(dir, c);
+        match shim_state(&p, me) {
+            None => {}                                  // 已经没了
+            Some(false) if cfg!(unix) => {}             // macOS：已经不是指向 rfs-run 的链接（被你换掉了），不动它
+            Some(_) => {
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                } else {
+                    kept.push(c.clone()); // 删不掉（Windows 上正在运行）：下次再试
+                }
+            }
+        }
+    }
+    // 2. 需要的：没有就生成；是我们以前生成的旧代理就换新的；别的同名文件不动
+    for c in wanted {
+        let p = shim_path(dir, c);
+        match shim_state(&p, me) {
+            None => {
+                if make_shim(&p, me) {
+                    made += 1;
+                    kept.push(c.clone());
+                }
+            }
+            Some(true) => {
+                if old.contains(c) {
+                    kept.push(c.clone());
+                }
+            }
+            Some(false) if old.contains(c) => {
+                if std::fs::remove_file(&p).is_ok() && make_shim(&p, me) {
+                    kept.push(c.clone());
+                } else if p.exists() {
+                    kept.push(c.clone()); // 正在运行，下次再换
+                }
+            }
+            Some(false) => {} // 不是我们的文件
+        }
+    }
+    kept.sort();
+    kept.dedup();
+    (made, removed, kept)
 }
 
 /// 命令转发作用在哪里。
@@ -310,50 +559,60 @@ fn locate(root: &Path, cwd: &str) -> Option<(String, String)> {
     Some((name, rel))
 }
 
-async fn plan(hub: &Hub, target: &Target, req: &ShimRequest) -> Plan {
+/// 严格模式下“本该在本地执行、但本地端不可用”时的处理：shell、包装器等只在服务器上运行的命令照常退回服务器，其余报错。
+fn unavailable(arg0: &str, why: String, strict: bool) -> Plan {
+    if strict && !rfs_proto::is_server_only(arg0, &server_only_extra()) {
+        Plan::Fail(format!("{why}，命令没有执行（RFS_EXEC_STRICT=1：挂载目录里的命令不会退回服务器运行）"))
+    } else {
+        Plan::Fallback(why)
+    }
+}
+
+async fn plan(hub: &Hub, target: &Target, req: &ShimRequest, strict: bool) -> Plan {
     let Some(first) = req.argv.first() else {
         return Plan::Fallback("空命令".into());
     };
-    let (slot, rel, server_prefix, server_win, mount_dir) = match target {
+    let (slot, rel, server_prefix, server_win, inside_mount) = match target {
         Target::Root(root) => {
             let Some((name, rel)) = locate(root, &req.cwd) else {
                 return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
             };
             let Some(slot) = hub.existing(&name).await else {
-                return Plan::Fallback(format!("{name} 还没有本地端连上来"));
+                return unavailable(first, format!("{name} 还没有本地端连上来"), strict);
             };
             let dir = root.join(&name);
-            (slot, rel, dir.to_string_lossy().into_owned(), false, Some(dir))
+            let inside = first.contains('/') && Path::new(first).starts_with(&dir);
+            (slot, rel, dir.to_string_lossy().into_owned(), false, inside)
         }
         Target::Mount(mp) => {
             let Some(rel) = locate_windows(mp, &req.cwd) else {
                 return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
             };
             let Some(slot) = hub.fixed_slot() else {
-                return Plan::Fallback("没有可用的挂载".into());
+                return unavailable(first, "还没有本地端连上来".into(), strict);
             };
-            (slot, rel, mp.trim_end_matches(['/', '\\']).to_string(), true, None)
+            // rfs-run.exe 对带路径的程序发来的是绝对路径（X:\tools\app.exe）
+            let inside = first.contains(['/', '\\']) && locate_windows(mp, first).is_some();
+            (slot, rel, mp.trim_end_matches(['/', '\\']).to_string(), true, inside)
         }
     };
 
     // rfs-run 对带路径的命令发来的是服务器上的绝对路径。
-    //   - 在挂载目录里（./gradlew、target/debug/app）：原样交给本地端，它会换成本地路径；
+    //   - 在挂载目录里（./gradlew、target/debug/app、.\app.exe）：原样交给本地端，它会换成本地路径；
     //   - 在挂载目录之外（/usr/bin/python3）：服务器上的路径在本地没有意义，改成按名字在本地找。
     let mut argv = req.argv.clone();
-    let has_sep = first.contains(['/', '\\']);
-    let inside_mount = has_sep
-        && match &mount_dir {
-            Some(d) => Path::new(first).starts_with(d),
-            None => false,
-        };
-    if has_sep && !inside_mount {
+    if first.contains(['/', '\\']) && !inside_mount {
         argv[0] = first.rsplit(['/', '\\']).next().unwrap_or(first).to_string();
     }
 
     let allow = slot.net.exec_allow();
+    if allow.is_empty() {
+        return unavailable(&argv[0], "本地端没有开启命令执行（rfs-provider 要加 --exec）".into(), strict);
+    }
     let deny = slot.net.exec_deny();
     if !exec_routes_local(&allow, &deny, &server_only_extra(), &argv[0]) {
-        return Plan::Fallback("本地端没有开启命令执行，或这个命令不允许在本地执行".into());
+        // 你的 --exec-deny / 明确的白名单 / 只在服务器上运行的清单：这是有意的安排，严格模式也照常退回服务器
+        return Plan::Fallback("这个命令按设置留在服务器上运行".into());
     }
     // 按名字找的命令：本地要真的有它。没有（比如只装在服务器上的程序）就留在服务器上运行
     if !inside_mount && slot.net.has_local_cmd(&exec_cmd_name(&argv[0])) == Some(false) {
@@ -385,7 +644,7 @@ where
         return Ok(());
     }
 
-    match plan(&hub, &target, &req).await {
+    match plan(&hub, &target, &req, strict()).await {
         Plan::Fallback(why) => {
             write_frame(&mut sw, &ExecOut::Fallback(why)).await?;
             Ok(())
@@ -474,6 +733,77 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_processes_without_the_hook() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("rfs-hookwatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proc = base.join("proc");
+        let root = base.join("mnt");
+        std::fs::create_dir_all(root.join("alice/src")).unwrap();
+        let mk = |pid: u32, cwd: &Path, maps: &str, comm: &str| {
+            let d = proc.join(pid.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            symlink(cwd, d.join("cwd")).unwrap();
+            std::fs::write(d.join("maps"), maps).unwrap();
+            std::fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
+        };
+        let dynamic = "7f00 r-xp 0 08:01 1 /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\n";
+        let hooked = format!("{dynamic}7f01 r-xp 0 08:01 2 /home/u/.rfs/lib/librfs_hook.so\n");
+        mk(10, &root.join("alice/src"), dynamic, "claude"); // 没钩子：要提醒
+        mk(11, &root.join("alice"), &hooked, "bash"); // 有钩子
+        mk(12, &root.join("alice"), "7f00 r-xp 0 08:01 1 /usr/bin/gopls\n", "gopls"); // 静态链接：不算
+        mk(13, &base, dynamic, "vim"); // 不在挂载里
+        mk(14, &root, dynamic, "ls"); // 挂载根目录本身不算
+        mk(15, &root.join("alice"), dynamic, "self"); // 自己
+        std::fs::create_dir_all(proc.join("self")).unwrap(); // 不是数字
+        let uid = unsafe { libc::geteuid() };
+        let mut got = hook_watch::scan(&proc, &root, uid, 15);
+        got.sort_by_key(|p| p.pid);
+        let v: Vec<(u32, &str, bool)> = got.iter().map(|p| (p.pid, p.comm.as_str(), p.hooked)).collect();
+        assert_eq!(v, vec![(10, "claude", false), (11, "bash", true)]);
+        // 别的用户的进程不看
+        assert!(hook_watch::scan(&proc, &root, uid + 1, 0).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 代理的同步（macOS 的做法，Linux 上同样能跑）：只增删清单里记着的，别的文件不动。
+    #[cfg(unix)]
+    #[test]
+    fn shim_sync_adds_and_removes_only_its_own() {
+        let dir = std::env::temp_dir().join(format!("rfs-shims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = dir.join("rfs-run");
+        std::fs::write(&me, "x").unwrap();
+        std::fs::write(dir.join("mine"), "user file").unwrap(); // 你自己放的同名文件
+        std::os::unix::fs::symlink("rfs-run", dir.join("manual")).unwrap(); // setup --add 建的
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let (made, removed, kept) = sync_dir(&dir, &me, &w(&["cargo", "zig", "mine", "manual"]), &[]);
+        assert_eq!((made, removed), (2, 0));
+        assert_eq!(kept, w(&["cargo", "zig"]));
+        assert_eq!(std::fs::read_link(dir.join("zig")).unwrap(), Path::new("rfs-run"));
+        assert_eq!(std::fs::read_to_string(dir.join("mine")).unwrap(), "user file");
+
+        // zig 卸载了、manual 不再需要：只删 zig（manual 不是自动生成的）
+        let (made, removed, kept) = sync_dir(&dir, &me, &w(&["cargo"]), &kept);
+        assert_eq!((made, removed), (0, 1));
+        assert_eq!(kept, w(&["cargo"]));
+        assert!(std::fs::symlink_metadata(dir.join("zig")).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("manual")).is_ok());
+
+        // 清单里的名字被你换成了别的文件：不删它，也不再管它
+        std::fs::remove_file(dir.join("cargo")).unwrap();
+        std::fs::write(dir.join("cargo"), "real").unwrap();
+        let (_, removed, kept) = sync_dir(&dir, &me, &[], &kept);
+        assert_eq!(removed, 0);
+        assert!(kept.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("cargo")).unwrap(), "real");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn locates_mount_and_relative_dir() {

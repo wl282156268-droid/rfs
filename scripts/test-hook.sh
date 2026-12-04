@@ -121,6 +121,30 @@ echo "$out" | grep -q 'HOOKED: \[--nf\] \[zz-not-installed-anywhere\] \[a\] \[b\
 out=$(bash -c ". $T/rcblock.sh; bash -c 'zz-not-installed-anywhere x'" 2>&1)
 echo "$out" | grep -q 'HOOKED: \[--nf\] \[zz-not-installed-anywhere\] \[x\]' && ok "非交互的子 bash 通过 BASH_ENV 也有 command_not_found 处理" || bad "BASH_ENV 没生效：$out"
 
+# 交互式 shell 启动之后才由配置设置 LD_PRELOAD：shell 自己没有加载钩子，要用同样的参数重新启动自己一次（只限 Linux 的 /proc）
+cd "$T"
+if [ -r /proc/self/maps ]; then
+  check='m=$(</proc/$$/maps); [[ $m == *librfs_hook* ]] && echo HOOKED-SHELL || echo PLAIN-SHELL; echo "args=[$1][$2] n=$RFS_SHELL_REEXEC"'
+  out=$(env -u LD_PRELOAD -u RFS_SHELL_REEXEC bash --rcfile "$T/rcblock.sh" -i -c "$check" _ "a b" "" 2>/dev/null)
+  [ "$out" = $'HOOKED-SHELL\nargs=[a b][] n=1' ] && ok "交互式 bash 重新启动自己一次后加载了钩子，参数原样保留" || bad "交互式 bash 没有加载钩子：$out"
+  if command -v zsh >/dev/null; then
+    mkdir -p "$T/zdot"; cp "$T/rcblock.sh" "$T/zdot/.zshrc"
+    out=$(env -u LD_PRELOAD -u RFS_SHELL_REEXEC ZDOTDIR="$T/zdot" zsh -i -c "$check" _ "a b" "" 2>/dev/null)
+    [ "$out" = $'HOOKED-SHELL\nargs=[a b][] n=1' ] && ok "交互式 zsh 重新启动自己一次后加载了钩子，参数原样保留" || bad "交互式 zsh 没有加载钩子：$out"
+  fi
+  out=$(env -u LD_PRELOAD bash -c ". $T/rcblock.sh; $check" 2>/dev/null)
+  echo "$out" | grep -q PLAIN-SHELL && ok "非交互的 bash 不会重新启动自己" || bad "非交互的 bash 被重新启动了：$out"
+  # 加载了钩子的交互式 shell 在挂载目录里：每个提示符同步历史用到的 wc / tail / sed 不能被拦截
+  printf '1700000000000\tL\t/m/a\tcargo build\n' > "$T/hsync"
+  out=$(printf 'cd %s\nprintf "1700000001000\\tL\\t/m/a\\tnpm test\\n" >> %s\ntrue\necho END\n' "$T/mnt/alice" "$T/hsync" \
+        | env -u LD_PRELOAD -u RFS_SHELL_REEXEC RFS_HISTORY_FILE="$T/hsync" HISTFILE="$T/hist3" bash --rcfile "$T/rcblock.sh" -i 2>&1)
+  if echo "$out" | grep -q 'HOOKED: \[p\] \[\(wc\|tail\|sed\)\]'; then bad "历史同步用的命令被钩子拦截了：$(echo "$out" | grep HOOKED | head -2)"
+  elif echo "$out" | grep -q END; then ok "加载了钩子的交互式 shell 在挂载目录里，历史同步不会被拦截"
+  else bad "交互式 shell 没有跑完：$out"; fi
+else
+  echo "  SKIP: 没有 /proc，跳过交互式 shell 重新加载钩子的测试"
+fi
+
 echo "===== 命令历史：↑ 能找回 rfs-run 记下的命令 ====="
 HF="$T/history"
 printf '1700000000000\tL\t/m/a\tcargo build --release\n1700000001000\tS\t/m/a\tls -la\n' > "$HF"

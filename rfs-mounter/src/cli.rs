@@ -46,7 +46,7 @@ pub fn parse_args(args: Vec<String>, default_root: &str) -> Result<MounterArgs> 
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        let mut value = |long: &str, a: &str, it: &mut std::vec::IntoIter<String>| -> Result<Option<String>> {
+        let value = |long: &str, a: &str, it: &mut std::vec::IntoIter<String>| -> Result<Option<String>> {
             if a == long {
                 return it.next().map(Some).ok_or_else(|| anyhow!("{long} 后面需要一个值\n{USAGE}"));
             }
@@ -136,7 +136,7 @@ fn guess_local_ip() -> Option<IpAddr> {
 
 /// 连接地址里该写什么主机：返回 (主机, 提醒)。
 /// 优先级：`--public-host` / `RFS_PUBLIC_HOST` > 监听地址（如果不是 0.0.0.0）> 检测到的本机公网地址；
-/// 检测到的是内网地址或什么都检测不到时，主机写成占位符，并给出提醒。
+/// 检测到的是内网地址时照用（同一内网、Tailscale 里能直接连），并提醒从外网连接要换地址；什么都检测不到时写成占位符。
 pub fn host_for_url(args: &MounterArgs, env_host: Option<&str>, guessed: Option<IpAddr>) -> (String, Option<String>) {
     if let Some(h) = args.public_host.as_deref().or(env_host).map(str::trim).filter(|h| !h.is_empty()) {
         return (h.to_string(), None);
@@ -149,8 +149,8 @@ pub fn host_for_url(args: &MounterArgs, env_host: Option<&str>, guessed: Option<
         Some(ip) => (
             ip.to_string(),
             Some(format!(
-                "这台服务器的本机地址是 {ip}（内网地址）。请把 <服务器地址> 换成它的公网 IP 或域名；\
-                 下次可以用 --public-host 或环境变量 RFS_PUBLIC_HOST 直接写进去。"
+                "上面的 {ip} 是内网地址：只有同一内网（或 Tailscale 等虚拟网）里的电脑能直接用它连上来；\
+                 从别处连接请把它换成这台服务器的公网 IP 或域名，下次可以用 --public-host 或环境变量 RFS_PUBLIC_HOST 直接写进去。"
             )),
         ),
         None => (
@@ -169,7 +169,7 @@ pub fn banner(args: &MounterArgs, fingerprint_hex: &str, env_host: Option<&str>)
     s.push_str(&format!("{line}\n"));
     s.push_str("rfs-mounter 已启动。在【你的电脑】上，进入要共享的项目目录，运行：\n\n");
     s.push_str(&format!("    rfs-provider {url}\n\n"));
-    s.push_str("想让服务器上的命令也在你的电脑上执行，再加一个  --exec  （见 README）。\n");
+    s.push_str("想让服务器上的命令也在你的电脑上执行，再加一个  --exec  ：服务器这边会在它连上时自动设置好（见 README）。\n");
     if let Some(w) = warn {
         s.push_str(&format!("注意：{w}\n"));
     }
@@ -243,9 +243,9 @@ mod tests {
         assert_eq!(host_for_url(&b, None, None).0, "203.0.113.9");
         // 检测到公网地址：直接用
         assert_eq!(host_for_url(&base, None, Some("203.0.113.5".parse().unwrap())), ("203.0.113.5".to_string(), None));
-        // 检测到内网地址 / 什么都检测不到：占位符 + 提醒
+        // 检测到内网地址：照用，但提醒；什么都检测不到：占位符 + 提醒
         let (h, w) = host_for_url(&base, None, Some("172.16.3.4".parse().unwrap()));
-        assert_eq!(h, "<服务器地址>");
+        assert_eq!(h, "172.16.3.4");
         assert!(w.unwrap().contains("172.16.3.4"));
         let (h, w) = host_for_url(&base, None, None);
         assert!(h.starts_with('<') && w.is_some());

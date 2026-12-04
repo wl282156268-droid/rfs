@@ -18,7 +18,7 @@ use rfs_proto::{ExecIn, ExecSignal};
 use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
@@ -69,7 +69,9 @@ rfs-run —— 把服务器上的命令交给你的电脑执行
              --add 追加、--only 只要指定的。
         目录默认：root 用 /usr/local/bin，普通用户用 ~/.rfs/bin。环境变量写进 ~/.profile、~/.bashrc、~/.zshrc
         里已有的那些（--no-rc 不修改），新开终端后生效。
-  rfs-run remove [--dir 目录]     撤销 setup（命令历史会保留）
+        rfs-mounter 在第一个开启了命令执行（--exec）的本地端连上来时会自动运行 `rfs-run setup --auto`，通常不用手动运行；
+        --auto 在内容没变时什么都不做。
+  rfs-run remove [--dir 目录]     撤销 setup（命令历史会保留；之后 rfs-mounter 也不再自动设置）
   rfs-run doctor                  检查当前环境：socket、钩子、PATH、当前目录是否在挂载里
   rfs-run history [条数]          列出最近运行过的命令（默认 30 条）
   rfs-run again [序号]            重新运行历史里的一条（不给序号 = 最后一条；-2 = 倒数第二条）
@@ -166,29 +168,13 @@ fn explicit(cmd: &OsString, args: Vec<OsString>) -> i32 {
     }
 }
 
-/// 把路径变成绝对路径并去掉 `.` 和 `..`（只做字符串层面的处理，不解析符号链接）。
-fn abs_lexical(cwd: &Path, file: &str) -> String {
-    let p = if file.starts_with('/') { PathBuf::from(file) } else { cwd.join(file) };
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out.to_string_lossy().into_owned()
-}
-
 /// 启动一条命令：能在本地执行就在本地，否则（或者不该在本地）原样在服务器上运行。
 /// `search`：`file` 是命令名，需要按 PATH 查找；否则 `file` 是路径（相对当前目录）。
 fn launch(search: bool, file: &str, argv0: &OsString, args: Vec<OsString>) -> i32 {
     // 发给 rfs-mounter 的“命令”：裸命令名原样发，路径发绝对路径（它会判断是不是在挂载目录里）
     let remote_argv0 = if file.contains('/') {
         match std::env::current_dir() {
-            Ok(cwd) => abs_lexical(&cwd, file),
+            Ok(cwd) => common::abs_lexical(&cwd, file),
             Err(_) => file.to_string(),
         }
     } else {
@@ -562,7 +548,7 @@ fn rc_block(dir: &Path, path_needed: bool, hook: Option<(&Path, &Path)>) -> Stri
 }
 
 fn rfs_home() -> Result<PathBuf> {
-    Ok(home()?.join(".rfs"))
+    common::rfs_home()
 }
 
 fn write_init_files() -> Result<()> {
@@ -573,8 +559,49 @@ fn write_init_files() -> Result<()> {
     Ok(())
 }
 
+/// 这次设置的内容摘要（见 `common::stamp_matches`）。
+fn setup_stamp(a: &SetupArgs, root: Option<&Path>) -> String {
+    let root = root.map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = a.dir.to_string_lossy().into_owned();
+    let cmds = a.cmds.join(",");
+    common::digest(&[
+        common::self_identity().as_bytes(),
+        dir.as_bytes(),
+        root.as_bytes(),
+        cmds.as_bytes(),
+        &[a.hook as u8, a.rc as u8],
+        HOOK_C.as_bytes(),
+        INIT_BASH.as_bytes(),
+        INIT_ZSH.as_bytes(),
+    ])
+}
+
 fn setup(args: &[OsString]) -> Result<()> {
     let a = parse_setup(args)?;
+    let root = a.mount_root.clone().or_else(discover_mount_root);
+    let stamp = setup_stamp(&a, root.as_deref());
+    if a.auto {
+        if common::opted_out() {
+            println!("你运行过 rfs-run remove，所以不自动设置（手动运行 rfs-run setup 可以恢复）。");
+            return Ok(());
+        }
+        let hook_ok = !a.hook || hook_lib_path().map(|l| l.is_file()).unwrap_or(false);
+        if common::stamp_matches(&stamp) && a.dir.join("rfs-run").is_file() && hook_ok {
+            println!("服务器这边已经设置好了（{}），内容没有变化。", a.dir.display());
+            return Ok(());
+        }
+    } else {
+        common::set_opt_out(false);
+    }
+    if setup_with(&a, root)? {
+        common::write_stamp(&stamp);
+    }
+    Ok(())
+}
+
+/// 真正的设置。返回 true = 要求的都做到了（钩子编译失败时返回 false，下次自动设置会再试）。
+fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
+    let mut complete = true;
     std::fs::create_dir_all(&a.dir)?;
     let exe = std::fs::canonicalize(std::env::current_exe()?)?;
     let target = a.dir.join("rfs-run");
@@ -615,11 +642,13 @@ fn setup(args: &[OsString]) -> Result<()> {
     // 2. 钩子
     let mut hook_info: Option<(PathBuf, PathBuf)> = None;
     if a.hook {
-        let root = a.mount_root.clone().or_else(discover_mount_root);
         match root {
-            None => println!(
-                "没有启用钩子：不知道 rfs 挂载根目录。请先启动 rfs-mounter 再运行 setup，或者加 --mount-root <目录>。"
-            ),
+            None => {
+                complete = false;
+                println!(
+                    "没有启用钩子：不知道 rfs 挂载根目录。请先启动 rfs-mounter 再运行 setup，或者加 --mount-root <目录>。"
+                )
+            }
             Some(root) => {
                 let lib = hook_lib_path()?;
                 match build_hook(&lib) {
@@ -631,7 +660,10 @@ fn setup(args: &[OsString]) -> Result<()> {
                         );
                         hook_info = Some((lib, root));
                     }
-                    Err(e) => println!("没有启用钩子：{e:#}"),
+                    Err(e) => {
+                        complete = false;
+                        println!("没有启用钩子：{e:#}")
+                    }
                 }
             }
         }
@@ -653,7 +685,7 @@ fn setup(args: &[OsString]) -> Result<()> {
         println!("没有修改 shell 配置。需要自己把 {} 加进 PATH，并加载 ~/.rfs/init.bash / init.zsh（rfs-run setup 不带 --no-rc 会生成它们）。", a.dir.display());
     }
     println!("检查：运行 rfs-run doctor；看历史：rfs-run history。");
-    Ok(())
+    Ok(complete)
 }
 
 fn remove(args: &[OsString]) -> Result<()> {
@@ -685,8 +717,9 @@ fn remove(args: &[OsString]) -> Result<()> {
         let _ = std::fs::remove_file(d.join("init.zsh"));
     }
     let touched = update_rc_files(None)?;
+    common::set_opt_out(true);
     println!(
-        "已删除 {n} 个代理、钩子和 shell 集成脚本；清理了：{}（命令历史 ~/.rfs/history 保留）",
+        "已删除 {n} 个代理、钩子和 shell 集成脚本（rfs-mounter 也不会再自动设置，手动 rfs-run setup 可恢复）；清理了：{}（命令历史 ~/.rfs/history 保留）",
         if touched.is_empty() { "（没有需要清理的配置）".to_string() } else { touched.join(", ") }
     );
     Ok(())
@@ -797,7 +830,8 @@ fn doctor() -> i32 {
     if cfg!(target_os = "macos") {
         println!("  macOS：默认不用钩子，靠 rfs-mounter 按你电脑上的命令清单自动生成的代理（在 PATH 里 rfs-run 所在的目录）。");
     } else if root.is_none() || !preload.contains("librfs_hook") {
-        println!("  → 钩子没有在当前进程的环境里生效。运行过 rfs-run setup 的话，请新开终端（或 `. ~/.profile`），并在新终端里重新启动 Claude Code / VS Code 服务端。");
+        println!("  → 钩子没有在当前进程的环境里生效。rfs-mounter 在带 --exec 的本地端连上时会自动设置（也可以手动 rfs-run setup）；");
+        println!("    设置之后请新开终端（或 `. ~/.profile`），并在新终端里重新启动 Claude Code / VS Code 服务端。");
     }
     match common::history_file() {
         Some(f) => println!("  命令历史：{}（{} 条）", f.display(), rfs_proto::history_read(&f).len()),
@@ -817,7 +851,10 @@ fn doctor() -> i32 {
         };
         println!("  command -v {name}：{st}");
     }
-    println!("  能否在本地执行，还取决于你的电脑：rfs-provider 要带 --exec-allow（并设置 --pin）。");
+    if common::opted_out() {
+        println!("  自动设置：已停用（你运行过 rfs-run remove；手动 rfs-run setup 可恢复）");
+    }
+    println!("  能否在本地执行，还取决于你的电脑：rfs-provider 要带 --exec（或 --exec-allow，并设置 --pin）。");
     0
 }
 
@@ -874,11 +911,11 @@ mod tests {
     #[test]
     fn lexical_absolute_paths() {
         let cwd = Path::new("/mnt/rfs/alice/sub");
-        assert_eq!(abs_lexical(cwd, "./gradlew"), "/mnt/rfs/alice/sub/gradlew");
-        assert_eq!(abs_lexical(cwd, "../build.sh"), "/mnt/rfs/alice/build.sh");
-        assert_eq!(abs_lexical(cwd, "target/debug/app"), "/mnt/rfs/alice/sub/target/debug/app");
-        assert_eq!(abs_lexical(cwd, "/usr/bin/python3"), "/usr/bin/python3");
-        assert_eq!(abs_lexical(cwd, "/a/./b/../c"), "/a/c");
+        assert_eq!(common::abs_lexical(cwd, "./gradlew"), "/mnt/rfs/alice/sub/gradlew");
+        assert_eq!(common::abs_lexical(cwd, "../build.sh"), "/mnt/rfs/alice/build.sh");
+        assert_eq!(common::abs_lexical(cwd, "target/debug/app"), "/mnt/rfs/alice/sub/target/debug/app");
+        assert_eq!(common::abs_lexical(cwd, "/usr/bin/python3"), "/usr/bin/python3");
+        assert_eq!(common::abs_lexical(cwd, "/a/./b/../c"), "/a/c");
     }
 
     #[test]

@@ -46,11 +46,13 @@ rfs-run —— 把服务器上的命令交给你的电脑执行（Windows 服务
         同时把命令历史接进 PowerShell：按 ↑ 就能找回并重新运行 rfs-run 记下的命令。用管理员身份运行时写进系统 PATH（才能排在 C:\\Program Files 里的
         dotnet、node 之前）；否则写进用户 PATH，系统级安装的命令可能仍然排在它前面。
         --add 追加命令（例如 git），--only 只代理你指定的命令，--no-path 不修改 PATH。
-  rfs-run remove [--dir 目录]     撤销 setup
+        rfs-mounter.exe 在第一个开启了命令执行（--exec）的本地端连上来时会自动运行 `rfs-run setup --auto`，通常不用手动运行；
+        自动运行时 rfs-mounter.exe 是什么身份就写哪个 PATH：想写系统 PATH，就用管理员身份启动 rfs-mounter.exe（或手动以管理员运行一次 setup）。
+  rfs-run remove [--dir 目录]     撤销 setup（之后 rfs-mounter.exe 也不再自动设置）
   rfs-run doctor                  检查当前环境：管道、PATH、当前目录
   rfs-run history [条数]          列出最近运行过的命令（默认 30 条）
   rfs-run again [序号]            重新运行历史里的一条（不给序号 = 最后一条；-2 = 倒数第二条）
-  rfs-run [--] <命令> [参数...]    显式地让一条命令在你的电脑上执行
+  rfs-run [--] <命令> [参数...]    显式地让一条命令在你的电脑上执行（挂载盘里的程序也行：rfs-run .\\app.exe）
 
 设置之后不需要再做任何事：在 rfs 挂载盘里直接敲 cargo build、npm test 即可。
 新开的终端、重新连接的 VS Code 才会看到新的 PATH。
@@ -111,18 +113,24 @@ fn run_command(name: &str, args: Vec<OsString>) -> i32 {
     let sargs: Option<Vec<String>> = args.iter().map(|a| a.to_str().map(String::from)).collect();
     if let Some(sargs) = sargs {
         let bare_repl = sargs.is_empty() && std::io::stdin().is_terminal();
-        if !bare_repl && !name.contains(['/', '\\']) {
+        if !bare_repl {
             let cwd = std::env::current_dir()
                 .ok()
                 .and_then(|c| c.to_str().map(String::from))
                 .unwrap_or_default();
+            // 带路径的程序（`rfs-run .\app.exe`）发绝对路径：rfs-mounter 据此判断它在不在挂载盘里
+            let remote_name = if name.contains(['/', '\\']) && !cwd.is_empty() {
+                common::abs_lexical(Path::new(&cwd), name)
+            } else {
+                name.to_string()
+            };
             let mut shown = vec![name.to_string()];
             shown.extend(sargs.iter().cloned());
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(_) => return exec_real(name, &args),
             };
-            let res = rt.block_on(remote(name, sargs, &cwd, &shown));
+            let res = rt.block_on(remote(&remote_name, sargs, &cwd, &shown));
             // 不能直接丢弃运行时：它会等待还卡在读 stdin 的阻塞线程，命令明明结束了却退不出来
             rt.shutdown_background();
             match res {
@@ -423,15 +431,53 @@ fn update_ps_profiles(block: Option<&str>) -> Result<Vec<String>> {
     Ok(touched)
 }
 
+/// 这次设置的内容摘要（见 `common::stamp_matches`）。
+fn setup_stamp(a: &SetupArgs) -> String {
+    let dir = a.dir.to_string_lossy().into_owned();
+    let cmds = a.cmds.join(",");
+    common::digest(&[
+        common::self_identity().as_bytes(),
+        dir.as_bytes(),
+        cmds.as_bytes(),
+        &[a.rc as u8],
+        PS_PROFILE.as_bytes(),
+    ])
+}
+
 fn setup(args: &[OsString]) -> Result<()> {
     let a = parse_setup(args)?;
+    let stamp = setup_stamp(&a);
+    if a.auto {
+        if common::opted_out() {
+            println!("你运行过 rfs-run remove，所以不自动设置（手动运行 rfs-run setup 可以恢复）。");
+            return Ok(());
+        }
+        if common::stamp_matches(&stamp) && a.dir.join("rfs-run.exe").is_file() {
+            println!("服务器这边已经设置好了（{}），内容没有变化。", a.dir.display());
+            return Ok(());
+        }
+    } else {
+        common::set_opt_out(false);
+    }
+    setup_with(&a)?;
+    common::write_stamp(&stamp);
+    Ok(())
+}
+
+fn setup_with(a: &SetupArgs) -> Result<()> {
     std::fs::create_dir_all(&a.dir)?;
     let exe = std::fs::canonicalize(std::env::current_exe()?)?;
     let target = a.dir.join("rfs-run.exe");
     let same = std::fs::canonicalize(&target).map(|t| t == exe).unwrap_or(false);
     if !same {
         let _ = std::fs::remove_file(&target);
-        std::fs::copy(&exe, &target)?;
+        if let Err(e) = std::fs::copy(&exe, &target) {
+            // 正在运行的 rfs-run.exe 删不掉也覆盖不了（Windows 的限制）：旧的还能用，下次再换
+            if !target.is_file() {
+                return Err(e.into());
+            }
+            println!("{} 正在使用，暂时没能换成新版本（{e}）；等它结束后重新运行 rfs-run setup。", target.display());
+        }
     }
     let (mut made, mut skipped) = (0, Vec::new());
     for c in &a.cmds {
@@ -512,11 +558,16 @@ fn remove(args: &[OsString]) -> Result<()> {
         }
         // 正在运行的就是它自己时删不掉（Windows 不允许删除运行中的 exe），忽略即可
         let _ = std::fs::remove_file(&me);
+        let _ = std::fs::remove_file(dir.join(".rfs-auto-shims"));
     }
     let _ = std::fs::remove_dir(&dir); // 空了才会删掉
     let _ = update_ps_profiles(None);
     let scope = ps_update_path(&dir, false).unwrap_or_default();
-    println!("已删除 {n} 个代理；已从 PATH 里去掉：{}", if scope.is_empty() { "（没有需要清理的）" } else { scope.as_str() });
+    common::set_opt_out(true);
+    println!(
+        "已删除 {n} 个代理；已从 PATH 里去掉：{}（rfs-mounter.exe 也不会再自动设置，手动 rfs-run setup 可恢复）",
+        if scope.is_empty() { "（没有需要清理的）" } else { scope.as_str() }
+    );
     Ok(())
 }
 
@@ -563,7 +614,10 @@ fn doctor() -> i32 {
         Some(f) => println!("  命令历史：{}（{} 条）", f.display(), rfs_proto::history_read(&f).len()),
         None => println!("  命令历史：已关闭（RFS_HISTORY=0）"),
     }
-    println!("  能否在本地执行，还取决于你的电脑：rfs-provider 要带 --exec-allow（并设置 --pin）。");
+    if common::opted_out() {
+        println!("  自动设置：已停用（你运行过 rfs-run remove；手动 rfs-run setup 可恢复）");
+    }
+    println!("  能否在本地执行，还取决于你的电脑：rfs-provider 要带 --exec（或 --exec-allow，并设置 --pin）。");
     0
 }
 

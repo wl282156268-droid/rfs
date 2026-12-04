@@ -1,4 +1,4 @@
-//! rfs-mounter：运行在服务器上（Linux 用 FUSE 挂载，Windows 用 WinFsp 挂载）。
+//! rfs-mounter：运行在服务器上（Linux 用 FUSE 挂载，macOS 用 macFUSE / FUSE-T，Windows 用 WinFsp 挂载）。
 //! 监听端口，等本地端连进来；同时把文件系统挂载出来，让 Claude Code 之类的程序像读写本地磁盘一样使用你的文件。
 //!
 //! 多用户（Linux）：每个本地端连上时用 `--name` 指定自己的名字，服务器把它挂载到 `<mount-root>/<名字>`。
@@ -30,8 +30,6 @@ use rfs_proto::{
     check_exec_cmd, check_exec_entry, check_mount_name, read_frame, Hello, InventoryUpdate, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
     VERSION_CODE,
 };
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use std::net::SocketAddr;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -85,6 +83,8 @@ fn init_logging() {
     let log_level = match std::env::var("RFS_LOG").ok().as_deref() {
         Some("trace") => Level::TRACE,
         Some("debug") => Level::DEBUG,
+        Some("warn") => Level::WARN,
+        Some("error") => Level::ERROR,
         _ => Level::INFO,
     };
     let path = std::env::var_os("RFS_LOG_FILE")
@@ -172,7 +172,7 @@ fn server_config() -> Result<(quinn::ServerConfig, String)> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<()> {
+async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming, setup_root: Option<std::path::PathBuf>) -> Result<()> {
     let conn = incoming.await?;
 
     // 握手限时，防止陌生连接一直占着
@@ -244,16 +244,26 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
     net.set_exec_allow(allow.clone());
     net.set_exec_deny(deny.clone());
     net.set_local_cmds(cmds.clone());
-    #[cfg(any(windows, target_os = "macos"))]
-    exec::sync_shims(allow.clone(), deny.clone(), cmds);
-    #[cfg(not(any(windows, target_os = "macos")))]
-    drop(cmds);
+    if !allow.is_empty() {
+        // 第一次有本地端开启命令执行时，自动完成服务器这边的设置（钩子、代理目录、shell 集成），然后再生成代理。
+        // 不阻塞这条连接：文件访问马上就能用。
+        let (allow, deny, setup_root) = (allow.clone(), deny.clone(), setup_root.clone());
+        tokio::spawn(async move {
+            exec::ensure_setup(setup_root).await;
+            #[cfg(any(windows, target_os = "macos"))]
+            exec::sync_shims(allow, deny, cmds);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            drop((allow, deny, cmds));
+        });
+    }
     if let Some(old) = net.replace_conn(Some(conn.clone())) {
         old.close(REPLACED_CODE.into(), b"replaced by a new connection with the same name");
     }
     // 本地端装了新工具时会另开一条单向流发来更新；连接断开时这个循环自然结束
     if !allow.is_empty() {
         let (upd_conn, upd_net) = (conn.clone(), slot.net.clone());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        drop(setup_root);
         tokio::spawn(async move {
             while let Ok(mut urx) = upd_conn.accept_uni().await {
                 let u: Result<InventoryUpdate> = read_frame(&mut urx).await;
@@ -262,7 +272,10 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming) -> Result<(
                         let cmds = sanitize_cmds(u.local_cmds);
                         upd_net.set_local_cmds(cmds.clone());
                         #[cfg(any(windows, target_os = "macos"))]
-                        exec::sync_shims(allow.clone(), deny.clone(), cmds);
+                        {
+                            exec::ensure_setup(setup_root.clone()).await; // 设置已经在进行或完成了：这里只是等它
+                            exec::sync_shims(allow.clone(), deny.clone(), cmds);
+                        }
                         #[cfg(not(any(windows, target_os = "macos")))]
                         drop(cmds);
                     }
@@ -392,7 +405,7 @@ async fn shutdown_signal() {
 /// 监听 QUIC、接受本地端连接，直到收到退出信号；退出前先锁住所有用户的访问并清空缓存。
 /// 挂载/卸载由各平台的 main 负责。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-async fn serve(hub: Arc<Hub>, margs: &cli::MounterArgs) -> Result<()> {
+async fn serve(hub: Arc<Hub>, margs: &cli::MounterArgs, setup_root: Option<std::path::PathBuf>) -> Result<()> {
     let (cfg, fingerprint) = server_config()?;
     let endpoint = quinn::Endpoint::server(cfg, margs.bind)?;
     info!("QUIC listening on {}; waiting for providers to connect", margs.bind);
@@ -403,9 +416,9 @@ async fn serve(hub: Arc<Hub>, margs: &cli::MounterArgs) -> Result<()> {
         tokio::select! {
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                let hub = hub.clone();
+                let (hub, setup_root) = (hub.clone(), setup_root.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(hub, incoming).await {
+                    if let Err(e) = handle_connection(hub, incoming, setup_root).await {
                         warn!("connection ended: {e}");
                     }
                 });
@@ -515,7 +528,7 @@ fn linux_mount(
 #[tokio::main]
 async fn main() -> Result<()> {
     Err(anyhow!(
-        "rfs-mounter 只支持 Linux（FUSE）和 Windows（WinFsp）。请在服务器上构建它；本地端 rfs-provider 可以在任何平台运行。"
+        "rfs-mounter 只支持 Linux（FUSE）、macOS（macFUSE / FUSE-T）和 Windows（WinFsp）。请在服务器上构建它；本地端 rfs-provider 可以在任何平台运行。"
     ))
 }
 
@@ -570,7 +583,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let res = serve(hub.clone(), &margs).await;
+    let res = serve(hub.clone(), &margs, Some(root.clone())).await;
     if let Some(s) = exec_srv {
         s.stop();
     }
@@ -644,7 +657,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let res = serve(hub.clone(), &margs).await;
+    let res = serve(hub.clone(), &margs, None).await;
     if let Some(s) = exec_srv {
         s.stop();
     }

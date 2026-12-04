@@ -46,6 +46,11 @@
   `ExecSpec.server_win` 让本地端按 `X:\...` 的写法做路径替换（不区分大小写、反斜杠）。服务器的 PATH 里系统目录在用户目录之前，所以 setup 优先写系统 PATH。
 - `exec.rs`（mounter）里的转发逻辑是平台无关的泛型（`handle` / `run`），只有“监听”部分分 unix socket / 命名管道；`rfs-run` 同理，会话逻辑在 `common.rs`。
 - 不要在 `rfs-run` 里直接丢弃 tokio 运行时（会等阻塞的 stdin 读取线程）；用 `shutdown_background()`。
+- **自动设置**：第一个 `exec_allow` 非空的本地端连上时，`rfs-mounter` 调用同目录的 `rfs-run setup --auto`（`exec.rs::ensure_setup`，每个进程一次，三个平台都做），macOS / Windows 要等它完成后再 `sync_shims`。
+  `--auto` 靠 `~/.rfs/setup.stamp`（版本 + 选项 + 内置源码的摘要）判断“没变就跳过”；`rfs-run remove` 写 `~/.rfs/no-auto-setup` 表示用户撤销过，`--auto` 必须尊重它，手动 `setup` 才清掉。`RFS_AUTO_SETUP=0` 关闭。
+- **代理的增删**只针对清单 `<代理目录>/.rfs-auto-shims` 里记着的名字（`exec.rs::sync_dir`）；用户 `setup --add` 建的、目录里别的文件永远不动。Windows 上 rfs-run.exe 升级后旧的硬链接要换新（按大小 + 修改时间判断）。
+- **严格模式** `RFS_EXEC_STRICT=1`（mounter 的环境变量，`exec.rs::unavailable`）：只把“本地端没连上 / 没开启执行”从 Fallback 改成报错；shell、包装器、`--exec-deny`、白名单之外、本地没有的命令仍然退回服务器。默认关闭，不能改成默认打开（会破坏“没开功能时和以前一样”）。
+- Linux 上 `exec.rs::hook_watch` 每 30 秒扫 `/proc`，点名“工作目录在挂载里却没加载钩子”的动态链接进程（`RFS_HOOK_WATCH=0` 关闭）；macOS / Windows 读不到别的进程的环境，没有这项检查（README 平台表写明）。
 
 ## 平台一致性（不要破坏）
 

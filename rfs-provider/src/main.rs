@@ -1307,7 +1307,15 @@ fn default_state_dir() -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    // 日志输出到终端（标准错误）。RFS_LOG=debug / trace 看更详细的日志，和 rfs-mounter 用法一致。
+    let level = match std::env::var("RFS_LOG").ok().as_deref() {
+        Some("trace") => tracing::Level::TRACE,
+        Some("debug") => tracing::Level::DEBUG,
+        Some("warn") => tracing::Level::WARN,
+        Some("error") => tracing::Level::ERROR,
+        _ => tracing::Level::INFO,
+    };
+    tracing_subscriber::fmt().with_max_level(level).init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::fs::canonicalize(".").ok();
 
