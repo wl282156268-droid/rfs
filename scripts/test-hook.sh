@@ -91,6 +91,43 @@ echo "$out" | grep -q 'HOOKED: \[__hook\] \[p\] \[true\]' && ok "env 留在服�
 out=$(LD_PRELOAD=$PL python3 -c "import subprocess; subprocess.run(['echo','py'])" 2>/dev/null)
 if command -v python3 >/dev/null; then echo "$out" | grep -q 'HOOKED: \[__hook\] \[x\] \[.*/echo\] \[echo\] \[py\]' && ok "python subprocess 启动的命令被拦截" || bad "python subprocess 没被拦截：$out"; fi
 
+echo "===== macOS 的“接力”（SIP 保护的 shell 换成不受保护的）：在 Linux 上用 -DRFS_HOOK_SHELL_MAP 编一份来测 ====="
+cc -O2 -Wall -Wextra -fPIC -shared -DRFS_HOOK_SHELL_MAP -o "$T/librfs_hook_map.so" "$REPO/rfs-mounter/hook/rfs_hook.c" -ldl \
+  && ok "带接力的钩子能编译，没有警告" || bad "带接力的钩子编译失败"
+PLM="$T/librfs_hook_map.so"
+cat > "$T/relay" <<'EOS'
+#!/bin/sh
+printf 'RELAYED:'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'
+EOS
+chmod +x "$T/relay"
+MAP="/bin/sh=$T/relay:/usr/bin/sh=$T/relay:/usr/bin/env=$T/relay:/bin/echo=$T/relay:/usr/bin/echo=$T/relay"
+cd /tmp
+out=$(RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PLM bash -c '/bin/sh -c "echo plain"')
+[ "$out" = "RELAYED: [-c] [echo plain]" ] && ok "按路径启动 /bin/sh：换成对照表里的程序，参数不变" || bad "/bin/sh 没有接力：$out"
+out=$(RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PLM "$T/t" spawn)
+[ "$out" = "RELAYED: [sp]" ] && ok "posix_spawn 也接力" || bad "posix_spawn 没有接力：$out"
+out=$(RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PLM "$T/t" spawnp)
+[ "$out" = "RELAYED: [sp]" ] && ok "posix_spawnp 按 PATH 找到后接力" || bad "posix_spawnp 没有接力：$out"
+out=$(RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PLM "$T/t" execvp)
+[ "$out" = "RELAYED: [hello]" ] && ok "execvp 按 PATH 找到后接力" || bad "execvp 没有接力：$out"
+printf '#!/bin/sh\necho hi\n' > "$T/s1.sh"; chmod +x "$T/s1.sh"
+out=$(RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PLM bash -c "$T/s1.sh a1 'b 2'")
+[ "$out" = "RELAYED: [$T/s1.sh] [a1] [b 2]" ] && ok "#!/bin/sh 脚本：解释器换成对照表里的程序" || bad "#!/bin/sh 脚本没有接力：$out"
+printf '#!/usr/bin/env  bash -e \r\necho hi\n' > "$T/s2.sh"; chmod +x "$T/s2.sh"
+out=$(cd "$T" && RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PLM bash -c "./s2.sh x")
+[ "$out" = "RELAYED: [bash] [-e] [./s2.sh] [x]" ] && ok "#!/usr/bin/env bash -e 脚本：参数按 macOS 内核的规则分开" || bad "#!/usr/bin/env 脚本没有接力：$out"
+out=$(RFS_HOOK_SHELLS="$MAP" RFS_HOOK_DISABLE=1 LD_PRELOAD=$PLM bash -c '/bin/sh -c "echo plain"')
+[ "$out" = "plain" ] && ok "RFS_HOOK_DISABLE 也关掉接力" || bad "RFS_HOOK_DISABLE 没关掉接力：$out"
+out=$(RFS_HOOK_SHELLS="/bin/sh=$T/nope:/usr/bin/sh=$T/nope" LD_PRELOAD=$PLM bash -c '/bin/sh -c "echo plain"')
+[ "$out" = "plain" ] && ok "对照表里的程序不存在时照原样启动" || bad "对照表的程序不存在时出错：$out"
+out=$(RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PL bash -c '/bin/sh -c "echo plain"')
+[ "$out" = "plain" ] && ok "Linux 正式版本的钩子没有接力（行为和以前一样）" || bad "Linux 正式版本也接力了：$out"
+out=$(LD_PRELOAD=$PLM bash -c 'echo "$RFS_HOOK_PID $$"')
+set -- $out; [ -n "${1:-}" ] && [ "${1:-}" = "${2:-}" ] && ok "RFS_HOOK_PID 是加载了钩子的进程自己的号" || bad "RFS_HOOK_PID 不对：$out"
+cd "$T/mnt/alice/sub"
+out=$(RFS_HOOK_SHELLS="$MAP" LD_PRELOAD=$PLM "$T/t" execv)
+echo "$out" | grep -q '^HOOKED: \[__hook\] \[x\] \[/bin/echo\]' && ok "挂载目录里先按原来的规则转给 rfs-run，不接力" || bad "挂载目录里的行为变了：$out"
+
 echo "===== 钩子加载后，正常的 shell 工作不受影响（挂载目录之外）====="
 cd /tmp
 out=$(LD_PRELOAD=$PL bash -c 'echo $((1+2)); ls "$0" >/dev/null && echo ls-ok' "$T")
@@ -146,6 +183,47 @@ if [ -r /proc/self/maps ]; then
 else
   echo "  SKIP: 没有 /proc，跳过交互式 shell 重新加载钩子的测试"
 fi
+
+echo "===== macOS：系统 shell 加载不了钩子时，换成不受保护的 shell 重新启动（在 Linux 上模拟：把 darwin 换成 linux，DYLD 换成 LD_PRELOAD）====="
+MH="$T/machome"; mkdir -p "$MH/.rfs" "$MH/zdot"
+for f in init.bash init.zsh; do
+  sed -e 's/\$OSTYPE == darwin\*/$OSTYPE == linux*/' -e 's/DYLD_INSERT_LIBRARIES/LD_PRELOAD/g' "$REPO/rfs-mounter/shell/$f" > "$MH/.rfs/$f"
+done
+cat > "$MH/rc.sh" <<EOS
+export RFS_RUN_BIN="$T/fake-rfs-run" RFS_HOOK_ROOT="$T/mnt" RFS_HOOK_LIB="$PLM" RFS_ZSH="$(command -v zsh || echo /nonexistent)" RFS_BASH="$(command -v bash)"
+case ":\${LD_PRELOAD:-}:" in *":$PLM:"*) ;; *) export LD_PRELOAD="$PLM\${LD_PRELOAD:+:\$LD_PRELOAD}" ;; esac
+[ -n "\${BASH_ENV:-}" ] || export BASH_ENV="$MH/.rfs/init.bash"
+if [ -n "\${BASH_VERSION:-}" ] && [ -r "$MH/.rfs/init.bash" ]; then . "$MH/.rfs/init.bash"; fi
+if [ -n "\${ZSH_VERSION:-}" ] && [ -r "$MH/.rfs/init.zsh" ]; then . "$MH/.rfs/init.zsh"; fi
+EOS
+cp "$MH/rc.sh" "$MH/zdot/.zshenv"
+chk='echo "pid=$([ "$RFS_HOOK_PID" = "$$" ] && echo hooked || echo plain) args=[$0][$1]"; cat /dev/null'
+clean(){ env -u LD_PRELOAD -u RFS_HOOK_PID -u __RFS_REEXEC_PID -u RFS_SHELL_REEXEC -u BASH_ENV "$@"; }
+if command -v zsh >/dev/null; then
+  cd "$T/mnt/alice"
+  out=$(clean ZDOTDIR="$MH/zdot" zsh -c "$chk" A 'b c' 2>&1)
+  echo "$out" | grep -q '^pid=hooked args=\[A\]\[b c\]$' && echo "$out" | grep -q 'HOOKED: \[__hook\] \[x\] \[.*cat\]' \
+    && ok "zsh -c 在挂载目录里：换成加载了钩子的 zsh 重新启动，参数不变，它启动的命令被拦截" || bad "zsh -c 没有换：$out"
+  cd /tmp
+  out=$(clean ZDOTDIR="$MH/zdot" zsh -c "$chk" A 2>&1)
+  [ "$out" = "pid=plain args=[A][]" ] && ok "zsh -c 在挂载目录之外：不重新启动" || bad "挂载目录之外的 zsh -c 也换了：$out"
+  out=$(printf 'echo "pid=$([ "$RFS_HOOK_PID" = "$$" ] && echo hooked || echo plain)"\nexit\n' | clean ZDOTDIR="$MH/zdot" zsh -i 2>/dev/null)
+  echo "$out" | grep -q 'pid=hooked' && ok "交互式 zsh：一开始就换成加载了钩子的 zsh" || bad "交互式 zsh 没有换：$out"
+  out=$(clean ZDOTDIR="$MH/zdot" zsh -c 'export RFS_ZSH=/nonexistent; env -u LD_PRELOAD zsh -c "echo ok"' 2>&1)
+  [ "$out" = ok ] && ok "找不到不受保护的 zsh 时什么都不做" || bad "RFS_ZSH 不存在时出错：$out"
+fi
+cd "$T/mnt/alice"
+# 模拟 macOS：启动 bash 的程序丢掉了预加载的环境变量（env -u），bash 只能靠 BASH_ENV 读到 init.bash
+out=$(clean bash -c ". $MH/rc.sh; env -u LD_PRELOAD bash -c '$chk' A 'b c'; true" 2>&1)
+echo "$out" | grep -q '^pid=hooked args=\[A\]\[b c\]$' && echo "$out" | grep -q 'HOOKED: \[__hook\] \[x\] \[.*cat\]' \
+  && ok "bash -c（通过 BASH_ENV）在挂载目录里：换成加载了钩子的 bash，参数不变" || bad "bash -c 没有换：$out"
+out=$(clean RFS_HOOK_DISABLE=1 bash -c ". $MH/rc.sh; env -u LD_PRELOAD bash -c '$chk' A" 2>&1)
+echo "$out" | grep -q '^pid=plain' && ok "RFS_HOOK_DISABLE 时 bash -c 不换" || bad "RFS_HOOK_DISABLE 时也换了：$out"
+cd /tmp
+out=$(clean bash -c ". $MH/rc.sh; env -u LD_PRELOAD bash -c '$chk' A" 2>&1)
+echo "$out" | grep -q '^pid=plain args=\[A\]' && ok "bash -c 在挂载目录之外不换" || bad "挂载目录之外的 bash -c 也换了：$out"
+out=$(printf 'echo "pid=$([ "$RFS_HOOK_PID" = "$$" ] && echo hooked || echo plain)"\nexit\n' | clean bash --rcfile "$MH/rc.sh" -i 2>/dev/null)
+echo "$out" | grep -q 'pid=hooked' && ok "交互式 bash：一开始就换成加载了钩子的 bash" || bad "交互式 bash 没有换：$out"
 
 echo "===== 命令历史：↑ 能找回 rfs-run 记下的命令 ====="
 HF="$T/history"

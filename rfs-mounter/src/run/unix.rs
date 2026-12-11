@@ -97,6 +97,10 @@ fn restore_hook_env(cmd: &mut std::process::Command) {
 
 /// `args[0]` 是调用名（rfs-run 或代理的命令名），`invoked` 是分流时认出的名字（见 `run::dispatch`）。
 pub fn main(args: Vec<OsString>, invoked: String) -> ! {
+    // macOS 接力用的 env（见 env_main）：必须在设置 RFS_HOOK_DISABLE 之前分流，它启动的程序要照常受钩子管
+    if invoked == ENV_NAME || is_env_exe() {
+        std::process::exit(env_main(&args[1..]));
+    }
     // 以 glibc 动态链接的开发版会被 LD_PRELOAD 拦截自己的 exec（发布用的 musl 静态版不受影响），
     // 变成无限递归地启动自己。所以在自己的进程里先关掉钩子；启动真正的命令时再把这个开关去掉（见 restore_hook_env）。
     HOOK_WAS_DISABLED.store(std::env::var_os("RFS_HOOK_DISABLE").is_some(), Ordering::SeqCst);
@@ -129,6 +133,259 @@ pub fn main(args: Vec<OsString>, invoked: String) -> ! {
         Some(_) => explicit(&args[1], args[2..].to_vec()),
     };
     std::process::exit(code);
+}
+
+/// macOS 接力用的 env 的名字：setup 在代理目录里放一个 rfs-run 的硬链接（或副本）叫这个名字。
+const ENV_NAME: &str = "rfs-env";
+
+/// 钩子把 /usr/bin/env 换成 rfs-env 时，argv[0] 保持原样（还是 env），所以 macOS 上要看程序文件本身的名字。
+fn is_env_exe() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n == ENV_NAME))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// rfs-env：macOS 的 /usr/bin/env 受 SIP 保护，启动时会丢掉钩子（DYLD_INSERT_LIBRARIES），
+/// `#!/usr/bin/env python3` 这样的脚本就断了链。钩子把它换成 rfs-env（不受保护，钩子能传下去）。
+/// 只实现脚本第一行和日常用到的写法：-i / -、-u 名字、-S 字符串、名字=值、--；别的选项和不带命令的用法交回系统的 /usr/bin/env。
+fn env_main(args: &[OsString]) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let system_env = || -> i32 {
+        let e = std::process::Command::new("/usr/bin/env").args(args).exec();
+        eprintln!("env: {e}");
+        126
+    };
+    let mut items: std::collections::VecDeque<OsString> = args.iter().cloned().collect();
+    let (mut clear, mut unset, mut set) = (
+        false,
+        Vec::<OsString>::new(),
+        Vec::<(OsString, OsString)>::new(),
+    );
+    while let Some(a) = items.front().cloned() {
+        let s = a.to_string_lossy().into_owned();
+        items.pop_front();
+        if s == "-" || s == "-i" || s == "--ignore-environment" {
+            clear = true;
+        } else if s == "-u" || s == "--unset" {
+            match items.pop_front() {
+                Some(n) => unset.push(n),
+                None => return system_env(),
+            }
+        } else if let Some(n) = s.strip_prefix("--unset=") {
+            unset.push(n.into());
+        } else if s.len() > 2 && s.starts_with("-u") {
+            unset.push(s[2..].into());
+        } else if s == "-S"
+            || s == "--split-string"
+            || s.starts_with("--split-string=")
+            || (s.len() > 2 && s.starts_with("-S"))
+        {
+            let text = if s == "-S" || s == "--split-string" {
+                match items.pop_front() {
+                    Some(t) => t.to_string_lossy().into_owned(),
+                    None => return system_env(),
+                }
+            } else if let Some(t) = s.strip_prefix("--split-string=") {
+                t.to_string()
+            } else {
+                s[2..].to_string()
+            };
+            let Some(parts) = split_env_string(&text) else {
+                return system_env();
+            };
+            for p in parts.into_iter().rev() {
+                items.push_front(p.into());
+            }
+        } else if s == "--" {
+            break;
+        } else if s.starts_with('-') {
+            return system_env();
+        } else {
+            items.push_front(a);
+            break;
+        }
+    }
+    while let Some(a) = items.front() {
+        let s = a.to_string_lossy();
+        match s.find('=') {
+            Some(i) if i > 0 => {
+                set.push((s[..i].into(), s[i + 1..].into()));
+                items.pop_front();
+            }
+            _ => break,
+        }
+    }
+    let Some(prog) = items.pop_front() else {
+        return system_env();
+    };
+    let mut cmd = std::process::Command::new(&prog);
+    cmd.args(items);
+    if clear {
+        cmd.env_clear();
+    }
+    for u in &unset {
+        cmd.env_remove(u);
+    }
+    for (k, v) in &set {
+        cmd.env(k, v);
+    }
+    let e = cmd.exec();
+    eprintln!("env: {}: {e}", prog.to_string_lossy());
+    if e.kind() == std::io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    }
+}
+
+/// `env -S` 的拆分：按空白分开，支持单引号、双引号和反斜杠转义（不展开变量）。引号不配对返回 None。
+fn split_env_string(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' => {
+                if have {
+                    out.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            '\'' => {
+                have = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '"' => {
+                have = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => cur.push(chars.next()?),
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                have = true;
+                cur.push(chars.next()?);
+            }
+            c => {
+                have = true;
+                cur.push(c);
+            }
+        }
+    }
+    if have {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// macOS 的“接力”：受 SIP 保护的 shell / env 和替换它们的不受保护的程序（见 hook/rfs_hook.c 开头）。
+#[derive(Debug, Clone, PartialEq)]
+struct Relay {
+    zsh: Option<PathBuf>,
+    bash: Option<PathBuf>,
+    /// 受保护的路径 → 替换它的程序
+    map: Vec<(&'static str, PathBuf)>,
+}
+
+/// 到哪里找不受保护的 shell：Homebrew（Apple 芯片、Intel）和 MacPorts。
+#[cfg(target_os = "macos")]
+const RELAY_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Relay {
+    /// 在 `dirs` 里找 zsh / bash / dash。至少要有 zsh 或 bash，否则返回 None（那就没法接力）。
+    /// `env_bin` 是代理目录里的 rfs-env（还不一定存在）。
+    fn find(dirs: &[PathBuf], env_bin: &Path) -> Option<Relay> {
+        let me = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let find = |name: &str| -> Option<PathBuf> {
+            dirs.iter().map(|d| d.join(name)).find(|p| {
+                let Ok(real) = std::fs::canonicalize(p) else {
+                    return false;
+                };
+                // 指回系统自带的（/bin、/usr/bin）那份，或者是我们自己的代理：都不算
+                is_executable(p)
+                    && !real.starts_with("/bin")
+                    && !real.starts_with("/usr/bin")
+                    && !real.starts_with("/System")
+                    && Some(&real) != me.as_ref()
+                    && !p.to_string_lossy().contains([':', '='])
+            })
+        };
+        let (zsh, bash, dash) = (find("zsh"), find("bash"), find("dash"));
+        if zsh.is_none() && bash.is_none() {
+            return None;
+        }
+        let mut map: Vec<(&'static str, PathBuf)> = Vec::new();
+        if let Some(z) = &zsh {
+            map.push(("/bin/zsh", z.clone()));
+        }
+        if let Some(b) = &bash {
+            map.push(("/bin/bash", b.clone()));
+        }
+        if let Some(d) = &dash {
+            map.push(("/bin/dash", d.clone()));
+        }
+        // /bin/sh：bash 以 sh 的名字运行时进入 POSIX 模式，和 macOS 自带的 /bin/sh 一样；没有 bash 就用 dash，再不行用 zsh（它也会模拟 sh）
+        if let Some(sh) = bash.clone().or(dash).or_else(|| zsh.clone()) {
+            map.push(("/bin/sh", sh));
+        }
+        if !env_bin.to_string_lossy().contains([':', '=']) {
+            map.push(("/usr/bin/env", env_bin.to_path_buf()));
+        }
+        Some(Relay { zsh, bash, map })
+    }
+
+    /// 写进 RFS_HOOK_SHELLS 的对照表
+    fn shells_var(&self) -> String {
+        self.map
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.display()))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    /// 要写进 shell 配置的环境变量
+    fn env_lines(&self) -> Vec<(String, String)> {
+        let mut v = vec![("RFS_HOOK_SHELLS".to_string(), self.shells_var())];
+        if let Some(z) = &self.zsh {
+            v.push(("RFS_ZSH".into(), z.display().to_string()));
+        }
+        if let Some(b) = &self.bash {
+            v.push(("RFS_BASH".into(), b.display().to_string()));
+        }
+        v
+    }
+}
+
+/// 这台 macOS 上的接力设置（其他系统总是 None）。
+fn find_relay(dir: &Path) -> Option<Relay> {
+    #[cfg(target_os = "macos")]
+    {
+        let dirs: Vec<PathBuf> = RELAY_DIRS.iter().map(PathBuf::from).collect();
+        Relay::find(&dirs, &dir.join(ENV_NAME))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 fn report(r: Result<()>) -> i32 {
@@ -430,8 +687,12 @@ fn is_system_front_dir(d: &Path) -> bool {
 }
 
 fn parse_setup(args: &[OsString]) -> Result<SetupArgs> {
-    // Linux 默认启用钩子；macOS 默认不启用（见文件头部的说明）
-    common::parse_setup(args, DEFAULT_CMDS, default_dir, cfg!(target_os = "linux"), USAGE)
+    // Linux 默认启用钩子；macOS 在找到不受 SIP 保护的 shell（Homebrew 的 zsh / bash）时默认启用（见 Relay）
+    let mut a = common::parse_setup(args, DEFAULT_CMDS, default_dir, cfg!(target_os = "linux"), USAGE)?;
+    if cfg!(target_os = "macos") && !args.iter().any(|x| x == "--hook" || x == "--no-hook") {
+        a.hook = find_relay(&a.dir).is_some();
+    }
+    Ok(a)
 }
 
 fn is_our_link(p: &Path) -> bool {
@@ -455,7 +716,7 @@ fn discover_mount_root() -> Option<PathBuf> {
 }
 
 /// 用服务器上的 C 编译器编译钩子，并做一次自检：带着钩子启动 sh 能正常退出，才算成功。
-fn build_hook(lib: &Path) -> Result<()> {
+fn build_hook(lib: &Path, relay: Option<&Relay>) -> Result<()> {
     let libdir = lib.parent().ok_or_else(|| anyhow!("钩子路径不合法"))?;
     std::fs::create_dir_all(libdir)?;
     let src = libdir.join(format!("rfs_hook.{}.c", std::process::id()));
@@ -497,8 +758,10 @@ fn build_hook(lib: &Path) -> Result<()> {
              Debian/Ubuntu 用 `apt install gcc`。\n或者加 --no-hook 先不启用钩子（那样只有 command_not_found 和代理生效）。"
         ));
     }
-    // 自检：带着钩子启动 sh，必须正常退出（RFS_HOOK_ROOT 指向不存在的目录，所以不会拦截任何东西）
-    let ok = std::process::Command::new("sh")
+    // 自检：带着钩子启动 sh，必须正常退出（RFS_HOOK_ROOT 指向不存在的目录，所以不会拦截任何东西）。
+    // macOS 上系统的 sh 会丢掉钩子，自检就没有意义：用接力用的 shell
+    let shell = relay.and_then(|r| r.zsh.clone().or_else(|| r.bash.clone())).unwrap_or_else(|| PathBuf::from("sh"));
+    let ok = std::process::Command::new(&shell)
         .args(["-c", "true && ls / >/dev/null"])
         .env(PRELOAD_VAR, &tmp)
         .env("RFS_HOOK_ROOT", "/nonexistent-rfs-hook-selftest")
@@ -509,13 +772,45 @@ fn build_hook(lib: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!("钩子编译成功但自检没通过（带着它启动 sh 失败），没有启用"));
     }
+    if let Some(r) = relay {
+        if let Err(e) = relay_selftest(&tmp, &shell, r) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     std::fs::rename(&tmp, lib)?;
     Ok(())
 }
 
+/// macOS 接力的自检：在一个假的“挂载目录”里，经过系统的 /bin/sh 启动 /bin/date，钩子要能一路传下去并拦截到它。
+fn relay_selftest(lib: &Path, shell: &Path, r: &Relay) -> Result<()> {
+    let t = std::env::temp_dir().join(format!("rfs-relay-test.{}", std::process::id()));
+    let _ = std::fs::create_dir_all(t.join("m").join("x"));
+    let out = std::process::Command::new(shell)
+        .args(["-c", "/bin/sh -c 'cd \"$0\" && /bin/date'"])
+        .arg(t.join("m").join("x"))
+        .env(PRELOAD_VAR, lib)
+        .env("RFS_HOOK_ROOT", t.join("m"))
+        .env("RFS_RUN_BIN", "/bin/echo")
+        .env("RFS_HOOK_SHELLS", r.shells_var())
+        .env_remove("RFS_HOOK_DISABLE")
+        .output();
+    let _ = std::fs::remove_dir_all(&t);
+    let out = out.map_err(|e| anyhow!("接力自检启动 {} 失败：{e}", shell.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.starts_with("__hook x /bin/date") {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "钩子编译成功，但接力自检没通过（经过 /bin/sh 启动的程序没被拦截，输出：{}），没有启用",
+            text.trim()
+        ))
+    }
+}
+
 /// 写进 shell 配置的那一段：PATH（需要时）、钩子的环境变量、加载 shell 集成脚本。
 /// 注意这一段会被 sh / dash 也读到：bash、zsh 专用的内容全部放在 ~/.rfs/init.bash、init.zsh 里，只在对应的 shell 里加载。
-fn rc_block(dir: &Path, path_needed: bool, hook: Option<(&Path, &Path)>) -> String {
+fn rc_block(dir: &Path, path_needed: bool, hook: Option<(&Path, &Path)>, extra: &[(String, String)]) -> String {
     let mut b = String::new();
     b.push_str(RC_BEGIN);
     b.push('\n');
@@ -530,6 +825,9 @@ fn rc_block(dir: &Path, path_needed: bool, hook: Option<(&Path, &Path)>) -> Stri
             var = PRELOAD_VAR,
             lib = lib.display()
         ));
+    }
+    for (k, v) in extra {
+        b.push_str(&format!("export {k}=\"{v}\"\n"));
     }
     // 非交互的 bash（Claude Code 的 Bash 工具之类）不读 rc 文件，但会读 BASH_ENV：让它们也有 command_not_found 处理
     b.push_str("[ -n \"${BASH_ENV:-}\" ] || export BASH_ENV=\"$HOME/.rfs/init.bash\"\n");
@@ -553,11 +851,13 @@ fn write_init_files() -> Result<()> {
 }
 
 /// 这次设置的内容摘要（见 `common::stamp_matches`）。
-fn setup_stamp(a: &SetupArgs, root: Option<&Path>) -> String {
+fn setup_stamp(a: &SetupArgs, root: Option<&Path>, relay: Option<&Relay>) -> String {
     let root = root.map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = a.dir.to_string_lossy().into_owned();
     let cmds = a.cmds.join(",");
+    let relay = relay.map(|r| r.shells_var()).unwrap_or_default();
     common::digest(&[
+        relay.as_bytes(),
         common::self_identity().as_bytes(),
         dir.as_bytes(),
         root.as_bytes(),
@@ -572,7 +872,8 @@ fn setup_stamp(a: &SetupArgs, root: Option<&Path>) -> String {
 fn setup(args: &[OsString]) -> Result<()> {
     let a = parse_setup(args)?;
     let root = a.mount_root.clone().or_else(discover_mount_root);
-    let stamp = setup_stamp(&a, root.as_deref());
+    let relay = if a.hook { find_relay(&a.dir) } else { None };
+    let stamp = setup_stamp(&a, root.as_deref(), relay.as_ref());
     if a.auto {
         if common::opted_out() {
             println!("你运行过 rfs-run remove，所以不自动设置（手动运行 rfs-mounter run setup 可以恢复）。");
@@ -586,14 +887,14 @@ fn setup(args: &[OsString]) -> Result<()> {
     } else {
         common::set_opt_out(false);
     }
-    if setup_with(&a, root)? {
+    if setup_with(&a, root, relay.as_ref())? {
         common::write_stamp(&stamp);
     }
     Ok(())
 }
 
 /// 真正的设置。返回 true = 要求的都做到了（钩子编译失败时返回 false，下次自动设置会再试）。
-fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
+fn setup_with(a: &SetupArgs, root: Option<PathBuf>, relay: Option<&Relay>) -> Result<bool> {
     let mut complete = true;
     std::fs::create_dir_all(&a.dir)?;
     let exe = std::fs::canonicalize(std::env::current_exe()?)?;
@@ -637,6 +938,7 @@ fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
 
     // 2. 钩子
     let mut hook_info: Option<(PathBuf, PathBuf)> = None;
+    let mut relay_on = false;
     if a.hook {
         match root {
             None => {
@@ -647,14 +949,22 @@ fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
             }
             Some(root) => {
                 let lib = hook_lib_path()?;
-                match build_hook(&lib) {
+                if relay.is_some() {
+                    install_env_link(&a.dir, &target)?;
+                }
+                match build_hook(&lib, relay) {
                     Ok(()) => {
                         println!(
                             "已编译并启用钩子 {}：在 {} 里启动的任何程序，都会先问 rfs-mounter 该不该在你的电脑上执行。",
                             lib.display(),
                             root.display()
                         );
+                        if let Some(r) = relay {
+                            let names: Vec<String> = r.map.iter().map(|(k, v)| format!("{k} → {}", v.display())).collect();
+                            println!("macOS：系统自带的 shell 受 SIP 保护会丢掉钩子，改用不受保护的同类程序接力：{}", names.join("，"));
+                        }
                         hook_info = Some((lib, root));
+                        relay_on = relay.is_some();
                     }
                     Err(e) => {
                         complete = false;
@@ -664,14 +974,21 @@ fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
             }
         }
     } else if cfg!(target_os = "macos") {
-        println!("macOS：没有启用钩子（SIP 会让系统自带的 shell 丢掉它；用 Homebrew 的 bash/zsh 的话可以加 --hook）。");
+        println!("macOS：没有启用钩子：系统自带的 shell 受 SIP 保护会丢掉它，而这台电脑上没找到 Homebrew / MacPorts 的 zsh 或 bash。");
+        println!("  现在靠自动生成的代理（按名字敲的命令）。想让 ./gradlew、./build.sh 这样按路径启动的程序也转发：");
+        println!("  brew install zsh bash，然后再运行一次 rfs-mounter run setup。");
     }
 
     // 3. shell 集成脚本和 shell 配置
     if a.rc {
         write_init_files()?;
         let path_needed = !is_system_front_dir(&a.dir);
-        let block = rc_block(&a.dir, path_needed, hook_info.as_ref().map(|(l, r)| (l.as_path(), r.as_path())));
+        let mut extra = Vec::new();
+        if let (true, Some(r), Some((lib, _))) = (relay_on, relay, hook_info.as_ref()) {
+            extra = r.env_lines();
+            extra.push(("RFS_HOOK_LIB".to_string(), lib.display().to_string()));
+        }
+        let block = rc_block(&a.dir, path_needed, hook_info.as_ref().map(|(l, r)| (l.as_path(), r.as_path())), &extra);
         let touched = update_rc_files(Some(&block))?;
         println!("已安装 shell 集成脚本（~/.rfs/init.bash、init.zsh）并写入配置：{}", touched.join(", "));
         println!("它们提供：服务器上没有的命令也能直接敲；按 ↑ 就能找回并重新运行 rfs-run 记下的命令。");
@@ -682,6 +999,24 @@ fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
     }
     println!("检查：运行 rfs-run doctor；看历史：rfs-run history。");
     Ok(complete)
+}
+
+/// 在代理目录里放 rfs-env（rfs-run 的硬链接，不行就复制）：必须是普通文件，不能是符号链接——
+/// 钩子靠“程序文件和 RFS_RUN_BIN 不是同一个”来区分它和 rfs-run 本身。
+fn install_env_link(dir: &Path, run: &Path) -> Result<()> {
+    let p = dir.join(ENV_NAME);
+    let same = match (std::fs::metadata(&p), std::fs::metadata(run)) {
+        (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
+        _ => false,
+    };
+    if !same {
+        let _ = std::fs::remove_file(&p);
+        if std::fs::hard_link(run, &p).is_err() {
+            std::fs::copy(run, &p)?;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
 }
 
 /// 能不能用硬链接代替复制：文件得是自己的、别人改不了。否则（比如 root 设置时 rfs-mounter 是普通用户的文件），
@@ -712,6 +1047,7 @@ fn remove(args: &[OsString]) -> Result<()> {
         }
     }
     let _ = std::fs::remove_file(dir.join("rfs-run"));
+    let _ = std::fs::remove_file(dir.join(ENV_NAME));
     let _ = std::fs::remove_dir(&dir); // 空了才会删掉
     if let Ok(lib) = hook_lib_path() {
         let _ = std::fs::remove_file(&lib);
@@ -761,7 +1097,17 @@ fn replace_block(content: &str, block: Option<&str>) -> String {
 fn update_rc_files(block: Option<&str>) -> Result<Vec<String>> {
     let h = home()?;
     let mut touched = Vec::new();
-    for f in [".profile", ".bashrc", ".zshrc"] {
+    // macOS：默认 shell 是 zsh，`zsh -c 命令`（Claude Code 这样运行命令）只读 ~/.zshenv；登录的 bash 只读 ~/.bash_profile。
+    // ~/.zshenv 不存在也新建，这样不管从哪里启动的 zsh 都能接上钩子（见 init.zsh 的 0b）
+    let files: &[&str] = if cfg!(target_os = "macos") {
+        if block.is_some() && !h.join(".zshenv").exists() {
+            std::fs::write(h.join(".zshenv"), "")?;
+        }
+        &[".profile", ".bashrc", ".bash_profile", ".zshrc", ".zshenv"]
+    } else {
+        &[".profile", ".bashrc", ".zshrc"]
+    };
+    for f in files {
         let p = h.join(f);
         let Ok(old) = std::fs::read_to_string(&p) else { continue };
         let new = replace_block(&old, block);
@@ -832,7 +1178,19 @@ fn doctor() -> i32 {
         );
     }
     if cfg!(target_os = "macos") {
-        println!("  macOS：默认不用钩子，靠 rfs-mounter 按你电脑上的命令清单自动生成的代理（在 PATH 里 rfs-run 所在的目录）。");
+        // 这个进程（rfs-run 不受 SIP 保护）加载了钩子，钩子会把自己的进程号写进 RFS_HOOK_PID
+        let loaded = std::env::var("RFS_HOOK_PID").map(|p| p == std::process::id().to_string()).unwrap_or(false);
+        let shells = std::env::var("RFS_HOOK_SHELLS").unwrap_or_default();
+        if loaded && !shells.is_empty() {
+            println!("  macOS：钩子已经一路传到这里（接力：{}）。", shells.replace(':', "，"));
+        } else if !shells.is_empty() {
+            println!("  macOS：接力已经设置，但这个终端还没加载钩子：新开一个终端再试（Claude Code 也要在新终端里重新启动）。");
+        } else {
+            println!("  macOS：没有启用钩子，靠自动生成的代理（按名字敲的命令）。装上 Homebrew 的 zsh / bash（brew install zsh bash）");
+            println!("    再运行 rfs-mounter run setup，./gradlew 这样按路径启动的程序也会转发。");
+        }
+        println!("  macOS：系统自带的程序（/usr/bin 下的 make、python3……）和带“强化运行时”签名的程序收不到钩子，它们启动的程序不会被拦截；");
+        println!("    按名字敲的命令仍然由代理转发。");
     } else if root.is_none() || !preload.contains("librfs_hook") {
         println!("  → 钩子没有在当前进程的环境里生效。rfs-mounter 在带 --exec 的本地端连上时会自动设置（也可以手动 rfs-mounter run setup）；");
         println!("    设置之后请新开终端（或 `. ~/.profile`），并在新终端里重新启动 Claude Code / VS Code 服务端。");
@@ -869,7 +1227,7 @@ mod tests {
     #[test]
     fn rc_block_is_idempotent_and_removable() {
         let lib = Path::new("/lib/librfs_hook.so");
-        let block = rc_block(Path::new("/x"), true, Some((lib, Path::new("/mnt/rfs"))));
+        let block = rc_block(Path::new("/x"), true, Some((lib, Path::new("/mnt/rfs"))), &[]);
         assert!(block.contains("export PATH=\"/x:$PATH\""));
         assert!(block.contains("RFS_RUN_BIN=\"/x/rfs-run\""));
         assert!(block.contains("RFS_HOOK_ROOT=\"/mnt/rfs\""));
@@ -885,7 +1243,7 @@ mod tests {
         assert_eq!(replace_block(&once, None).trim_end(), base.trim_end());
         assert_eq!(replace_block("", None), "");
         // 没有钩子、系统目录：不写 PATH，也没有钩子的环境变量
-        let plain = rc_block(Path::new("/usr/local/bin"), false, None);
+        let plain = rc_block(Path::new("/usr/local/bin"), false, None, &[]);
         assert!(!plain.contains("export PATH") && !plain.contains("RFS_HOOK_ROOT"));
         assert!(plain.contains("RFS_RUN_BIN"));
     }
@@ -896,7 +1254,10 @@ mod tests {
         // 默认不建立任何代理
         let a = parse_setup(&v(&["--dir", "/tmp/x", "--no-rc"])).unwrap();
         assert!(a.cmds.is_empty() && !a.rc && a.dir == PathBuf::from("/tmp/x") && a.mount_root.is_none());
-        assert_eq!(a.hook, cfg!(target_os = "linux"));
+        // Linux 默认启用钩子；macOS 看有没有 Homebrew 的 shell（见 Relay），这里不判断
+        if !cfg!(target_os = "macos") {
+            assert_eq!(a.hook, cfg!(target_os = "linux"));
+        }
         // --proxies 才有常用命令清单；--add 追加
         let a = parse_setup(&v(&["--dir", "/d", "--proxies", "--add", "git, zig"])).unwrap();
         assert!(a.cmds.contains(&"cargo".to_string()) && a.cmds.contains(&"git".to_string()) && a.cmds.contains(&"zig".to_string()));
@@ -910,6 +1271,72 @@ mod tests {
         assert!(parse_setup(&v(&["--only", "rfs-run", "--dir", "/d"])).is_err());
         assert!(parse_setup(&v(&["--bogus"])).is_err());
         assert!(parse_setup(&v(&["--dir"])).is_err());
+    }
+
+    #[test]
+    fn env_split_string() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            split_env_string(" python3  -u ").unwrap(),
+            v(&["python3", "-u"])
+        );
+        assert_eq!(
+            split_env_string("a 'b c' \"d \\\"e\\\"\" f\\ g").unwrap(),
+            v(&["a", "b c", "d \"e\"", "f g"])
+        );
+        assert_eq!(split_env_string("x ''").unwrap(), v(&["x", ""]));
+        assert!(split_env_string("a 'b").is_none());
+        assert_eq!(split_env_string("").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn relay_finds_unprotected_shells() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = std::env::temp_dir().join(format!("rfs-relay-unit.{}", std::process::id()));
+        let (a, b) = (t.join("a"), t.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mk = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let env = t.join("bin").join("rfs-env");
+        // 什么都没有：不能接力
+        assert!(Relay::find(&[a.clone(), b.clone()], &env).is_none());
+        // 只有 zsh：/bin/sh 也用它
+        mk(&b.join("zsh"));
+        let r = Relay::find(&[a.clone(), b.clone()], &env).unwrap();
+        assert_eq!(r.zsh, Some(b.join("zsh")));
+        assert_eq!(r.bash, None);
+        let sv = r.shells_var();
+        assert!(sv.contains(&format!("/bin/zsh={}", b.join("zsh").display())));
+        assert!(sv.contains(&format!("/bin/sh={}", b.join("zsh").display())));
+        assert!(sv.contains(&format!("/usr/bin/env={}", env.display())));
+        assert!(!sv.contains("/bin/bash="));
+        // 有 bash 时 /bin/sh 用 bash；前面的目录优先；指回 /bin 的符号链接不算
+        mk(&a.join("bash"));
+        std::os::unix::fs::symlink("/bin/sh", a.join("zsh")).unwrap();
+        let r = Relay::find(&[a.clone(), b.clone()], &env).unwrap();
+        assert_eq!(r.zsh, Some(b.join("zsh")));
+        assert_eq!(r.bash, Some(a.join("bash")));
+        assert!(r
+            .shells_var()
+            .contains(&format!("/bin/sh={}", a.join("bash").display())));
+        let lines = r.env_lines();
+        assert!(lines.iter().any(|(k, _)| k == "RFS_HOOK_SHELLS"));
+        assert!(lines
+            .iter()
+            .any(|(k, v)| k == "RFS_BASH" && v == &a.join("bash").display().to_string()));
+        // 写进配置的那一段带上这些变量
+        let block = rc_block(
+            Path::new("/x"),
+            true,
+            Some((Path::new("/l"), Path::new("/m"))),
+            &lines,
+        );
+        assert!(block.contains("export RFS_HOOK_SHELLS=\""));
+        assert!(block.contains("export RFS_ZSH=\""));
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

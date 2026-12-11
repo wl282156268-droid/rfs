@@ -12,19 +12,26 @@
  * 它由 `rfs-run setup`（rfs-mounter 自动运行）用服务器上的 cc 编译（源码就内置在 rfs-mounter 里；rfs-run 是
  * rfs-mounter 以这个名字被调用时的身份）。
  *   Linux：通过 LD_PRELOAD 加载，直接覆盖这些函数（`cc -shared -fPIC`）。
- *   macOS：通过 DYLD_INSERT_LIBRARIES 加载，用 dyld 的 __interpose 机制替换（`cc -dynamiclib`）。注意：SIP 保护的程序
- *          （/bin/zsh、/usr/bin 下的程序）会丢掉 DYLD_INSERT_LIBRARIES，所以 macOS 上默认不启用，主要靠 rfs-mounter 自动生成的代理。
+ *   macOS：通过 DYLD_INSERT_LIBRARIES 加载，用 dyld 的 __interpose 机制替换（`cc -dynamiclib`）。
+ *          SIP 保护的程序（/bin/zsh、/bin/sh、/usr/bin/env ……）启动时会丢掉 DYLD_INSERT_LIBRARIES，钩子就断了。
+ *          所以 macOS 上钩子还多做一件事（“接力”）：要启动的是这些受保护的 shell / env，或者脚本第一行（#!）写的是它们时，
+ *          改为启动不受保护的同类程序（Homebrew 的 zsh、bash，rfs-run 自带的 env），钩子就能一路传下去。
+ *          对照表由 `rfs-run setup` 找好写进 RFS_HOOK_SHELLS；没有对照表时什么都不换。
  * 环境变量：
  *   RFS_HOOK_ROOT     rfs 挂载根目录；没有设置就什么都不拦截
  *   RFS_RUN_BIN       rfs-run 的路径（代理目录里那份以 rfs-run 命名的 rfs-mounter）
  *   RFS_HOOK_SKIP     追加：这些命令名永远不拦截（逗号分隔）
  *   RFS_HOOK_DISABLE  设置了就整个关闭
+ *   RFS_HOOK_SHELLS   （macOS）接力对照表：`/bin/zsh=/opt/homebrew/bin/zsh:/bin/sh=/opt/homebrew/bin/bash:…`
+ *   RFS_HOOK_PID      （macOS）钩子加载时写入当前进程号，shell 集成脚本据此判断“这个 shell 自己有没有加载钩子”
  *
  * 实现上刻意保持简单：不 malloc（exec 前的子进程里不安全），只用栈；拿不准的情况一律放行原调用。
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <limits.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -53,6 +60,12 @@
 extern char **environ;
 #define ENVIRON environ
 #define HOOK(n) n
+#endif
+
+/* macOS 上才需要“接力”（见文件开头）。测试脚本在 Linux 上用 -DRFS_HOOK_SHELL_MAP 编一份来测这段逻辑；
+ * Linux 的正式版本不包含它，行为和以前完全一样。 */
+#if defined(__APPLE__) && !defined(RFS_HOOK_SHELL_MAP)
+#define RFS_HOOK_SHELL_MAP 1
 #endif
 
 typedef int (*execve_fn)(const char *, char *const[], char *const[]);
@@ -98,6 +111,14 @@ __attribute__((constructor)) static void rfs_hook_init(void) {
             if (strncmp(base, "rfs-mounter", 11) == 0) self_is_runner = 1;
         }
     }
+#ifdef RFS_HOOK_SHELL_MAP
+    {
+        /* 告诉 shell 集成脚本：这个进程加载了钩子（子进程继承到的是父进程的号，对不上就说明它自己没加载） */
+        char pid[24];
+        snprintf(pid, sizeof pid, "%ld", (long)getpid());
+        setenv("RFS_HOOK_PID", pid, 1);
+    }
+#endif
 #ifdef __APPLE__
     /* dyld 的 interpose 不作用于本动态库自己，所以这里直接引用就是系统原来的函数 */
     real_execve = execve;
@@ -166,6 +187,131 @@ static const char *redirect_target(const char *file) {
     return bin;
 }
 
+
+#ifdef RFS_HOOK_SHELL_MAP
+/* ---- 接力：受 SIP 保护的 shell / env 换成不受保护的同类程序（只在 macOS 上启用，见文件开头） ---- */
+
+/* 接力是否开启：有对照表，并且没被用户关掉（rfs-run 自己设的 RFS_HOOK_DISABLE 不算：它启动的程序仍要接力） */
+static const char *shell_map(void) {
+    const char *m = getenv("RFS_HOOK_SHELLS");
+    if (!m || !*m) return NULL;
+    if (getenv("RFS_HOOK_DISABLE") && !self_is_runner) return NULL;
+    return m;
+}
+
+/* 在对照表 `a=b:c=d` 里找 path，找到并且目标可执行就把目标写进 out */
+static int map_lookup(const char *map, const char *path, char out[PATH_MAX]) {
+    size_t pl = strlen(path);
+    const char *p = map;
+    while (*p) {
+        const char *end = strchr(p, ':');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        const char *eq = memchr(p, '=', n);
+        if (eq && (size_t)(eq - p) == pl && strncmp(p, path, pl) == 0) {
+            size_t vl = n - pl - 1;
+            if (vl > 0 && vl < PATH_MAX) {
+                memcpy(out, eq + 1, vl);
+                out[vl] = 0;
+                return access(out, X_OK) == 0;
+            }
+            return 0;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
+/* 按 PATH 找按名字启动的程序（execvp 的规则，只认可执行的普通文件） */
+static int search_path(const char *file, char out[PATH_MAX]) {
+    const char *path = getenv("PATH");
+    if (!path || !*path) path = "/usr/bin:/bin";
+    size_t fl = strlen(file);
+    while (*path) {
+        const char *end = strchr(path, ':');
+        size_t n = end ? (size_t)(end - path) : strlen(path);
+        if (n == 0) { /* 空项 = 当前目录 */
+            if (fl + 3 < PATH_MAX) { out[0] = '.'; out[1] = '/'; memcpy(out + 2, file, fl + 1); }
+        } else if (n + fl + 2 < PATH_MAX) {
+            memcpy(out, path, n);
+            out[n] = '/';
+            memcpy(out + n + 1, file, fl + 1);
+        } else {
+            out[0] = 0;
+        }
+        if (out[0] && access(out, X_OK) == 0) return 1;
+        if (!end) break;
+        path = end + 1;
+    }
+    return 0;
+}
+
+/* 读脚本第一行 `#!解释器 [参数...]`。参数按空白分开，和 macOS 内核的做法一样（Linux 内核把剩下的整段当成一个参数）。
+ * 参数指向 buf 里，最多 MAX_SHEBANG_ARGS 个，多了就不管（交给内核） */
+#define MAX_SHEBANG_ARGS 8
+static int read_shebang(const char *path, char interp[PATH_MAX], char buf[256], char *sargs[MAX_SHEBANG_ARGS], int *nsargs) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, 255);
+    close(fd);
+    if (n < 4 || buf[0] != '#' || buf[1] != '!') return 0;
+    buf[n] = 0;
+    char *nl = memchr(buf, '\n', (size_t)n);
+    if (!nl) return 0; /* 第一行太长：拿不准就不管 */
+    *nl = 0;
+    if (nl > buf && nl[-1] == '\r') nl[-1] = 0;
+    char *p = buf + 2;
+    while (*p == ' ' || *p == '\t') p++;
+    char *q = p;
+    while (*q && *q != ' ' && *q != '\t') q++;
+    size_t il = (size_t)(q - p);
+    if (il == 0 || il >= PATH_MAX) return 0;
+    memcpy(interp, p, il);
+    interp[il] = 0;
+    *nsargs = 0;
+    while (*q) {
+        while (*q == ' ' || *q == '\t') *q++ = 0;
+        if (!*q) break;
+        if (*nsargs >= MAX_SHEBANG_ARGS) return 0;
+        sargs[(*nsargs)++] = q;
+        while (*q && *q != ' ' && *q != '\t') q++;
+    }
+    return 1;
+}
+
+/* 要不要接力。返回 0：不用；1：直接换程序（argv 不变，out 是新程序）；
+ * 2：脚本的解释器要换（out 是新解释器，interp / sargs 是第一行里写的） */
+static int relay_plan(int search, const char *file, char out[PATH_MAX], char resolved[PATH_MAX],
+                      char interp[PATH_MAX], char buf[256], char *sargs[MAX_SHEBANG_ARGS], int *nsargs) {
+    const char *map = shell_map();
+    if (!map || !file || !*file) return 0;
+    const char *path = file;
+    if (search && !strchr(file, '/')) {
+        if (!search_path(file, resolved)) return 0;
+        path = resolved;
+    } else {
+        size_t l = strlen(file);
+        if (l >= PATH_MAX) return 0;
+        memcpy(resolved, file, l + 1);
+    }
+    if (map_lookup(map, path, out)) return 1;
+    if (read_shebang(path, interp, buf, sargs, nsargs) && map_lookup(map, interp, out)) return 2;
+    return 0;
+}
+
+/* 脚本：新的 argv = 解释器 [参数...] 脚本路径 原来的参数...（和内核处理 #! 的方式一样） */
+#define BUILD_SCRIPT_ARGV(nargv, interp, sargs, nsargs, script, argv, argc)      \
+    char *nargv[(argc) + MAX_SHEBANG_ARGS + 3];                                  \
+    do {                                                                         \
+        int i_ = 0;                                                              \
+        nargv[i_++] = (char *)(interp);                                          \
+        for (int k_ = 0; k_ < (nsargs); k_++) nargv[i_++] = (sargs)[k_];         \
+        nargv[i_++] = (char *)(script);                                          \
+        for (int k_ = 1; k_ < (argc); k_++) nargv[i_++] = (argv)[k_];            \
+        nargv[i_] = NULL;                                                        \
+    } while (0)
+#endif
+
 static int count_args(char *const argv[]) {
     int n = 0;
     while (argv && argv[n]) n++;
@@ -190,6 +336,11 @@ static int count_args(char *const argv[]) {
     } while (0)
 
 static int do_execve(int search, const char *file, char *const argv[], char *const envp[]) {
+#ifdef RFS_HOOK_SHELL_MAP
+    /* exec 不换进程号：新程序如果没加载钩子（受 SIP 保护），继承来的 RFS_HOOK_PID 会恰好等于它自己的号，
+     * shell 集成脚本就会误以为钩子已经加载。所以 exec 之前去掉它（加载了钩子的新程序会重新写上） */
+    if (envp == ENVIRON) unsetenv("RFS_HOOK_PID");
+#endif
     if (real_execve) {
         const char *bin = redirect_target(file);
         int argc = count_args(argv);
@@ -197,6 +348,20 @@ static int do_execve(int search, const char *file, char *const argv[], char *con
             BUILD_ARGV(nargv, bin, search, file, argv, argc);
             return real_execve(bin, nargv, envp);
         }
+#ifdef RFS_HOOK_SHELL_MAP
+        if (!bin && argc <= MAX_HOOK_ARGS) {
+            char out[PATH_MAX], resolved[PATH_MAX], interp[PATH_MAX], buf[256], *sargs[MAX_SHEBANG_ARGS];
+            int nsargs = 0;
+            int r = relay_plan(search, file, out, resolved, interp, buf, sargs, &nsargs);
+            if (r == 1) {
+                real_execve(out, argv, envp); /* 失败了就照原样启动 */
+            } else if (r == 2) {
+                BUILD_SCRIPT_ARGV(nargv, interp, sargs, nsargs, resolved, argv, argc);
+                /* argv[0] 是第一行里写的解释器（/bin/sh），新程序按它的名字决定行为（bash 叫 sh 时进入 POSIX 模式） */
+                real_execve(out, nargv, envp);
+            }
+        }
+#endif
     }
     if (search) {
         if (envp == ENVIRON && real_execvp) return real_execvp(file, argv);
@@ -294,6 +459,21 @@ static int do_spawn(int search, pid_t *pid, const char *file,
         /* rfs-run 用确切的路径启动，不需要再按 PATH 搜索 */
         return real_posix_spawn(pid, bin, fa, attr, nargv, envp);
     }
+#ifdef RFS_HOOK_SHELL_MAP
+    if (!bin && argc <= MAX_HOOK_ARGS && real_posix_spawn) {
+        char out[PATH_MAX], resolved[PATH_MAX], interp[PATH_MAX], buf[256], *sargs[MAX_SHEBANG_ARGS];
+        int nsargs = 0;
+        int r = relay_plan(search, file, out, resolved, interp, buf, sargs, &nsargs);
+        if (r == 1) {
+            int e = real_posix_spawn(pid, out, fa, attr, argv, envp);
+            if (e == 0) return 0;
+        } else if (r == 2) {
+            BUILD_SCRIPT_ARGV(nargv, interp, sargs, nsargs, resolved, argv, argc);
+            int e = real_posix_spawn(pid, out, fa, attr, nargv, envp);
+            if (e == 0) return 0;
+        }
+    }
+#endif
     return real(pid, file, fa, attr, argv, envp);
 }
 
