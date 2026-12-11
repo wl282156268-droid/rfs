@@ -1,12 +1,12 @@
 //! 记住每个目录上次是怎么连的：第一次在目录里运行 `rfs-provider rfs://…`，之后在这个目录里直接运行 `rfs-provider` 就行。
 //! 存在 `~/.rfs/provider/<目录路径的哈希>.conf`，是几行 `键=值` 的纯文本，可以随时删掉（`rfs-provider --forget` 也行）。
-//! 里面只有连接地址（含公开的证书指纹）和你给过的选项，没有任何密钥。
+//! 里面只有连接码 / 连接地址（服务器的公钥或证书指纹都是公开信息，不含一次性配对口令）和你给过的选项，没有任何密钥。
 
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
-    /// `rfs://名字@主机:端口#指纹`
+    /// 连接码 `rfs1…`（iroh）或 `rfs://名字@主机:端口#指纹`（直连），都不含口令
     pub url: String,
     /// 共享目录（绝对路径）。
     pub root: String,

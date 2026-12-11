@@ -1,0 +1,16 @@
+[package]
+name = "rfs-net"
+version = "0.5.0"
+edition = "2021"
+description = "rfs 的网络层：iroh（默认，打洞直连 + 中继兜底）和直连 QUIC（--quic）两种连接方式，对上层提供同一套接口"
+
+[dependencies]
+rfs-proto = { path = "../rfs-proto" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+ring = { workspace = true }
+iroh = { workspace = true }

@@ -36,10 +36,11 @@
 - 服务器上没装的命令靠 bash/zsh 的 `command_not_found_handle(r)` → `rfs-run --nf`；PATH 里的同名符号链接是没有 LD_PRELOAD 环境时的补充。
 - 本地端用 `Hello.local_cmds`（本地 PATH 里的命令清单，每 30 秒通过 `InventoryUpdate` 刷新）让服务器知道“本地有没有这个命令”；`--exec-allow '*'` = 任何命令；`--exec-deny` 优先；
   `*` 模式下 `SERVER_ONLY_DEFAULT`（shell、包装器、交互 TUI、系统管理、ssh、这套工具自己）留在服务器上。改这份清单要想清楚：留在服务器 = 失去“本地环境”，放到本地 = 可能破坏服务器侧的工具链。
-- 组成：服务器上的 `rfs-run`（以 cargo、npm 等同名符号链接出现在 PATH 里）→ 本机 unix socket → `rfs-mounter`（`exec.rs`）→ QUIC 新开一条流 → `rfs-provider`（`exec.rs`）在本地启动进程。
+- 组成：服务器上的 `rfs-run`（以 cargo、npm 等同名符号链接出现在 PATH 里）→ 本机 unix socket → `rfs-mounter`（`exec.rs`）→ 连接上新开一条流（iroh 或直连 QUIC，`rfs_net::Conn`）→ `rfs-provider`（`exec.rs`）在本地启动进程。
 - 协议里的 `Op::Exec` 是长流（持续收发 `ExecIn` / `ExecOut`），不是一问一答，也**不能重试**（命令不是幂等的）；流断了本地端必须终止命令。
 - 能不能在本地执行，只由本地端握手里的 `exec_allow`（`--exec-allow`）决定；服务器端和 `rfs-run` 都不做授权，本地端对每个请求自己再校验（白名单、工作目录、环境变量）。
-- **开启 `--exec-allow` 必须同时有 `--pin`**（本地端启动时检查）。不要放宽这条：没有它，冒充服务器的人就能在用户的电脑上执行命令。
+- **开启 `--exec-allow` 必须能确认服务器身份**（本地端启动时检查）：iroh 方式下连接码里的服务器公钥就是确认；直连方式（`rfs://` / `主机:端口`）必须有证书指纹（`--pin`、地址里的 `#指纹` 或 `RFS_PIN`）。
+  不要放宽这条：没有它，冒充服务器的人就能在用户的电脑上执行命令。
 - `rfs-run` 在“不在挂载目录 / 没开启 / 不在白名单 / socket 不可用”时必须退回服务器上运行真正的命令（`Fallback`），保证没开这个功能时和以前完全一样。收到 `Accepted` 之前不要读 stdin。
 - Windows 服务端没有 LD_PRELOAD 的等价物：`rfs-mounter.exe` 按 `local_cmds` 在代理目录里动态生成同名 `rfs-run.exe` 硬链接（`exec.rs::sync_shims`），跳过 System32 里已有的名字；挂载盘里按路径启动的程序拦截不到（README 里写明了）。
 - Windows 服务端也支持：`rfs-run.exe` ↔ `rfs-mounter.exe` 用命名管道（`rfs_proto::exec_pipe_name`），代理是 rfs-run.exe 的同名副本（硬链接），程序按自己的文件名决定身份；
@@ -56,7 +57,17 @@
 
 - **每个平台的包里必须有三个程序**：rfs-provider、rfs-mounter、rfs-run。新增功能时三个平台都要考虑；做不到的地方（Windows 没法拦截按路径启动的程序、macOS 的 SIP）要在 README 的平台表里写明，不能悄悄缺失。
 - **能不用代理就不用代理**：Linux 靠 LD_PRELOAD 钩子，零代理。macOS / Windows 的代理是 rfs-mounter 按 `Hello.local_cmds` **自动生成**的（`exec.rs::sync_shims`），不是人维护的清单；新增“固定命令清单”的做法要三思。
-- **连接要尽量简单**：服务器启动后打印一行 `rfs://[名字@]主机[:端口]#指纹`（`rfs-mounter/src/cli.rs::banner`），provider 粘贴即可，并且按目录记住（`rfs-provider/src/profile.rs`）。`rfs_proto::parse_rfs_url` / `format_rfs_url` 是两端共用的唯一实现，改格式要同时改测试。
+- **连接要尽量简单**：服务器启动后打印一行 `rfs-provider <连接码>`（`rfs-mounter/src/cli.rs::banner`），provider 粘贴即可，并且按目录记住（`rfs-provider/src/profile.rs`，不存一次性口令）。
+  默认是 iroh 连接码 `rfs1…`（`rfs_proto::encode_code` / `decode_code`：base32 + 校验和，含服务器公钥、中继、直连地址、口令、名字）；`-q` 是原来的直连 `rfs://[名字@]主机[:端口]#指纹[.口令]`（`parse_rfs_url` / `format_rfs_url`）。
+  这些都是两端共用的唯一实现，改格式要同时改测试和 `PROTO_VERSION`。
+- **连接层**在 `rfs-net`：`Conn` / `SendS` / `RecvS` 把 iroh 和 quinn 包成一样的接口，上层（`net.rs`、`exec.rs`、provider）不直接用 quinn 或 iroh。
+  iroh 方式：`--relay default` 用 N0 预设（含 n0 的地址发现）；自建中继或 `none` 用 Minimal 预设，不碰任何第三方服务。
+- **认证**（`rfs-mounter/src/auth.rs`）：服务器只接受配对过的电脑。身份 = iroh 公钥（直连方式是客户端证书 DER 的 SHA-256）。
+  `<RFS_IDENTITY_DIR>/authorized` 一行一台：`<身份hex> <名字> <主人|->`，每次连接都重新读；一次性口令在 `pair/`，文件名是口令哈希，用 rename 占用保证只用一次。
+  名字归属：另一台电脑不能用已配对给别人的名字（拒绝新连接，不挤掉旧的）；同一台电脑可以加新名字（主人沿用）。不要退回“名字即身份”。
+- **挂载点只给主人访问**（`fusefs.rs::may_access`）：除了 init/destroy/forget，每个 FUSE 操作开头都要检查 `req.uid()` 是主人或 root；属性里的 uid/gid 用主人的，不用请求者的。新增 FUSE 操作时别漏了这个检查。
+- **修改类操作带基准版本**：写入、截断（`SetLen`）、改时间都带 `base_mtime_ns`，本地改过就返回 Conflict（服务器上是 ESTALE），不能覆盖用户的本地修改。
+- **重命名检查符号链接**（provider `check_links_after_move`）：挪动后会指到导出目录外的相对链接（含目录里的），这次重命名拒绝。
 - **命令历史**：`rfs-run` 在 `common::record` 里记（`L` = 本地执行，`S` = 在挂载里但留在服务器上，和 rfs 无关的不记）；格式和读写在 `rfs-proto`（`HistoryEntry`、`history_*`、`shell_quote` / `shell_split`）。
   shell 集成脚本是 `rfs-run/shell/` 下的真实文件（`include_str!` 内置），`scripts/test-hook.sh` 直接加载它们来测——不要在 Rust 里再复制一份。
   `init.bash` / `init.zsh` 只能由 bash / zsh 加载，会被 sh / dash 读到的配置（rc_block）里不能出现 bash 专用语法。
@@ -64,8 +75,8 @@
 ## 运行注意
 
 - 启动顺序：先启动 `rfs-mounter`（服务器端，Linux），再启动 `rfs-provider`（本地端）。
-- QUIC 走 UDP，SSH 端口转发（TCP）无法代替，本地端必须能用 UDP 直连服务器的监听端口。
-- 当前没有身份认证。监听地址不要直接暴露到公网，见 `README.md` 的安全章节。
+- 默认的 iroh 方式两端都不需要公网 IP；`-q` 直连方式走 UDP，SSH 端口转发（TCP）无法代替，本地端必须能用 UDP 直连服务器的监听端口。
+- 服务器只接受配对过的电脑（`rfs-mounter pair`）。测试脚本用 `scripts/lib-rfs.sh` 拿连接码，`RFS_TEST_MODE=iroh|quic` 选方式。
 
 ## 协作偏好
 

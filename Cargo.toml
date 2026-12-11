@@ -1,5 +1,5 @@
 [workspace]
-members = ["rfs-proto", "rfs-provider", "rfs-mounter", "rfs-run"]
+members = ["rfs-proto", "rfs-net", "rfs-provider", "rfs-mounter", "rfs-run"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -15,3 +15,5 @@ rcgen = "0.13"
 libc = "0.2"
 lru = "0.12"
 ring = "0.17"
+# 默认连接方式：按公钥拨号，打洞直连、打不通走中继（见 rfs-net）
+iroh = "1.7"

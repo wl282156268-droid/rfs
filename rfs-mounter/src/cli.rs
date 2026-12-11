@@ -1,28 +1,39 @@
-//! rfs-mounter 的命令行解析，以及启动时打印给用户的“连接地址”横幅。
+//! rfs-mounter 的命令行解析，以及启动时打印给用户的“怎么连上来”横幅。
 //! 这个文件不依赖任何平台特有的东西，所以三个平台共用，也能在任何系统上跑测试。
 
 use anyhow::{anyhow, Result};
-use rfs_proto::{format_rfs_url, DEFAULT_PORT};
+use rfs_proto::{encode_code, format_rfs_url, ConnectCode, RelayChoice, DEFAULT_PORT, TOKEN_LEN};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 pub const USAGE: &str = concat!(
     "用法：\n",
-    "  rfs-mounter [挂载根目录] [选项]\n",
+    "  rfs-mounter [挂载根目录] [选项]       启动服务器，打印连接码\n",
+    "  rfs-mounter pair [--name 名字] [--owner 用户] [--ttl 分钟]\n",
+    "                                        再配对一台电脑：打印一个新的连接码（服务器要在运行）\n",
+    "  rfs-mounter unpair <名字>             取消用过这个名字的电脑的配对（它之后连不上来）\n",
+    "  rfs-mounter paired                    列出配对过的电脑\n",
     "\n",
-    "什么都不给也行：监听 0.0.0.0:7000，挂载根目录用默认值（Linux/macOS 是 ~/rfs，Windows 是 R:）。\n",
-    "启动后会打印一行 rfs://… 连接地址，把它粘贴给你电脑上的 rfs-provider 就能连上。\n",
+    "什么都不给也行：用 iroh 连接（两端都不需要公网 IP，能打洞就直连，打不通走中继），\n",
+    "挂载根目录用默认值（Linux/macOS 是 ~/rfs，Windows 是 R:）。启动后打印一行 rfs-provider rfs1… 命令，\n",
+    "在你电脑上的项目目录里运行它就行。连接码 10 分钟内有效、只能配对一台电脑；配对过的电脑以后不用再配。\n",
     "\n",
     "选项：\n",
-    "  --port N            监听端口（默认 7000，UDP）\n",
+    "  -q, --quic          用原来的直连方式（QUIC + rfs://…#指纹 连接地址）。服务器需要本地电脑能直接访问的\n",
+    "                      UDP 端口（公网 IP、端口映射或同一内网）\n",
+    "  --relay 中继        iroh 用哪个中继：default（默认，n0 的公共中继）、none（不用中继，只能直连）、\n",
+    "                      或自建 iroh-relay 的地址，如 https://relay.example.com\n",
+    "  --owner 用户        挂载点归谁（服务器上的用户名或 uid）：只有这个用户（和 root）能访问。\n",
+    "                      默认：以 root 运行时是挂载根目录的主人，否则是运行 rfs-mounter 的用户\n",
+    "  --port N            UDP 端口（默认 7000）\n",
     "  --bind IP[:端口]    监听的地址（默认 0.0.0.0）\n",
-    "  --public-host 主机  打印在连接地址里的服务器公网地址或域名（也可以用环境变量 RFS_PUBLIC_HOST）；\n",
-    "                      不给就用检测到的本机地址，检测到的是内网地址时会提醒你换成公网地址\n",
+    "  --public-host 主机  服务器的公网地址或域名（也可以用环境变量 RFS_PUBLIC_HOST）：直连方式写进连接地址；\n",
+    "                      iroh 方式作为额外的直连地址写进连接码\n",
     "\n",
     "旧写法仍然可用：rfs-mounter <监听地址:端口> <挂载根目录>\n",
     "每个本地端连上来后，会被挂载到 <挂载根目录>/<名字>\n",
     "环境变量：RFS_ALLOW=a,b 只允许这些名字；RFS_MAX_MOUNTS=16 名字数量上限；\n",
-    "          RFS_CACHE_MB=256 每个名字的块缓存上限；RFS_IDENTITY_DIR 证书存放目录（默认 ~/.rfs-mounter）；\n",
-    "          RFS_EXEC_SOCK / RFS_EXEC_SOCK_MODE 命令转发的本机 socket 路径和权限；\n",
+    "          RFS_CACHE_MB=256 每个名字的块缓存上限；RFS_IDENTITY_DIR 身份和配对记录目录（默认 ~/.rfs-mounter）；\n",
+    "          RFS_OWNER 同 --owner；RFS_EXEC_SOCK / RFS_EXEC_SOCK_MODE 命令转发的本机 socket 路径和权限；\n",
     "          RFS_SERVER_ONLY=a,b 追加“只在服务器上运行”的命令"
 );
 
@@ -31,27 +42,105 @@ pub struct MounterArgs {
     pub bind: SocketAddr,
     pub root: String,
     pub public_host: Option<String>,
+    /// 用原来的直连 QUIC 方式（`-q` / `--quic`），而不是 iroh。
+    pub quic: bool,
+    pub relay: RelayChoice,
+    pub owner: Option<String>,
 }
 
-/// 解析命令行。支持：
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairArgs {
+    pub name: Option<String>,
+    pub owner: Option<String>,
+    pub ttl_min: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd {
+    Serve(MounterArgs),
+    Pair(PairArgs),
+    Unpair(String),
+    Paired,
+}
+
+/// 默认的配对口令有效期（分钟）。
+pub const DEFAULT_TTL_MIN: u64 = 10;
+
+fn value(long: &str, a: &str, it: &mut std::vec::IntoIter<String>) -> Result<Option<String>> {
+    if a == long {
+        return it.next().map(Some).ok_or_else(|| anyhow!("{long} 后面需要一个值\n{USAGE}"));
+    }
+    Ok(a.strip_prefix(format!("{long}=").as_str()).map(String::from))
+}
+
+/// `--relay` 的值。
+pub fn parse_relay(s: &str) -> Result<RelayChoice> {
+    let t = s.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "default" | "n0" => Ok(RelayChoice::Default),
+        "none" | "off" | "disabled" => Ok(RelayChoice::Disabled),
+        _ if t.starts_with("https://") || t.starts_with("http://") => {
+            if t.len() > 256 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(anyhow!("--relay 地址不合法"));
+            }
+            Ok(RelayChoice::Custom(t.to_string()))
+        }
+        _ => Err(anyhow!("--relay 只能是 default、none 或 http(s):// 开头的中继地址")),
+    }
+}
+
+/// 解析命令行（第一个参数是子命令时按子命令解析）。
+pub fn parse_cmd(args: Vec<String>, default_root: &str) -> Result<Cmd> {
+    match args.first().map(String::as_str) {
+        Some("pair") => parse_pair(args[1..].to_vec()).map(Cmd::Pair),
+        Some("unpair") => match &args[1..] {
+            [n] if !n.starts_with('-') => Ok(Cmd::Unpair(n.clone())),
+            _ => Err(anyhow!("用法：rfs-mounter unpair <名字>")),
+        },
+        Some("paired") if args.len() == 1 => Ok(Cmd::Paired),
+        _ => parse_args(args, default_root).map(Cmd::Serve),
+    }
+}
+
+pub fn parse_pair(args: Vec<String>) -> Result<PairArgs> {
+    let mut p = PairArgs { name: None, owner: None, ttl_min: DEFAULT_TTL_MIN };
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if let Some(v) = value("--name", &a, &mut it)? {
+            rfs_proto::check_mount_name(&v).map_err(|e| anyhow!("--name {v:?} 不合法：{e}"))?;
+            p.name = Some(v);
+        } else if let Some(v) = value("--owner", &a, &mut it)? {
+            p.owner = Some(v);
+        } else if let Some(v) = value("--ttl", &a, &mut it)? {
+            p.ttl_min = v
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|m| (1..=7 * 24 * 60).contains(m))
+                .ok_or_else(|| anyhow!("--ttl 是分钟数，1 到 10080"))?;
+        } else {
+            return Err(anyhow!("不认识的参数 {a}\n{USAGE}"));
+        }
+    }
+    Ok(p)
+}
+
+/// 解析启动服务器的命令行。支持：
 ///   `rfs-mounter`                           默认监听地址和默认挂载根目录
 ///   `rfs-mounter <root>`                    只给挂载根目录
 ///   `rfs-mounter <addr:port>`               只给监听地址（旧写法省略了目录时）
 ///   `rfs-mounter <addr:port> <root>`        旧写法
-///   `rfs-mounter [<root>] --port N --bind IP[:端口] --public-host 主机`
+///   `rfs-mounter [<root>] -q --port N --bind IP[:端口] --public-host 主机 --relay R --owner U`
 pub fn parse_args(args: Vec<String>, default_root: &str) -> Result<MounterArgs> {
     let mut port: Option<u16> = None;
     let mut bind_opt: Option<String> = None;
     let mut public_host: Option<String> = None;
+    let mut quic = false;
+    let mut relay: Option<RelayChoice> = None;
+    let mut owner: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        let value = |long: &str, a: &str, it: &mut std::vec::IntoIter<String>| -> Result<Option<String>> {
-            if a == long {
-                return it.next().map(Some).ok_or_else(|| anyhow!("{long} 后面需要一个值\n{USAGE}"));
-            }
-            Ok(a.strip_prefix(format!("{long}=").as_str()).map(String::from))
-        };
         if let Some(v) = value("--port", &a, &mut it)? {
             port = Some(
                 v.trim()
@@ -64,13 +153,22 @@ pub fn parse_args(args: Vec<String>, default_root: &str) -> Result<MounterArgs> 
             bind_opt = Some(v);
         } else if let Some(v) = value("--public-host", &a, &mut it)? {
             public_host = Some(v);
+        } else if let Some(v) = value("--relay", &a, &mut it)? {
+            relay = Some(parse_relay(&v)?);
+        } else if let Some(v) = value("--owner", &a, &mut it)? {
+            owner = Some(v);
+        } else if a == "-q" || a == "--quic" {
+            quic = true;
         } else if a == "-h" || a == "--help" {
             return Err(anyhow!(USAGE));
-        } else if a.starts_with("--") {
+        } else if a.starts_with('-') && a.len() > 1 {
             return Err(anyhow!("不认识的选项 {a}\n{USAGE}"));
         } else {
             pos.push(a);
         }
+    }
+    if quic && relay.is_some() {
+        return Err(anyhow!("--relay 只用于 iroh 连接，和 -q/--quic 不能一起用"));
     }
 
     let mut bind: Option<SocketAddr> = None;
@@ -108,7 +206,14 @@ pub fn parse_args(args: Vec<String>, default_root: &str) -> Result<MounterArgs> 
     if let Some(p) = port {
         bind.set_port(p);
     }
-    Ok(MounterArgs { bind, root: root.unwrap_or_else(|| default_root.to_string()), public_host })
+    Ok(MounterArgs {
+        bind,
+        root: root.unwrap_or_else(|| default_root.to_string()),
+        public_host,
+        quic,
+        relay: relay.unwrap_or(RelayChoice::Default),
+        owner,
+    })
 }
 
 fn is_private(ip: &IpAddr) -> bool {
@@ -128,13 +233,13 @@ fn is_private(ip: &IpAddr) -> bool {
 }
 
 /// 猜一个本机地址：本机对外的那块网卡的 IP（不会真的发出任何数据包）。
-fn guess_local_ip() -> Option<IpAddr> {
+pub fn guess_local_ip() -> Option<IpAddr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("8.8.8.8:80").ok()?;
     s.local_addr().ok().map(|a| a.ip())
 }
 
-/// 连接地址里该写什么主机：返回 (主机, 提醒)。
+/// 直连地址里该写什么主机：返回 (主机, 提醒)。
 /// 优先级：`--public-host` / `RFS_PUBLIC_HOST` > 监听地址（如果不是 0.0.0.0）> 检测到的本机公网地址；
 /// 检测到的是内网地址时照用（同一内网、Tailscale 里能直接连），并提醒从外网连接要换地址；什么都检测不到时写成占位符。
 pub fn host_for_url(args: &MounterArgs, env_host: Option<&str>, guessed: Option<IpAddr>) -> (String, Option<String>) {
@@ -150,7 +255,8 @@ pub fn host_for_url(args: &MounterArgs, env_host: Option<&str>, guessed: Option<
             ip.to_string(),
             Some(format!(
                 "上面的 {ip} 是内网地址：只有同一内网（或 Tailscale 等虚拟网）里的电脑能直接用它连上来；\
-                 从别处连接请把它换成这台服务器的公网 IP 或域名，下次可以用 --public-host 或环境变量 RFS_PUBLIC_HOST 直接写进去。"
+                 从别处连接请把它换成这台服务器的公网 IP 或域名，下次可以用 --public-host 或环境变量 RFS_PUBLIC_HOST 直接写进去。\
+                 没有公网 IP 的话，去掉 -q 改用 iroh 连接（默认），不需要公网 IP。"
             )),
         ),
         None => (
@@ -160,23 +266,61 @@ pub fn host_for_url(args: &MounterArgs, env_host: Option<&str>, guessed: Option<
     }
 }
 
-/// 启动成功后打印的横幅：一行可以直接粘贴的连接地址 + 最常见的连不上的原因。
-pub fn banner(args: &MounterArgs, fingerprint_hex: &str, env_host: Option<&str>) -> String {
-    let (host, warn) = host_for_url(args, env_host, guess_local_ip());
-    let url = format_rfs_url(None, &host, args.bind.port(), fingerprint_hex);
+/// 把口令和名字填进“连接方式”模板（服务器运行时保存在身份目录的 endpoint.addr 里）：
+/// iroh 下模板是不带口令的连接码，直连下是不带口令的 rfs:// 地址。
+pub fn fill_template(template: &str, token: &[u8; TOKEN_LEN], name: Option<&str>) -> Result<String> {
+    let t = template.trim();
+    if t.get(..6).map(|p| p.eq_ignore_ascii_case("rfs://")).unwrap_or(false) {
+        let u = rfs_proto::parse_rfs_url(t).map_err(|e| anyhow!("endpoint.addr 内容不对：{e}"))?;
+        let pin = u.pin.ok_or_else(|| anyhow!("endpoint.addr 里没有证书指纹"))?;
+        Ok(format_rfs_url(name, &u.host, u.port, &pin, Some(token)))
+    } else {
+        let mut c = rfs_proto::decode_code(t).map_err(|e| anyhow!("endpoint.addr 内容不对：{e}"))?;
+        c.token = Some(*token);
+        c.name = name.map(String::from);
+        Ok(encode_code(&c))
+    }
+}
+
+/// iroh 方式的连接码模板（不带口令）。
+pub fn iroh_template(server: [u8; 32], relay: &RelayChoice, addrs: Vec<SocketAddr>) -> String {
+    encode_code(&ConnectCode { server, relay: relay.clone(), addrs, token: None, name: None })
+}
+
+/// 启动成功后打印的横幅：一行可以直接粘贴的命令 + 有效期 + 常见问题。
+/// `connect`：已经带好口令的连接码（iroh）或连接地址（直连）；`warn`：要提醒用户的话。
+pub fn banner(args: &MounterArgs, connect: &str, warn: Option<&str>, ttl_min: u64) -> String {
     let line = "─".repeat(66);
     let mut s = String::new();
     s.push_str(&format!("{line}\n"));
-    s.push_str("rfs-mounter 已启动。在【你的电脑】上，进入要共享的项目目录，运行：\n\n");
-    s.push_str(&format!("    rfs-provider {url}\n\n"));
-    s.push_str("想让服务器上的命令也在你的电脑上执行，再加一个  --exec  ：服务器这边会在它连上时自动设置好（见 README）。\n");
+    if args.quic {
+        s.push_str("rfs-mounter 已启动（直连方式）。在【你的电脑】上，进入要共享的项目目录，运行：\n\n");
+    } else {
+        s.push_str("rfs-mounter 已启动。在【你的电脑】上，进入要共享的项目目录，运行：\n\n");
+    }
+    s.push_str(&format!("    rfs-provider {connect}\n\n"));
+    s.push_str(&format!(
+        "这一行 {ttl_min} 分钟内有效，只能配对一台电脑；配对过的电脑以后在项目目录里直接运行 rfs-provider 就行。\n"
+    ));
+    s.push_str("要再配对一台电脑：rfs-mounter pair    想让服务器上的命令在你的电脑上执行：再加 --exec（见 README）。\n");
     if let Some(w) = warn {
         s.push_str(&format!("注意：{w}\n"));
     }
-    s.push_str(&format!(
-        "连不上时先检查：服务器的防火墙 / 云服务商的安全组有没有放行 UDP {}（不是 TCP）。\n",
-        args.bind.port()
-    ));
+    if args.quic {
+        s.push_str(&format!(
+            "连不上时先检查：服务器的防火墙 / 云服务商的安全组有没有放行 UDP {}（不是 TCP）。\n",
+            args.bind.port()
+        ));
+    } else {
+        match &args.relay {
+            RelayChoice::Disabled => s.push_str(&format!(
+                "没有用中继（--relay none）：你的电脑要能直接访问这台服务器的 UDP {}。\n",
+                args.bind.port()
+            )),
+            RelayChoice::Custom(u) => s.push_str(&format!("中继：{u}\n")),
+            RelayChoice::Default => {}
+        }
+    }
     s.push_str(&format!("{line}\n"));
     s
 }
@@ -193,6 +337,8 @@ mod tests {
     fn defaults_and_old_forms() {
         let a = parse_args(v(&[]), "/home/x/rfs").unwrap();
         assert_eq!((a.bind, a.root.as_str(), a.public_host), ("0.0.0.0:7000".parse().unwrap(), "/home/x/rfs", None));
+        assert!(!a.quic);
+        assert_eq!(a.relay, RelayChoice::Default);
         // 只给目录
         let a = parse_args(v(&["/srv/rfs"]), "/d").unwrap();
         assert_eq!((a.bind.port(), a.root.as_str()), (7000, "/srv/rfs"));
@@ -215,9 +361,40 @@ mod tests {
         for bad in [
             &["--port", "0"][..], &["--port", "x"], &["--port"], &["--bind", "nothost"], &["--wat"],
             &["a", "b", "c"], &["notaddr", "/r"], &["0.0.0.0:7000", "/r", "--bind", "1.2.3.4"], &["-h"],
+            &["-x"], &["--relay", "ftp://x"], &["-q", "--relay", "none"],
         ] {
             assert!(parse_args(v(bad), "/d").is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn quic_flag_relay_owner() {
+        // 直连方式：短参数和长参数一样
+        for f in ["-q", "--quic"] {
+            let a = parse_args(v(&[f, "/r"]), "/d").unwrap();
+            assert!(a.quic, "{f}");
+            assert_eq!(a.root, "/r");
+        }
+        let a = parse_args(v(&["--relay", "none"]), "/d").unwrap();
+        assert_eq!(a.relay, RelayChoice::Disabled);
+        let a = parse_args(v(&["--relay=https://relay.example.com", "--owner", "alice"]), "/d").unwrap();
+        assert_eq!(a.relay, RelayChoice::Custom("https://relay.example.com".into()));
+        assert_eq!(a.owner.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn subcommands() {
+        assert_eq!(parse_cmd(v(&["paired"]), "/d").unwrap(), Cmd::Paired);
+        assert_eq!(parse_cmd(v(&["unpair", "bob"]), "/d").unwrap(), Cmd::Unpair("bob".into()));
+        assert!(parse_cmd(v(&["unpair"]), "/d").is_err());
+        let p = parse_cmd(v(&["pair", "--name", "alice", "--ttl", "30", "--owner=alice"]), "/d").unwrap();
+        assert_eq!(p, Cmd::Pair(PairArgs { name: Some("alice".into()), owner: Some("alice".into()), ttl_min: 30 }));
+        assert_eq!(parse_cmd(v(&["pair"]), "/d").unwrap(), Cmd::Pair(PairArgs { name: None, owner: None, ttl_min: 10 }));
+        for bad in [&["pair", "--ttl", "0"][..], &["pair", "--name", "a b"], &["pair", "x"]] {
+            assert!(parse_cmd(v(bad), "/d").is_err(), "{bad:?}");
+        }
+        // 目录叫 pair 的话要写成 ./pair
+        assert!(matches!(parse_cmd(v(&["./pair"]), "/d").unwrap(), Cmd::Serve(_)));
     }
 
     #[test]
@@ -252,17 +429,40 @@ mod tests {
     }
 
     #[test]
-    fn banner_contains_a_pasteable_url() {
-        let mut a = parse_args(v(&["--port", "7100"]), "/d").unwrap();
-        a.public_host = Some("203.0.113.5".into());
+    fn templates_get_token_and_name() {
+        let tok = [0x11u8; TOKEN_LEN];
+        // 直连
         let fp = "ab".repeat(32);
-        let b = banner(&a, &fp, None);
-        assert!(b.contains(&format!("rfs-provider rfs://203.0.113.5:7100#{fp}")), "{b}");
-        assert!(b.contains("UDP 7100"));
+        let t = format_rfs_url(None, "203.0.113.5", 7100, &fp, None);
+        let s = fill_template(&t, &tok, Some("alice")).unwrap();
+        let u = rfs_proto::parse_rfs_url(&s).unwrap();
+        assert_eq!((u.name.as_deref(), u.host.as_str(), u.port), (Some("alice"), "203.0.113.5", 7100));
+        assert_eq!((u.pin.as_deref(), u.token), (Some(fp.as_str()), Some(tok)));
+        // iroh
+        let t = iroh_template([9u8; 32], &RelayChoice::Disabled, vec!["10.0.0.2:7000".parse().unwrap()]);
+        let s = fill_template(&t, &tok, None).unwrap();
+        let c = rfs_proto::decode_code(&s).unwrap();
+        assert_eq!((c.server, c.token, c.name), ([9u8; 32], Some(tok), None));
+        assert_eq!(c.addrs.len(), 1);
+    }
+
+    #[test]
+    fn banner_contains_a_pasteable_command() {
+        let a = parse_args(v(&["-q", "--port", "7100"]), "/d").unwrap();
+        let fp = "ab".repeat(32);
+        let url = format_rfs_url(None, "203.0.113.5", 7100, &fp, Some(&[1u8; TOKEN_LEN]));
+        let b = banner(&a, &url, None, 10);
+        assert!(b.contains(&format!("rfs-provider {url}")), "{b}");
+        assert!(b.contains("UDP 7100") && b.contains("直连"));
         // 横幅里的地址能被协议层原样解析回来
         let line = b.lines().find(|l| l.contains("rfs://")).unwrap();
-        let url = line.split_whitespace().last().unwrap();
-        let u = rfs_proto::parse_rfs_url(url).unwrap();
+        let u = rfs_proto::parse_rfs_url(line.split_whitespace().last().unwrap()).unwrap();
         assert_eq!((u.host.as_str(), u.port, u.pin.as_deref()), ("203.0.113.5", 7100, Some(fp.as_str())));
+        // iroh
+        let a = parse_args(v(&[]), "/d").unwrap();
+        let code = fill_template(&iroh_template([2u8; 32], &RelayChoice::Default, vec![]), &[3u8; TOKEN_LEN], None).unwrap();
+        let b = banner(&a, &code, None, 10);
+        let line = b.lines().find(|l| l.contains("rfs1")).unwrap();
+        assert!(rfs_proto::decode_code(line.split_whitespace().last().unwrap()).is_ok());
     }
 }

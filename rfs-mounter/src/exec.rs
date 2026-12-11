@@ -723,7 +723,7 @@ where
         }
     }
     // 不论谁先结束，都重置这条流：本地端读到错误就会终止还没结束的命令
-    let _ = qtx.reset(0u32.into());
+    qtx.reset(0);
 
     // 命令可能改了很多本地文件（target/、node_modules/ ……）：丢掉缓存，之后重新读取
     slot.core.reset_caches();

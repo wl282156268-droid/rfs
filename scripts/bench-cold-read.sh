@@ -20,6 +20,7 @@
 set -u
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq fuse3 libfuse3-dev pkg-config iproute2 >/dev/null 2>&1
+. "$(dirname "$0")/lib-rfs.sh"
 cargo build --release -p rfs-mounter -p rfs-provider 2>&1 | grep -E "^error|Finished"
 N=${N:-5}
 now(){ date +%s%3N; }
@@ -29,8 +30,8 @@ mn(){ sort -n | head -1; }
 mx(){ sort -n | tail -1; }
 
 rm -rf /tmp/export /tmp/state; mkdir -p /tmp/export /tmp/state /mnt/rfs
-RUST_LOG=rfs_mounter=debug ./target/release/rfs-mounter 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; sleep 2
-./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3
+rm -rf "$RFS_IDENTITY_DIR"; RUST_LOG=rfs_mounter=debug $MOUNTER $MFLAGS 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; wait_mounter; CODE=$(pair_code)
+$PROVIDER "$CODE" /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3
 
 echo "fuse max_write: $(sed 's/\x1b\[[0-9;]*m//g' /tmp/m.log | grep -o 'fuse max_write set to [0-9]*')"
 echo "scenario,size,run,ms,rpcs,bytes"

@@ -1,6 +1,7 @@
 set -u
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq fuse3 libfuse3-dev pkg-config iproute2 >/dev/null 2>&1
+. "$(dirname "$0")/lib-rfs.sh"
 cargo build --release -p rfs-mounter -p rfs-provider 2>&1 | grep -E "^error|Finished"
 strip(){ sed 's/\x1b\[[0-9;]*m//g'; }
 PASS=0; FAIL=0
@@ -8,8 +9,8 @@ ok(){ echo "  PASS: $1"; PASS=$((PASS+1)); }
 bad(){ echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 now(){ date +%s%3N; }
 start(){ rm -rf /tmp/export /tmp/state; mkdir -p /tmp/export /tmp/state /mnt/rfs
-  ./target/release/rfs-mounter 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; sleep 2
-  ./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3; }
+  rm -rf "$RFS_IDENTITY_DIR"; $MOUNTER $MFLAGS 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; wait_mounter; CODE=$(pair_code)
+  $PROVIDER "$CODE" /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3; }
 stop(){ kill -INT $PPID2 2>/dev/null; sleep 1; kill -INT $MPID 2>/dev/null; sleep 2; umountt; }
 umountt(){ mountpoint -q /mnt/rfs && fusermount3 -u /mnt/rfs 2>/dev/null; true; }
 netem(){ tc qdisc replace dev lo root netem "$@"; }
@@ -60,7 +61,7 @@ start
 echo "v1" > /tmp/export/rc.txt; sleep 2; cat /mnt/rfs/rc.txt >/dev/null
 kill -INT $PPID2; sleep 2
 echo "v2 local-while-offline" > /tmp/export/rc.txt
-./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state --name rfs > /tmp/p2.log 2>&1 & PPID2=$!; sleep 4
+$PROVIDER "$CODE" /tmp/export /tmp/state --name rfs > /tmp/p2.log 2>&1 & PPID2=$!; sleep 4
 echo "remote while back" >> /mnt/rfs/rc.txt 2>/dev/null; rc=$?
 [ $rc -ne 0 ] && ok "断线期间本地修改被拒绝远端写入(ESTALE)" || bad "断线期间本地修改被覆盖"
 [ "$(cat /tmp/export/rc.txt)" = "v2 local-while-offline" ] && ok "本地修改保留" || bad "本地修改被覆盖"

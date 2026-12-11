@@ -6,6 +6,7 @@
 
 use crate::cache::{join, parent_of, TTL};
 use crate::fscore::{Core, FsErr};
+use crate::hub::Owner;
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
@@ -87,11 +88,19 @@ fn to_attr(ino: u64, e: &Entry, uid: u32, gid: u32) -> FileAttr {
 pub struct RfsFs {
     core: Arc<Core>,
     rt: Handle,
+    /// 挂载点的主人：所有文件都显示成归他所有，也只有他（和 root）能访问。
+    owner: Owner,
 }
 
 impl RfsFs {
-    pub fn new(core: Arc<Core>, rt: Handle) -> Self {
-        Self { core, rt }
+    pub fn new(core: Arc<Core>, rt: Handle, owner: Owner) -> Self {
+        Self { core, rt, owner }
+    }
+
+    /// 服务器上的其他账号不能碰这个挂载点：它代表的是某个人自己电脑上的文件。
+    /// （以前所有文件都显示成“归访问者所有”，再加上 allow_other，等于服务器上的任何账号都能读写。）
+    fn allowed(&self, req: &Request<'_>) -> bool {
+        may_access(self.owner, req.uid())
     }
 
     /// 把一次文件操作交给 tokio 执行。任务如果 panic 会记一条错误日志
@@ -130,8 +139,12 @@ impl Filesystem for RfsFs {
     }
 
     fn lookup(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
-        let (uid, gid) = (req.uid(), req.gid());
+        let (uid, gid) = (self.owner.uid, self.owner.gid);
         let name = name.to_string_lossy().into_owned();
         self.go(async move {
             let Some(pp) = core.path_of(parent) else {
@@ -156,8 +169,12 @@ impl Filesystem for RfsFs {
     }
 
     fn getattr(&mut self, req: &Request<'_>, ino: u64, reply: ReplyAttr) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
-        let (uid, gid) = (req.uid(), req.gid());
+        let (uid, gid) = (self.owner.uid, self.owner.gid);
         self.go(async move {
             let Some(path) = core.path_of(ino) else {
                 reply.error(libc::ENOENT);
@@ -188,10 +205,14 @@ impl Filesystem for RfsFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        // 支持：截断、chmod、改访问/修改时间。chown（uid/gid）忽略：所有文件在这里都显示为访问者所有。
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
+        // 支持：截断、chmod、改访问/修改时间。chown（uid/gid）忽略：所有文件在这里都显示为挂载点主人所有。
         // 顺序：先截断，再改权限，最后改时间——这样 `cp -p` / `tar` 设好的修改时间不会被截断冲掉。
         let core = self.core.clone();
-        let (uid, gid) = (req.uid(), req.gid());
+        let (uid, gid) = (self.owner.uid, self.owner.gid);
         let (atime, mtime) = (to_set_time(atime), to_set_time(mtime));
         self.go(async move {
             let Some(path) = core.path_of(ino) else {
@@ -228,7 +249,11 @@ impl Filesystem for RfsFs {
         });
     }
 
-    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+    fn readlink(&mut self, req: &Request<'_>, ino: u64, reply: ReplyData) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         self.go(async move {
             let Some(path) = core.path_of(ino) else {
@@ -250,8 +275,12 @@ impl Filesystem for RfsFs {
         target: &Path,
         reply: ReplyEntry,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
-        let (uid, gid) = (req.uid(), req.gid());
+        let (uid, gid) = (self.owner.uid, self.owner.gid);
         let name = link_name.to_string_lossy().into_owned();
         let target = target.to_string_lossy().into_owned();
         self.go(async move {
@@ -266,7 +295,11 @@ impl Filesystem for RfsFs {
         });
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+    fn open(&mut self, req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         self.go(async move {
             let Some(path) = core.path_of(ino) else {
@@ -282,7 +315,7 @@ impl Filesystem for RfsFs {
 
     fn release(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         ino: u64,
         _fh: u64,
         _flags: i32,
@@ -290,6 +323,10 @@ impl Filesystem for RfsFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         if let Some(path) = self.core.path_of(ino) {
             self.core.release(&path);
         }
@@ -298,7 +335,7 @@ impl Filesystem for RfsFs {
 
     fn read(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         ino: u64,
         _fh: u64,
         offset: i64,
@@ -307,6 +344,10 @@ impl Filesystem for RfsFs {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         self.go(async move {
             let Some(path) = core.path_of(ino) else {
@@ -322,7 +363,7 @@ impl Filesystem for RfsFs {
 
     fn write(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         ino: u64,
         _fh: u64,
         offset: i64,
@@ -332,6 +373,10 @@ impl Filesystem for RfsFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         let data = data.to_vec();
         self.go(async move {
@@ -348,24 +393,32 @@ impl Filesystem for RfsFs {
 
     fn flush(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         _ino: u64,
         _fh: u64,
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         // 直写，数据早已在本地端
         reply.ok();
     }
 
     fn fsync(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         ino: u64,
         _fh: u64,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         self.go(async move {
             let Some(path) = core.path_of(ino) else {
@@ -381,12 +434,16 @@ impl Filesystem for RfsFs {
 
     fn readdir(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         ino: u64,
         _fh: u64,
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         self.go(async move {
             let Some(path) = core.path_of(ino) else {
@@ -428,8 +485,12 @@ impl Filesystem for RfsFs {
         _flags: i32,
         reply: ReplyCreate,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
-        let (uid, gid) = (req.uid(), req.gid());
+        let (uid, gid) = (self.owner.uid, self.owner.gid);
         let name = name.to_string_lossy().into_owned();
         self.go(async move {
             let Some(pp) = core.path_of(parent) else {
@@ -452,8 +513,12 @@ impl Filesystem for RfsFs {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
-        let (uid, gid) = (req.uid(), req.gid());
+        let (uid, gid) = (self.owner.uid, self.owner.gid);
         let name = name.to_string_lossy().into_owned();
         self.go(async move {
             let Some(pp) = core.path_of(parent) else {
@@ -467,7 +532,11 @@ impl Filesystem for RfsFs {
         });
     }
 
-    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         let name = name.to_string_lossy().into_owned();
         self.go(async move {
@@ -482,7 +551,11 @@ impl Filesystem for RfsFs {
         });
     }
 
-    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         let core = self.core.clone();
         let name = name.to_string_lossy().into_owned();
         self.go(async move {
@@ -499,7 +572,7 @@ impl Filesystem for RfsFs {
 
     fn rename(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         newparent: u64,
@@ -507,6 +580,10 @@ impl Filesystem for RfsFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         if flags != 0 {
             reply.error(libc::EINVAL); // 暂不支持 RENAME_EXCHANGE / RENAME_NOREPLACE
             return;
@@ -534,33 +611,49 @@ impl Filesystem for RfsFs {
     fn forget(&mut self, _req: &Request<'_>, _ino: u64, _nlookup: u64) {}
 
     // 访达、预览、NFS 客户端会频繁调用下面这些；fuser 默认回 ENOSYS，FUSE-T 对此很敏感，所以显式回应。
-    fn access(&mut self, _req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
+    fn access(&mut self, req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         reply.ok();
     }
 
     fn fsyncdir(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         _ino: u64,
         _fh: u64,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         reply.ok();
     }
 
     fn getxattr(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         _ino: u64,
         _name: &OsStr,
         _size: u32,
         reply: ReplyXattr,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         reply.error(ENOATTR);
     }
 
-    fn listxattr(&mut self, _req: &Request<'_>, _ino: u64, size: u32, reply: ReplyXattr) {
+    fn listxattr(&mut self, req: &Request<'_>, _ino: u64, size: u32, reply: ReplyXattr) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         if size == 0 {
             reply.size(0);
         } else {
@@ -571,7 +664,7 @@ impl Filesystem for RfsFs {
     // 不保存扩展属性：设置时假装成功（访达新建文件夹、拷贝文件时会写 FinderInfo 等），读取时报“没有”。
     fn setxattr(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         _ino: u64,
         _name: &OsStr,
         _value: &[u8],
@@ -579,15 +672,46 @@ impl Filesystem for RfsFs {
         _position: u32,
         reply: ReplyEmpty,
     ) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         reply.ok();
     }
 
-    fn removexattr(&mut self, _req: &Request<'_>, _ino: u64, _name: &OsStr, reply: ReplyEmpty) {
+    fn removexattr(&mut self, req: &Request<'_>, _ino: u64, _name: &OsStr, reply: ReplyEmpty) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         reply.error(ENOATTR);
     }
 
-    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+    fn statfs(&mut self, req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        if !self.allowed(req) {
+            reply.error(libc::EACCES);
+            return;
+        }
         // 本地端磁盘的真实容量还没有传过来，这里先报一个足够大的假值，避免有的程序因为“没有空间”而拒绝写入
         reply.statfs(1 << 24, 1 << 23, 1 << 23, 1 << 20, 1 << 19, 4096, 255, 4096);
+    }
+}
+
+/// 只有挂载点的主人（和 root）能访问：服务器上的其他账号一律拒绝。
+fn may_access(owner: Owner, uid: u32) -> bool {
+    uid == owner.uid || uid == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_and_root_get_in() {
+        let o = Owner { uid: 1000, gid: 1000 };
+        assert!(may_access(o, 1000));
+        assert!(may_access(o, 0));
+        assert!(!may_access(o, 1001));
+        assert!(!may_access(o, 65534));
     }
 }

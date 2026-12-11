@@ -1,8 +1,9 @@
-//! 与本地端之间的 QUIC 连接状态，以及“带重试的请求/应答”。
+//! 与本地端之间的连接状态（iroh 或直连 QUIC，见 rfs-net），以及“带重试的请求/应答”。
 //!
 //! 重试思路：每个请求带着固定的序号反复发，直到成功或超时。
 //! 本地端对重复序号只确认、不重复执行，所以重发是安全的。
 
+use rfs_net::{Conn, RecvS, SendS};
 use rfs_proto::{read_frame, write_frame, Op, Reply, Request, Response};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -19,8 +20,8 @@ pub enum NetErr {
 }
 
 pub struct Net {
-    conn_tx: watch::Sender<Option<quinn::Connection>>,
-    conn_rx: watch::Receiver<Option<quinn::Connection>>,
+    conn_tx: watch::Sender<Option<Conn>>,
+    conn_rx: watch::Receiver<Option<Conn>>,
     locked: AtomicBool,
     next_seq: AtomicU64,
     /// 修改操作串行发送，保证序号按顺序到达本地端。
@@ -84,18 +85,23 @@ impl Net {
 
     /// 在当前连接上开一条新的双向流（执行命令用，不重试：命令不是幂等的）。
     /// 还没连上时最多等 10 秒（本地端可能正在重连）。
-    pub async fn open_stream(&self) -> Result<(quinn::SendStream, quinn::RecvStream), NetErr> {
+    pub async fn open_stream(&self) -> Result<(SendS, RecvS), NetErr> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let conn = self.conn(deadline).await?;
         conn.open_bi().await.map_err(|_| NetErr::Down)
     }
 
-    pub fn replace_conn(&self, new: Option<quinn::Connection>) -> Option<quinn::Connection> {
+    pub fn replace_conn(&self, new: Option<Conn>) -> Option<Conn> {
         self.conn_tx.send_replace(new)
     }
 
-    pub fn is_current(&self, c: &quinn::Connection) -> bool {
+    pub fn is_current(&self, c: &Conn) -> bool {
         self.conn_rx.borrow().as_ref().map(|cur| cur.stable_id()) == Some(c.stable_id())
+    }
+
+    /// 当前连接（还活着的话）。
+    pub fn current(&self) -> Option<Conn> {
+        self.conn_rx.borrow().clone().filter(|c| c.close_reason().is_none())
     }
 
     pub fn set_locked(&self, v: bool) {
@@ -108,7 +114,7 @@ impl Net {
         self.next_seq.fetch_max(at_least, Ordering::SeqCst);
     }
 
-    async fn conn(&self, deadline: Instant) -> Result<quinn::Connection, NetErr> {
+    async fn conn(&self, deadline: Instant) -> Result<Conn, NetErr> {
         let mut rx = self.conn_rx.clone();
         loop {
             if self.locked.load(Ordering::SeqCst) {

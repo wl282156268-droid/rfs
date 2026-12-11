@@ -10,9 +10,8 @@ use rfs_proto::{
     check_exec_cmd, check_exec_entry, check_mount_name, read_frame, InventoryUpdate, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
     SetTime, BYE_CODE, MAX_READ, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rfs_net::{Conn, Dialer};
+use rfs_proto::{ConnectCode, TOKEN_LEN};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -456,6 +455,89 @@ impl Provider {
         true
     }
 
+    /// 位于 `new_parent` 目录里的链接 `target` 是否安全（不会把跟随它的程序带出导出目录）。
+    /// - 严格的字面检查通过（只有开头的 `..`）：安全；
+    /// - 绝对路径：只看它实际解析到哪里（`link` 是链接现在的位置，位置不影响绝对路径的解析）；
+    /// - 其余（中间带 `..`）：字面不越界、并且从新位置实际解析也在导出目录里（`check_real` 时）。
+    fn link_ok_at(&self, link: &Path, new_parent: &Path, target: &Path, check_real: bool) -> bool {
+        if target.is_absolute() || target.has_root() {
+            return std::fs::canonicalize(link).map(|t| t.starts_with(&self.root)).unwrap_or(false);
+        }
+        if self.link_target_inside(new_parent, target, true) {
+            return true;
+        }
+        check_real
+            && self.link_target_inside(new_parent, target, false)
+            && std::fs::canonicalize(new_parent.join(target)).map(|t| t.starts_with(&self.root)).unwrap_or(false)
+    }
+
+    /// 重命名 `a` → `b` 之前检查：挪过去之后，它（或它里面）的符号链接还在导出目录之内。
+    fn check_links_after_move(&self, a: &Path, b: &Path) -> R<()> {
+        let md = std::fs::symlink_metadata(a)?;
+        let bparent = b.parent().ok_or_else(|| Fail::new(Code::Invalid, "bad path"))?;
+        let denied = |what: &Path| {
+            Fail::new(
+                Code::Denied,
+                format!(
+                    "rename refused: symlink {} would point outside the export root at its new location",
+                    what.strip_prefix(&self.root).unwrap_or(what).display()
+                ),
+            )
+        };
+        if md.file_type().is_symlink() {
+            let target = std::fs::read_link(a)?;
+            if !self.link_ok_at(a, bparent, &target, true) {
+                return Err(denied(a));
+            }
+            return Ok(());
+        }
+        if !md.is_dir() {
+            return Ok(());
+        }
+        // 目录：只有挪到更浅的地方，里面链接开头的 `..` 才可能越界；同一层或更深不会。
+        let depth = |p: &Path| p.strip_prefix(&self.root).map(|r| r.components().count()).unwrap_or(0);
+        if depth(b) >= depth(a) {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let dev = {
+            use std::os::unix::fs::MetadataExt;
+            md.dev()
+        };
+        let mut stack = vec![a.to_path_buf()];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            for ent in std::fs::read_dir(&dir)? {
+                let ent = ent?;
+                seen += 1;
+                if seen > 200_000 {
+                    return Err(Fail::new(Code::Denied, "rename refused: directory too large to check for symlinks"));
+                }
+                let path = ent.path();
+                let m = std::fs::symlink_metadata(&path)?;
+                if m.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path)?;
+                    let rel_parent = dir.strip_prefix(a).unwrap_or(Path::new(""));
+                    let new_parent = b.join(rel_parent);
+                    // 新位置的父目录还不存在，无法实际解析：只接受严格的字面检查（或绝对路径）
+                    if !self.link_ok_at(&path, &new_parent, &target, false) {
+                        return Err(denied(&path));
+                    }
+                } else if m.is_dir() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if m.dev() != dev {
+                            continue; // 挂着别的文件系统：不导出，也不往里走
+                        }
+                    }
+                    stack.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 创建符号链接前检查目标。
     fn validate_link_target(&self, link_parent: &Path, target: &str) -> R<()> {
         if target.is_empty() || target.len() > 4096 || target.contains('\0') {
@@ -659,6 +741,11 @@ impl Provider {
                 }
                 let a = self.safe_leaf(&from)?;
                 let b = self.safe_leaf(&to)?;
+                // 搬家之后符号链接的相对目标要从新位置算：原来在里面的链接，挪到浅一层的地方可能就指到了
+                // 导出目录之外（你电脑上跟随链接的程序会被带出去）。这种重命名直接拒绝。
+                if std::fs::symlink_metadata(&a).is_ok() {
+                    self.check_links_after_move(&a, &b)?;
+                }
                 match std::fs::rename(&a, &b) {
                     Ok(()) => {}
                     // 源已经不在、目标已经在：说明上一次已经执行成功，只是应答丢了
@@ -670,11 +757,25 @@ impl Provider {
                 self.commit(seq);
                 Ok(Reply::Done { dup: false, entry: self.entry_nofollow(&b).ok() })
             }
-            Op::SetLen { path, len, seq } => {
+            Op::SetLen { path, len, base_mtime_ns, seq } => {
                 if seq <= self.applied_seq {
                     return self.dup(&path);
                 }
                 let p = self.safe(&path)?;
+                let md = std::fs::metadata(&p)?;
+                if let Some(base) = base_mtime_ns {
+                    let cur = mtime_ns(&md);
+                    if cur != base {
+                        // 长度已经是目标值：多半是上一次其实已经执行了，只是序号没来得及保存
+                        if md.len() == len {
+                            self.commit(seq);
+                            return Ok(Reply::Done { dup: true, entry: Some(entry_of(&p)?) });
+                        }
+                        // 你在本地改过这个文件：不截断（截断会把你的修改清掉），留一个记录
+                        self.save_conflict(seq, &path, len, b"");
+                        return Ok(Reply::Conflict { current_mtime_ns: cur });
+                    }
+                }
                 OpenOptions::new().write(true).open(&p)?.set_len(len)?;
                 self.commit(seq);
                 Ok(Reply::Done { dup: false, entry: Some(entry_of(&p)?) })
@@ -771,85 +872,9 @@ impl Provider {
 
 // ------------------------------------------------------------------ QUIC 客户端
 
-/// 服务器证书校验：
-///   - 给了 `--pin`（证书的 SHA-256 指纹）：证书必须与指纹完全一致，握手签名照常校验——
-///     只有持有对应私钥的服务器才能通过，中间人换不了。
-///   - 没给 `--pin`：不校验服务器身份（链路仍然加密）。开启命令执行时不允许这样（见 main）。
-#[derive(Debug)]
-struct PinVerify(Arc<rustls::crypto::CryptoProvider>, Option<[u8; 32]>);
-
 /// 解析 `--pin`（实现在 rfs-proto 里，和连接地址共用）。
 fn parse_pin(s: &str) -> Result<[u8; 32]> {
     rfs_proto::parse_pin(s).map_err(|e| anyhow!("--pin：{e}"))
-}
-
-impl ServerCertVerifier for PinVerify {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if let Some(pin) = &self.1 {
-            let got = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
-            if got.as_ref() != pin.as_slice() {
-                return Err(rustls::Error::General(
-                    "服务器证书指纹与 --pin 不一致（可能连到了别的机器，或有人在中途冒充服务器）".into(),
-                ));
-            }
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-fn client_config(pin: Option<[u8; 32]>) -> Result<quinn::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinVerify(provider, pin)))
-        .with_no_client_auth();
-    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
-    let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
-    let mut tc = quinn::TransportConfig::default();
-    tc.keep_alive_interval(Some(Duration::from_secs(5)));
-    tc.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-    cfg.transport_config(Arc::new(tc));
-    Ok(cfg)
 }
 
 /// 服务器明确拒绝了我们（协议版本不对、名字被拒、被同名连接顶掉）。
@@ -865,21 +890,43 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// 拨一次号。直连方式每次都重新解析服务器地址（服务器换了 IP、DNS 刚生效，都不用重启）。
+async fn dial(d: &Dialer, target: &Target) -> Result<Conn> {
+    match (d, target) {
+        (Dialer::Iroh(ep), Target::Iroh(code)) => rfs_net::iroh_connect(ep, code).await,
+        (Dialer::Quic(ep), Target::Quic { server, .. }) => {
+            let addr = resolve_server(server).await?;
+            rfs_net::quic_connect(ep, addr).await
+        }
+        _ => Err(anyhow!("internal: dialer and target do not match")),
+    }
+}
+
 /// 单次连接。返回 Ok(true) 表示用户按了 Ctrl-C，应该退出。
 async fn session(
-    endpoint: &quinn::Endpoint,
-    addr: SocketAddr,
+    d: &Dialer,
+    target: &Target,
     name: &str,
     p: Arc<RwLock<Provider>>,
     ex: Arc<exec::ExecCfg>,
     delay: &mut Duration,
 ) -> Result<bool> {
     let conn = tokio::select! {
-        c = async { Ok::<quinn::Connection, anyhow::Error>(endpoint.connect(addr, "rfs")?.await?) } => c?,
+        c = dial(d, target) => c?,
         _ = shutdown_signal() => return Ok(true),
     };
     *delay = Duration::from_secs(1); // 连上了，退避时间复位
-    info!("connected to {addr} as {name:?}");
+    info!("connected to {} as {name:?} ({})", target.describe(), conn.path_summary());
+    {
+        // iroh 可能先走中继，打洞成功后换成直连：过一会儿再记一下实际走的路径
+        let c = conn.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if c.close_reason().is_none() {
+                info!("path after 5s: {}", c.path_summary());
+            }
+        });
+    }
 
     let applied_seq = p.read().unwrap().applied_seq;
     // 本地 PATH 里有哪些命令：服务器据此判断哪些命令在本地跑。扫描 PATH 是磁盘操作，放到阻塞线程
@@ -898,6 +945,7 @@ async fn session(
             exec_allow: ex.allow.clone(),
             exec_deny: ex.deny.clone(),
             local_cmds: last_inv.clone(),
+            pair_token: target.token(),
         },
     )
     .await?;
@@ -914,18 +962,16 @@ async fn session(
                 // 但服务器明确拒绝我们时（见 Refused）不重连，直接把原因告诉用户
                 let (mut tx, mut rx) = match acc {
                     Ok(s) => s,
-                    Err(quinn::ConnectionError::ApplicationClosed(ac)) => {
-                        let code = ac.error_code.into_inner();
-                        let fatal = [VERSION_CODE, REPLACED_CODE, REFUSED_CODE]
-                            .iter()
-                            .any(|c| u64::from(*c) == code);
+                    Err(closed) => {
+                        let fatal = closed
+                            .app_code()
+                            .map(|code| [VERSION_CODE, REPLACED_CODE, REFUSED_CODE].iter().any(|c| u64::from(*c) == code))
+                            .unwrap_or(false);
                         if fatal {
-                            let why = String::from_utf8_lossy(&ac.reason).into_owned();
-                            return Err(Refused(format!("服务器关闭了连接：{why}（代码 {code}）")).into());
+                            return Err(Refused(format!("服务器关闭了连接：{}", closed.reason_text())).into());
                         }
-                        return Err(quinn::ConnectionError::ApplicationClosed(ac).into());
+                        return Err(closed.into());
                     }
-                    Err(e) => return Err(e.into()),
                 };
                 let p = p.clone();
                 let ex = ex.clone();
@@ -982,8 +1028,8 @@ async fn session(
             }
             _ = shutdown_signal() => {
                 info!("leaving on purpose; telling the server to lock down");
-                conn.close(BYE_CODE.into(), b"bye");
-                endpoint.wait_idle().await;
+                conn.close(BYE_CODE, b"bye");
+                d.shutdown().await;
                 return Ok(true);
             }
         }
@@ -992,43 +1038,71 @@ async fn session(
 
 const USAGE: &str = concat!(
     "用法：\n",
-    "  rfs-provider rfs://[名字@]服务器地址[:端口]#指纹 [项目目录] [选项]\n",
-    "  rfs-provider                       （在连接过的目录里直接运行：沿用上次的设置）\n",
-    "  rfs-provider history [条数]        列出服务器让你的电脑执行过的命令\n",
-    "  rfs-provider rerun [序号]          在你的电脑上重新运行其中一条（不给序号 = 最后一条；-2 = 倒数第二条）\n",
+    "  rfs-provider <连接码> [项目目录] [选项]     第一次：粘贴服务器 rfs-mounter 打印的那一行\n",
+    "  rfs-provider                              以后：在连接过的目录里直接运行，沿用上次的设置\n",
+    "  rfs-provider history [条数]               列出服务器让你的电脑执行过的命令\n",
+    "  rfs-provider rerun [序号]                 在你的电脑上重新运行其中一条（不给序号 = 最后一条；-2 = 倒数第二条）\n",
     "\n",
-    "最省事的方式：先在服务器上启动 rfs-mounter，它会打印一行 rfs://… 连接地址；\n",
-    "在你的电脑上进入要共享的项目目录，把那一行粘贴到 rfs-provider 后面就行（项目目录省略就是当前目录）。\n",
-    "以后在这个目录里直接运行 rfs-provider 即可，不用再粘贴。\n",
-    "\n",
-    "旧写法仍然可用：rfs-provider <主机:端口> <项目目录> --name <名字> [--pin 指纹] [state-dir]\n",
-    "主机可以是 IP 也可以是域名。\n",
+    "连接码有两种，都由服务器打印，原样粘贴就行（项目目录省略就是当前目录）：\n",
+    "  rfs1…                    默认方式（iroh）：两端都不需要公网 IP，能打洞就直连，打不通走中继\n",
+    "  rfs://…                  直连方式（服务器用 rfs-mounter -q 启动时）：你的电脑要能访问服务器的 UDP 端口\n",
+    "第一次的连接码里带着一次性配对口令（几分钟内有效）；配对过以后不再需要。\n",
+    "旧写法仍然可用：rfs-provider <主机:端口> <项目目录> --name <名字> [--pin 指纹]（只能用于已经配对过的电脑）\n",
     "\n",
     "选项：\n",
-    "  --name         你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以写在连接地址里（名字@），\n",
-    "                 或用环境变量 RFS_NAME。都不给就用你的系统用户名。只允许字母、数字、-、_、.，且以字母或数字开头\n",
-    "  --pin          服务器证书的 SHA-256 指纹；连接地址里已经带了就不用再给。也可以用环境变量 RFS_PIN。\n",
-    "                 设置后只信任这个证书，防止有人冒充服务器\n",
-    "  --exec         允许服务器在你的电脑上执行【任何命令】（等同于 --exec-allow '*'）。必须有指纹\n",
-    "  --exec-allow   只允许这些命令，逗号分隔，例如 cargo,npm；写 '*' 表示任何命令。设置它时必须同时有指纹\n",
+    "  -n, --name     你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以用环境变量 RFS_NAME。\n",
+    "                 都不给就用连接码里的名字或你的系统用户名。只允许字母、数字、-、_、.，且以字母或数字开头\n",
+    "  --pin          （直连方式）服务器证书的 SHA-256 指纹；连接地址里已经带了就不用再给。也可以用环境变量 RFS_PIN\n",
+    "  --exec         允许服务器在你的电脑上执行【任何命令】（等同于 --exec-allow '*'）\n",
+    "  --exec-allow   只允许这些命令，逗号分隔，例如 cargo,npm；写 '*' 表示任何命令。直连方式必须有指纹\n",
     "  --exec-deny    不允许执行的命令，逗号分隔；优先于 --exec-allow（包括 '*'）\n",
     "  --exec-env     除默认清单外，额外放行的环境变量名，逗号分隔（默认只放行 CI、NO_COLOR、RUST_BACKTRACE 等）\n",
     "  --exec-max     同时执行的命令数上限，默认 4\n",
     "  --no-save      不记住这次的设置\n",
-    "  --forget       忘掉这个目录记住的设置，然后退出"
+    "  --forget       忘掉这个目录记住的设置，然后退出\n",
+    "\n",
+    "本机的身份（私钥）保存在 ~/.rfs/endpoint.key（直连方式是 client-cert.der / client-key.der），不要拷给别人。"
 );
+
+/// 连到哪里、怎么连。
+#[derive(Debug, Clone)]
+enum Target {
+    /// 默认方式：iroh 连接码
+    Iroh(ConnectCode),
+    /// 直连 QUIC（`rfs://…` 或旧写法的 主机:端口）
+    Quic {
+        /// `主机:端口`，主机可以是域名；每次重连都会重新解析
+        server: String,
+        pin: Option<[u8; 32]>,
+        token: Option<[u8; TOKEN_LEN]>,
+    },
+}
+
+impl Target {
+    fn token(&self) -> Option<[u8; TOKEN_LEN]> {
+        match self {
+            Target::Iroh(c) => c.token,
+            Target::Quic { token, .. } => *token,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Target::Iroh(c) => format!("server {}", &rfs_proto::hex32(&c.server)[..16]),
+            Target::Quic { server, .. } => server.clone(),
+        }
+    }
+}
 
 /// 命令行参数。
 #[derive(Debug)]
 struct Cli {
-    /// `主机:端口`，主机可以是域名；每次重连都会重新解析，服务器换了 IP 也能连上。
-    server: String,
+    target: Target,
     /// 是否把这次的设置记下来（`--no-save` 关掉）。
     save: bool,
     root: String,
     state_dir: Option<PathBuf>,
     name: String,
-    pin: Option<[u8; 32]>,
     exec_allow: Vec<String>,
     exec_deny: Vec<String>,
     exec_env: Vec<String>,
@@ -1095,31 +1169,43 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     if pos.is_empty() || pos.len() > 3 {
         return Err(anyhow!(USAGE));
     }
-    // 第一个位置参数：rfs:// 连接地址，或者旧写法的 主机:端口
-    let is_url = pos[0].get(..6).map(|p| p.eq_ignore_ascii_case("rfs://")).unwrap_or(false);
-    let (server, url_name, url_pin, root, state_dir) = if is_url {
-        let u = rfs_proto::parse_rfs_url(&pos[0]).map_err(|e| anyhow!("{e}\n{USAGE}"))?;
-        let server = if u.host.contains(':') {
-            format!("[{}]:{}", u.host, u.port)
-        } else {
-            format!("{}:{}", u.host, u.port)
-        };
-        (server, u.name, u.pin, pos.get(1).cloned().unwrap_or_else(|| ".".to_string()), pos.get(2).map(PathBuf::from))
+    // 第一个位置参数：iroh 连接码（rfs1…）、rfs:// 连接地址，或者旧写法的 主机:端口
+    let first = pos[0].trim();
+    let is_code = first.get(..4).map(|p| p.eq_ignore_ascii_case(rfs_proto::CODE_PREFIX)).unwrap_or(false)
+        && !first.contains(':');
+    let is_url = first.get(..6).map(|p| p.eq_ignore_ascii_case("rfs://")).unwrap_or(false);
+    let (target, code_name, root, state_dir) = if is_code {
+        let c = rfs_proto::decode_code(first).map_err(|e| anyhow!("{e}\n{USAGE}"))?;
+        if pin.is_some() {
+            return Err(anyhow!("--pin 只用于直连方式（rfs://…）；连接码本身已经能确认服务器的身份"));
+        }
+        let n = c.name.clone();
+        (Target::Iroh(c), n, pos.get(1).cloned().unwrap_or_else(|| ".".to_string()), pos.get(2).map(PathBuf::from))
+    } else if is_url {
+        let u = rfs_proto::parse_rfs_url(first).map_err(|e| anyhow!("{e}\n{USAGE}"))?;
+        let server = if u.host.contains(':') { format!("[{}]:{}", u.host, u.port) } else { format!("{}:{}", u.host, u.port) };
+        let pin = pin.or(u.pin);
+        let pin = pin.as_deref().map(parse_pin).transpose()?;
+        let t = Target::Quic { server, pin, token: u.token };
+        (t, u.name, pos.get(1).cloned().unwrap_or_else(|| ".".to_string()), pos.get(2).map(PathBuf::from))
     } else {
         if pos.len() < 2 {
-            return Err(anyhow!(USAGE));
+            return Err(anyhow!(
+                "看不懂 {first:?}：请粘贴服务器 rfs-mounter 打印的那一行（rfs1… 或 rfs://…）。\n\
+                 旧写法 主机:端口 后面必须跟项目目录\n{USAGE}"
+            ));
         }
-        (normalize_server(&pos[0])?, None, None, pos[1].clone(), pos.get(2).map(PathBuf::from))
+        let pin = pin.as_deref().map(parse_pin).transpose()?;
+        let t = Target::Quic { server: normalize_server(first)?, pin, token: None };
+        (t, None, pos[1].clone(), pos.get(2).map(PathBuf::from))
     };
 
     let name = name
-        .or(url_name)
+        .or(code_name)
         .or(env_name)
-        .ok_or_else(|| anyhow!("缺少名字：连接地址里写 名字@，或者用 --name（也可以设置环境变量 RFS_NAME）\n{USAGE}"))?;
+        .ok_or_else(|| anyhow!("缺少名字：用 --name 指定（也可以设置环境变量 RFS_NAME）\n{USAGE}"))?;
     check_mount_name(&name).map_err(|e| anyhow!("名字 {name:?} 不合法：{e}"))?;
 
-    let pin = pin.or(url_pin);
-    let pin = pin.as_deref().map(parse_pin).transpose()?;
     if exec_allow.is_none() && exec_flag {
         exec_allow = Some("*".to_string());
     }
@@ -1151,12 +1237,11 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     };
 
     Ok(Cli {
-        server,
+        target,
         save: !no_save,
         root,
         state_dir,
         name,
-        pin,
         exec_allow,
         exec_deny,
         exec_env,
@@ -1273,19 +1358,27 @@ async fn resolve_server(server: &str) -> Result<SocketAddr> {
 }
 
 impl Cli {
-    /// 转成可以记下来的设置：连接地址（含名字和指纹）+ 目录 + 选项。
+    /// 转成可以记下来的设置：连接码 / 连接地址（含名字，不含一次性口令）+ 目录 + 选项。
     fn to_profile(&self, root_abs: &str) -> profile::Profile {
-        let (host, port) = match self.server.rsplit_once(':') {
-            Some((h, p)) => (
-                h.trim_start_matches('[').trim_end_matches(']'),
-                p.parse::<u16>().unwrap_or(rfs_proto::DEFAULT_PORT),
-            ),
-            None => (self.server.as_str(), rfs_proto::DEFAULT_PORT),
+        let url = match &self.target {
+            Target::Iroh(c) => {
+                let mut c = c.clone();
+                c.token = None;
+                c.name = Some(self.name.clone());
+                rfs_proto::encode_code(&c)
+            }
+            Target::Quic { server, pin, .. } => {
+                let (host, port) = match server.rsplit_once(':') {
+                    Some((h, p)) => (h.trim_start_matches('[').trim_end_matches(']'), p.parse::<u16>().unwrap_or(rfs_proto::DEFAULT_PORT)),
+                    None => (server.as_str(), rfs_proto::DEFAULT_PORT),
+                };
+                let pin_hex = pin.as_ref().map(rfs_proto::pin_to_hex).unwrap_or_default();
+                rfs_proto::format_rfs_url(Some(&self.name), host, port, &pin_hex, None)
+            }
         };
-        let pin_hex = self.pin.as_ref().map(rfs_proto::pin_to_hex).unwrap_or_default();
         let join = |v: &Vec<String>| if v.is_empty() { None } else { Some(v.join(",")) };
         profile::Profile {
-            url: rfs_proto::format_rfs_url(Some(&self.name), host, port, &pin_hex),
+            url,
             root: root_abs.to_string(),
             exec_allow: join(&self.exec_allow),
             exec_deny: join(&self.exec_deny),
@@ -1353,8 +1446,9 @@ async fn main() -> Result<()> {
             }
             None => {
                 return Err(anyhow!(
-                    "这个目录还没有连接过，第一次需要给连接地址。\n\
-                     在服务器上启动 rfs-mounter，它会打印一行 rfs://… ，把它粘贴过来：\n\n  rfs-provider rfs://服务器地址:7000#指纹\n\n{USAGE}"
+                    "这个目录还没有连接过，第一次需要给连接码。\n\
+                     在服务器上启动 rfs-mounter（已经在运行就执行 rfs-mounter pair），它会打印一行 rfs-provider rfs1…，\n\
+                     在这个目录里把那一行粘贴运行就行。\n\n{USAGE}"
                 ));
             }
         }
@@ -1366,7 +1460,7 @@ async fn main() -> Result<()> {
     };
     let provider = Arc::new(RwLock::new(Provider::new(&cli.root, &state_dir)?));
     if from_profile {
-        info!("沿用这个目录上次的连接设置（{}）；想换：直接给新的连接地址；想忘掉：rfs-provider --forget", cli.server);
+        info!("沿用这个目录上次的连接设置（{}）；想换：直接给新的连接码；想忘掉：rfs-provider --forget", cli.target.describe());
     }
     // 记住这次的设置（目录用规范化后的绝对路径），下次在这个目录里直接运行 rfs-provider 就行
     if cli.save {
@@ -1385,20 +1479,21 @@ async fn main() -> Result<()> {
         provider.read().unwrap().applied_seq
     );
 
-    // 证书指纹：命令行优先，其次环境变量 RFS_PIN
-    let pin = match cli.pin {
-        Some(p) => Some(p),
-        None => std::env::var("RFS_PIN").ok().map(|v| parse_pin(&v)).transpose()?,
-    };
-    if !cli.exec_allow.is_empty() && pin.is_none() {
-        return Err(anyhow!(
-            "开启命令执行（--exec-allow）时必须同时设置 --pin（或环境变量 RFS_PIN）：\n\
-             没有它就无法确认对面真的是你的服务器，任何人都可能冒充服务器在你的电脑上执行命令。\n\
-             指纹在 rfs-mounter 启动时会打印（server certificate fingerprint）。"
-        ));
-    }
-    if pin.is_none() {
-        warn!("没有设置 --pin：不会验证服务器的身份（只加密链路）。建议加上 --pin");
+    // 直连方式的证书指纹：命令行 / 连接地址优先，其次环境变量 RFS_PIN
+    let mut target = cli.target.clone();
+    if let Target::Quic { pin, .. } = &mut target {
+        if pin.is_none() {
+            *pin = std::env::var("RFS_PIN").ok().map(|v| parse_pin(&v)).transpose()?;
+        }
+        if !cli.exec_allow.is_empty() && pin.is_none() {
+            return Err(anyhow!(
+                "直连方式下开启命令执行（--exec / --exec-allow）时必须有服务器的证书指纹（连接地址 # 后面那段，或 --pin / RFS_PIN）：\n\
+                 没有它就无法确认对面真的是你的服务器，任何人都可能冒充服务器在你的电脑上执行命令。"
+            ));
+        }
+        if pin.is_none() {
+            warn!("没有服务器证书指纹：不会验证服务器的身份（只加密链路）。建议用 rfs-mounter 打印的完整连接地址");
+        }
     }
     let root_for_exec = provider.read().unwrap().root.clone();
     let ex = Arc::new(exec::ExecCfg::new(
@@ -1424,21 +1519,32 @@ async fn main() -> Result<()> {
         );
     }
 
-    // 本地端口的地址族跟着服务器走；启动时解析不了（DNS 还没生效、网络没通）不要紧，先按 IPv4，之后每次重连再解析
-    let first = resolve_server(&cli.server).await;
-    if let Err(e) = &first {
-        warn!("{e}；会一直重试");
-    }
-    let local: SocketAddr = if matches!(&first, Ok(a) if a.is_ipv6()) { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
-    let mut endpoint = quinn::Endpoint::client(local)?;
-    endpoint.set_default_client_config(client_config(pin)?);
+    // 本机身份：iroh 私钥 / 直连用的客户端证书，都存在状态目录里，第一次自动生成
+    let dialer = match &target {
+        Target::Iroh(code) => {
+            let key = rfs_net::load_or_create_secret(&state_dir.join("endpoint.key"))?;
+            info!("本机 iroh 公钥 {}", rfs_proto::hex32(key.public().as_bytes()));
+            // 只用于测试：强制走中继（不打洞），用来验证中继路径
+            let relay_only = std::env::var("RFS_TEST_RELAY_ONLY").map(|v| v == "1").unwrap_or(false);
+            Dialer::Iroh(rfs_net::iroh_endpoint(key, &code.relay, None, relay_only).await?)
+        }
+        Target::Quic { server, pin, .. } => {
+            let (cert, key) = rfs_net::load_or_create_cert(&state_dir.join("client-cert.der"), &state_dir.join("client-key.der"))?;
+            // 本地端口的地址族跟着服务器走；启动时解析不了（DNS 还没生效、网络没通）不要紧，先按 IPv4，之后每次重连再解析
+            let first = resolve_server(server).await;
+            if let Err(e) = &first {
+                warn!("{e}；会一直重试");
+            }
+            let local: SocketAddr = if matches!(&first, Ok(a) if a.is_ipv6()) { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
+            Dialer::Quic(rfs_net::quic_client(local, *pin, cert, key)?)
+        }
+    };
 
     // 指数退避加抖动：1 秒起步，每次翻倍，上限 60 秒；连上之后在 session 里复位
     let mut delay = Duration::from_secs(1);
     loop {
         let attempt = async {
-            let addr = resolve_server(&cli.server).await?;
-            session(&endpoint, addr, &cli.name, provider.clone(), ex.clone(), &mut delay).await
+            session(&dialer, &target, &cli.name, provider.clone(), ex.clone(), &mut delay).await
         }
         .await;
         match attempt {
@@ -1467,6 +1573,22 @@ async fn main() -> Result<()> {
 }
 
 // ------------------------------------------------------------------ 测试
+
+#[cfg(test)]
+impl Cli {
+    fn server(&self) -> String {
+        match &self.target {
+            Target::Quic { server, .. } => server.clone(),
+            Target::Iroh(_) => String::new(),
+        }
+    }
+    fn pin(&self) -> Option<[u8; 32]> {
+        match &self.target {
+            Target::Quic { pin, .. } => *pin,
+            Target::Iroh(_) => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1707,6 +1829,80 @@ mod tests {
     }
 
     #[test]
+    fn truncate_with_stale_base_is_a_conflict_and_keeps_local_changes() {
+        let (mut p, root, state) = setup();
+        std::fs::write(root.join("t.txt"), "your local edit").unwrap();
+        let cur = entry_of(&root.join("t.txt")).ok().unwrap().mtime_ns;
+        // 服务器以为的版本比实际旧（你在本地改过）：不截断
+        let r = p.handle_mut(Op::SetLen { path: "/t.txt".into(), len: 0, base_mtime_ns: Some(cur - 1_000_000_000), seq: 1 });
+        assert!(matches!(r, Reply::Conflict { .. }), "{r:?}");
+        assert_eq!(std::fs::read_to_string(root.join("t.txt")).unwrap(), "your local edit");
+        assert_eq!(std::fs::read_dir(state.join("conflicts")).unwrap().count(), 1);
+        // 版本对得上：照常截断
+        let r = p.handle_mut(Op::SetLen { path: "/t.txt".into(), len: 4, base_mtime_ns: Some(cur), seq: 2 });
+        assert!(matches!(r, Reply::Done { .. }), "{r:?}");
+        assert_eq!(std::fs::read_to_string(root.join("t.txt")).unwrap(), "your");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_that_would_make_a_symlink_escape_is_refused() {
+        use std::os::unix::fs::symlink;
+        let (mut p, root, _s) = setup();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("x"), "x").unwrap();
+        symlink("../x", root.join("a/link")).unwrap(); // a/link -> x（在里面）
+        // 挪到根目录后 ../x 就指到导出目录外面了
+        let r = p.handle_mut(Op::Rename { from: "/a/link".into(), to: "/link".into(), seq: 1 });
+        assert!(matches!(r, Reply::Failed { code: Code::Denied, .. }), "{r:?}");
+        assert!(root.join("a/link").symlink_metadata().is_ok());
+        // 同一层里改名没问题
+        let r = p.handle_mut(Op::Rename { from: "/a/link".into(), to: "/a/link2".into(), seq: 2 });
+        assert!(matches!(r, Reply::Done { .. }), "{r:?}");
+        // 目录里的链接：整个目录挪浅一层也会让它越界
+        symlink("../../x", root.join("a/b/deep")).unwrap();
+        let r = p.handle_mut(Op::Rename { from: "/a/b".into(), to: "/b".into(), seq: 3 });
+        assert!(matches!(r, Reply::Failed { code: Code::Denied, .. }), "{r:?}");
+        assert!(root.join("a/b/deep").symlink_metadata().is_ok());
+        // 挪到同样深的地方可以
+        std::fs::create_dir_all(root.join("c")).unwrap();
+        let r = p.handle_mut(Op::Rename { from: "/a/b".into(), to: "/c/b".into(), seq: 4 });
+        assert!(matches!(r, Reply::Done { .. }), "{r:?}");
+    }
+
+    #[test]
+    fn cli_connection_code_form_and_saved_settings_drop_the_token() {
+        let code = ConnectCode {
+            server: [5; 32],
+            relay: rfs_proto::RelayChoice::Default,
+            addrs: vec!["192.0.2.1:7000".parse().unwrap()],
+            token: Some([9; TOKEN_LEN]),
+            name: Some("alice".into()),
+        };
+        let c = parse_cli(vec![rfs_proto::encode_code(&code)], None).unwrap();
+        assert_eq!((c.name.as_str(), c.root.as_str()), ("alice", "."));
+        assert!(matches!(&c.target, Target::Iroh(x) if x == &code));
+        assert_eq!(c.target.token(), Some([9; TOKEN_LEN]));
+        // --name 优先于连接码里的名字；--pin 不能和连接码一起用
+        let c2 = parse_cli(vec![rfs_proto::encode_code(&code), "-n".into(), "bob".into()], None).unwrap();
+        assert_eq!(c2.name, "bob");
+        assert!(parse_cli(vec![rfs_proto::encode_code(&code), "--pin".into(), "ab".repeat(32)], None).is_err());
+        // 记住的设置里没有一次性口令，但有名字
+        let again = parse_cli(c2.to_profile("/p").to_args(), None).unwrap();
+        assert_eq!((again.name.as_str(), again.root.as_str(), again.target.token()), ("bob", "/p", None));
+        // 抄错一个字也能发现
+        let mut bad = rfs_proto::encode_code(&code);
+        bad.replace_range(10..11, if &bad[10..11] == "a" { "b" } else { "a" });
+        assert!(parse_cli(vec![bad], None).is_err());
+        // 直连地址里的口令
+        let tok = "0f".repeat(TOKEN_LEN);
+        let u = format!("rfs://carol@h.example:7001#{}.{tok}", "ab".repeat(32));
+        let c3 = parse_cli(vec![u], None).unwrap();
+        assert_eq!((c3.server(), c3.target.token()), ("h.example:7001".to_string(), Some([0x0f; TOKEN_LEN])));
+        assert_eq!(parse_cli(c3.to_profile("/p").to_args(), None).unwrap().target.token(), None);
+    }
+
+    #[test]
     fn rename_and_unlink_are_idempotent() {
         let (mut p, root, _s) = setup();
         std::fs::write(root.join("x.txt"), "1").unwrap();
@@ -1750,13 +1946,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(c.pin, Some([0xab; 32]));
+        assert_eq!(c.pin(), Some([0xab; 32]));
         assert_eq!(c.exec_allow, vec!["cargo".to_string(), "npm".to_string()]);
         assert_eq!(c.exec_env, vec!["MY_VAR".to_string(), "B2".to_string()]);
         assert_eq!(c.exec_max, 2);
         // 默认：不开启
         let c = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name", "a"]), None).unwrap();
-        assert!(c.exec_allow.is_empty() && c.pin.is_none() && c.exec_max == 4);
+        assert!(c.exec_allow.is_empty() && c.pin().is_none() && c.exec_max == 4);
         // 带前缀和冒号分隔的指纹
         let colon = (0..32).map(|_| "ab").collect::<Vec<_>>().join(":");
         assert_eq!(parse_pin(&format!("sha256:{colon}")).unwrap(), [0xab; 32]);
@@ -1780,22 +1976,22 @@ mod tests {
         let pin = "cd".repeat(32);
         // 最简单的写法：只有连接地址，目录默认是当前目录；名字和指纹都在地址里
         let c = parse_cli(v(&[&format!("rfs://alice@example.com:7001#{pin}")]), None).unwrap();
-        assert_eq!((c.server.as_str(), c.name.as_str(), c.root.as_str()), ("example.com:7001", "alice", "."));
-        assert_eq!(c.pin, Some([0xcd; 32]));
+        assert_eq!((c.server().as_str(), c.name.as_str(), c.root.as_str()), ("example.com:7001", "alice", "."));
+        assert_eq!(c.pin(), Some([0xcd; 32]));
         assert!(c.save && c.exec_allow.is_empty());
         // 指定目录和 state-dir；默认端口
         let c = parse_cli(v(&["rfs://alice@host", "/proj", "/st"]), None).unwrap();
-        assert_eq!((c.server.as_str(), c.root.as_str(), c.state_dir), ("host:7000", "/proj", Some(PathBuf::from("/st"))));
+        assert_eq!((c.server().as_str(), c.root.as_str(), c.state_dir), ("host:7000", "/proj", Some(PathBuf::from("/st"))));
         // 没有名字：用后备名字（main 里是系统用户名）；都没有就报错
         assert_eq!(parse_cli(v(&["rfs://host"]), Some("me".into())).unwrap().name, "me");
         assert!(parse_cli(v(&["rfs://host"]), None).is_err());
         // 命令行覆盖地址里的名字和指纹
         let other = "11".repeat(32);
         let c = parse_cli(v(&[&format!("rfs://alice@host#{pin}"), "--name", "bob", "--pin", &other]), None).unwrap();
-        assert_eq!((c.name.as_str(), c.pin), ("bob", Some([0x11; 32])));
+        assert_eq!((c.name.as_str(), c.pin()), ("bob", Some([0x11; 32])));
         // IPv6
         let c = parse_cli(v(&["rfs://bob@[2001:db8::1]:7000"]), None).unwrap();
-        assert_eq!(c.server, "[2001:db8::1]:7000");
+        assert_eq!(c.server(), "[2001:db8::1]:7000");
         // --exec = 任何命令；明确的 --exec-allow 优先；--no-save
         let c = parse_cli(v(&[&format!("rfs://a@h#{pin}"), "--exec", "--no-save"]), None).unwrap();
         assert_eq!(c.exec_allow, vec!["*".to_string()]);
@@ -1804,7 +2000,7 @@ mod tests {
         assert_eq!(c.exec_allow, vec!["cargo".to_string()]);
         // 旧写法：域名也行
         let c = parse_cli(v(&["srv.example.com:7000", "/proj", "--name", "a"]), None).unwrap();
-        assert_eq!(c.server, "srv.example.com:7000");
+        assert_eq!(c.server(), "srv.example.com:7000");
         for bad in ["srv.example.com", "srv:0", "srv:99999", "bad host:7000", ":7000"] {
             assert!(parse_cli(v(&[bad, "/proj", "--name", "a"]), None).is_err(), "{bad:?}");
         }
@@ -1836,15 +2032,15 @@ mod tests {
         let p = c.to_profile("/proj");
         // 记下来的东西，原样喂回命令行，得到同样的设置
         let c2 = parse_cli(p.to_args(), None).unwrap();
-        assert_eq!((c2.server.as_str(), c2.name.as_str(), c2.root.as_str()), ("srv.example.com:7001", "alice", "/proj"));
-        assert_eq!((c2.pin, c2.exec_allow, c2.exec_deny, c2.exec_max), (c.pin, c.exec_allow, c.exec_deny, 8));
+        assert_eq!((c2.server().as_str(), c2.name.as_str(), c2.root.as_str()), ("srv.example.com:7001", "alice", "/proj"));
+        assert_eq!((c2.pin(), c2.exec_allow, c2.exec_deny, c2.exec_max), (c.pin(), c.exec_allow, c.exec_deny, 8));
         // 没有给选项时，不会凭空多出命令执行的权限
         let plain = parse_cli(v(&[&format!("rfs://a@h#{pin}")]), None).unwrap().to_profile("/p");
         assert!(plain.exec_allow.is_none());
         assert!(parse_cli(plain.to_args(), None).unwrap().exec_allow.is_empty());
         // IPv6 地址来回不变
         let c = parse_cli(v(&["rfs://a@[::1]:9"]), None).unwrap();
-        assert_eq!(parse_cli(c.to_profile("/p").to_args(), None).unwrap().server, "[::1]:9");
+        assert_eq!(parse_cli(c.to_profile("/p").to_args(), None).unwrap().server(), "[::1]:9");
     }
 
     #[test]

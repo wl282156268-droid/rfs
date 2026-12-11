@@ -404,13 +404,28 @@ impl Core {
         }
     }
 
+    /// 截断 / 改长度。和写入一样带基准版本：本地文件在我们读过之后被改过，就拒绝（报冲突），
+    /// 免得 `echo x > 文件` 这类“先截断再写”的操作把你本地刚改的内容清掉。
+    /// 基准优先用打开时确立的版本；没打开过就用最近一次看到的属性（程序截断前总会先查看文件）。
     pub async fn set_len(&self, path: &str, len: u64) -> Result<Entry, FsErr> {
         let _gate = self.write_gate.lock().await;
+        let base = {
+            let c = self.cache.lock().unwrap();
+            c.version(path).or_else(|| c.attr_any(path).map(|e| e.mtime_ns))
+        };
         let p = path.to_string();
-        let e = self
-            .mutate_entry(move |seq| Op::SetLen { path: p, len, seq })
-            .await?
-            .ok_or(FsErr::Io)?;
+        let e = match self
+            .mutate_entry(move |seq| Op::SetLen { path: p, len, base_mtime_ns: base, seq })
+            .await
+        {
+            Ok(e) => e.ok_or(FsErr::Io)?,
+            Err(en) => {
+                if en == FsErr::Stale {
+                    self.cache.lock().unwrap().drop_attr(path);
+                }
+                return Err(en);
+            }
+        };
         let mut c = self.cache.lock().unwrap();
         c.invalidate_blocks(path);
         c.put_attr(path, e.clone());

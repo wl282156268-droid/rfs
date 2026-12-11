@@ -7,46 +7,58 @@
 
 ```bash
 # 服务器
-rfs-mounter                                   # 打印一行 rfs://主机:7000#指纹
+rfs-mounter                                   # 打印一行 rfs-provider rfs1…（连接码，10 分钟内有效）
 # 你的电脑（进入项目目录）
-rfs-provider rfs://203.0.113.5:7000#3f9a…  --exec   # --exec：服务器上的命令在你的电脑上执行
+rfs-provider rfs1q3x…  --exec                 # 粘贴那一行；--exec：服务器上的命令在你的电脑上执行
 rfs-provider                                  # 以后在这个目录直接运行即可（沿用上次的设置）
 ```
 
+两端都不需要公网 IP：默认用 iroh，能打洞就直连，打不通走中继。服务器要求有本地电脑能访问的 UDP 端口的老办法用 `rfs-mounter -q`。
 服务器上 `~/rfs/<名字>`（Windows 是 `R:`）就是你的项目目录。带 `--exec` 的本地端第一次连上时，服务器会自动设置好命令转发。
 之后要**新开终端，并在新终端里重新启动 Claude Code / VS Code 服务端**，它们才拿得到新的环境变量。
 
 ## 2. rfs-mounter（服务器）
 
 ```
-rfs-mounter [挂载根目录] [--port N] [--bind IP[:端口]] [--public-host 主机]
-rfs-mounter <地址:端口> <挂载根目录>          # 旧写法
+rfs-mounter [挂载根目录] [-q] [--relay default|none|URL] [--owner 用户] [--port N] [--bind IP[:端口]] [--public-host 主机]
+rfs-mounter pair [--name 名字] [--owner 用户] [--ttl 分钟]    # 再配对一台电脑，打印新的连接码（服务器要在运行）
+rfs-mounter paired                                           # 列出配对过的电脑
+rfs-mounter unpair <名字>                                    # 取消用过这个名字的电脑的配对
+rfs-mounter <地址:端口> <挂载根目录>                           # 旧写法
 ```
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `挂载根目录` | `~/rfs`；Windows `R:` | 每个本地端挂在 `<根目录>/<名字>`。Windows 是盘符（只服务一个名字） |
-| `--port N` | 7000 | 监听端口，**UDP**（防火墙、安全组要放行 UDP） |
-| `--bind IP[:端口]` | `0.0.0.0` | 监听地址；建议用 `127.0.0.1` 或 Tailscale 地址，不要直接暴露到公网 |
-| `--public-host 主机` | 自动检测 | 打印在连接地址里的公网 IP 或域名（同 `RFS_PUBLIC_HOST`） |
+| `-q`, `--quic` | 关 | 用原来的直连方式：打印 `rfs://主机:端口#指纹.口令`，本地电脑要能访问服务器的 UDP 端口 |
+| `--relay` | `default` | iroh 的中继：`default`（n0 的公共中继）、`none`（只直连）、自建 iroh-relay 的地址 `https://…`。不能和 `-q` 一起用 |
+| `--owner 用户` | 见说明 | 挂载点归谁（用户名或 uid），只有他和 root 能访问。默认：`RFS_OWNER`；以 root 运行时是挂载根目录的主人；否则是运行 rfs-mounter 的用户。`pair --owner` 可以给每台电脑单独指定 |
+| `--port N` | 7000 | **UDP** 端口（两种方式都用） |
+| `--bind IP[:端口]` | `0.0.0.0` | 监听地址 |
+| `--public-host 主机` | 自动检测 | 公网 IP 或域名（同 `RFS_PUBLIC_HOST`）：直连方式写进连接地址；iroh 方式作为额外的直连地址写进连接码 |
+| `pair --ttl 分钟` | 10 | 连接码的有效期（1 分钟到 7 天） |
+| `pair --name 名字` | 不限 | 这个连接码只能用于这个名字 |
+
+身份和配对记录在 `~/.rfs-mounter/`（`RFS_IDENTITY_DIR`）：`endpoint.key`（iroh 私钥）、`cert.der` / `key.der`（直连证书）、`authorized`（配对过的电脑，一行一台：公钥 名字 主人）、
+`pair/`（还没用掉的一次性口令，只存哈希）、`endpoint.addr`（运行中的服务器写的连接方式，`pair` 用）。
 
 停止：按 Ctrl-C，服务器会锁住访问、清空缓存并卸载；再按一次强制退出。进程被 `kill -9` 后的残留挂载，用 `fusermount3 -u <挂载点>`（macOS 用 `umount -f`）清理。
 
 ## 3. rfs-provider（你的电脑）
 
 ```
-rfs-provider rfs://[名字@]主机[:端口]#指纹 [项目目录] [选项]
+rfs-provider <连接码> [项目目录] [选项]   # 连接码：rfs1…（iroh）或 rfs://…（直连），原样粘贴
 rfs-provider                         # 沿用这个目录上次的设置
 rfs-provider history [条数]          # 服务器让你的电脑执行过的命令
 rfs-provider rerun [序号]            # 在本地重新运行其中一条（不给 = 最后一条，-2 = 倒数第二条）
-rfs-provider <主机:端口> <项目目录> --name 名字 [--pin 指纹] [状态目录]   # 旧写法
+rfs-provider <主机:端口> <项目目录> --name 名字 [--pin 指纹] [状态目录]   # 旧写法（直连，已配对过的电脑）
 ```
 
 | 选项 | 说明 |
 | --- | --- |
 | `项目目录` | 要共享的目录，省略 = 当前目录 |
-| `--name 名字` | 服务器上的目录名（也可写在地址里 `名字@`，或用 `RFS_NAME`）；默认是你的系统用户名 |
-| `--pin 指纹` | 服务器证书指纹（地址里已带就不用给；也可用 `RFS_PIN`）。开启命令执行时必须有 |
+| `-n`, `--name 名字` | 服务器上的目录名（或用 `RFS_NAME`）；默认是连接码里的名字或你的系统用户名 |
+| `--pin 指纹` | 直连方式的服务器证书指纹（地址里已带就不用给；也可用 `RFS_PIN`）。直连方式开启命令执行时必须有 |
 | `--exec` | 允许执行**任何**命令，等同 `--exec-allow '*'` |
 | `--exec-allow a,b` | 只允许这些命令（只能按名字启动，`./x` 这种带路径的不行） |
 | `--exec-deny a,b` | 拒绝这些命令，优先于一切 |
@@ -55,6 +67,7 @@ rfs-provider <主机:端口> <项目目录> --name 名字 [--pin 指纹] [状态
 | `--no-save` | 不记住这次的设置 |
 | `--forget` | 忘掉这个目录记住的设置，然后退出 |
 
+这台电脑的身份在 `~/.rfs/endpoint.key`（iroh）或 `~/.rfs/client-cert.der`、`client-key.der`（直连），第一次运行时生成，不要拷给别人。
 设置按目录保存在 `~/.rfs/provider/`。状态（已处理的写序号）和冲突文件（`conflicts/`）默认放在 `~/.rfs/`，不能放在项目目录里。
 本地执行的命令会带上环境变量 `RFS_EXEC=1`，脚本可以据此判断自己是不是被服务器调起的。
 
@@ -111,8 +124,9 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
 | `RFS_LOG` / `RFS_LOG_FILE` | info / `~/.rfs-mounter/rfs-mounter.log` | 日志级别 / 日志文件 |
-| `RFS_PUBLIC_HOST` | 自动检测 | 连接地址里的主机名 |
-| `RFS_IDENTITY_DIR` | `~/.rfs-mounter` | 证书和私钥目录（删掉 `cert.der`、`key.der` 重启即换证书，指纹会变） |
+| `RFS_PUBLIC_HOST` | 自动检测 | 同 `--public-host` |
+| `RFS_IDENTITY_DIR` | `~/.rfs-mounter` | 身份（`endpoint.key`、`cert.der` / `key.der`）和配对记录的目录。删掉身份文件重启会换身份，之前的连接码作废 |
+| `RFS_OWNER` | 见 `--owner` | 挂载点默认的主人 |
 | `RFS_ALLOW` | 不限制 | 名字白名单，例如 `alice,bob` |
 | `RFS_MAX_MOUNTS` | 16 | 名字数量上限 |
 | `RFS_CACHE_MB` | 256 | 每个名字的块缓存上限（MB） |
@@ -128,7 +142,8 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | `RFS_SHIM_FORCE` | — | macOS：给系统目录里的这些命令也生成代理（如 `git,python3`） |
 | `RFS_NO_PROXIES` | — | macOS / Windows：不生成代理 |
 
-**rfs-provider**：`RFS_LOG`（日志级别）、`RFS_NAME`（同 `--name`）、`RFS_PIN`（同 `--pin`）。
+**rfs-provider**：`RFS_LOG`（日志级别）、`RFS_NAME`（同 `--name`）、`RFS_PIN`（同 `--pin`，直连方式）。
+`RFS_TEST_RELAY_ONLY=1` 只用于测试：强制只走中继，不打洞。
 
 **服务器上的 rfs-run 和 shell**
 
@@ -150,7 +165,12 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 
 | 现象 | 处理 |
 | --- | --- |
-| 本地端连不上 | 服务器放行 **UDP** 端口；SSH 端口转发（TCP）代替不了 |
+| 本地端连不上（iroh） | 看服务器日志里有没有“已连上中继”；公司网络封了 UDP 和中继时，可以自建中继（`--relay https://…`） |
+| 本地端连不上（`-q` 直连） | 服务器放行 **UDP** 端口；SSH 端口转发（TCP）代替不了 |
+| “还没有和服务器配对” | 在服务器上 `rfs-mounter pair`，把打印的那一行在你的电脑上运行一次 |
+| “配对口令无效或已经用过” / “已过期” | 连接码只能用一次、默认 10 分钟内有效：`rfs-mounter pair` 拿新的 |
+| “名字已经配给了另一台电脑” | 换个名字（`--name`），或在服务器上 `rfs-mounter unpair <名字>` 后重新配对 |
+| 服务器上别的账号访问挂载点报“权限不够” | 设计如此：只有挂载点的主人（`--owner`）和 root 能访问 |
 | 命令还是在服务器上跑 | `rfs-run doctor`；确认本地端带了 `--exec`；在新终端里重启 Claude Code；Linux 上看日志里的“没有加载 rfs 钩子”提醒 |
 | 想确保一定在本地跑 | 服务器上 `RFS_EXEC_STRICT=1 rfs-mounter` |
 | `Transport endpoint is not connected` | 上次异常退出的残留挂载：`fusermount3 -u <挂载点>` |

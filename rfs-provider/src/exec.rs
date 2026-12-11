@@ -525,8 +525,8 @@ async fn pump<R: AsyncRead + Unpin>(
 pub async fn run(
     cfg: Arc<ExecCfg>,
     spec: ExecSpec,
-    mut tx: quinn::SendStream,
-    mut rx: quinn::RecvStream,
+    mut tx: rfs_net::SendS,
+    mut rx: rfs_net::RecvS,
 ) -> Result<()> {
     let prep = match prepare(&cfg, &spec) {
         Ok(p) => p,

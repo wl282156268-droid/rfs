@@ -4,29 +4,28 @@
 
 ```
 你的电脑                              Linux 服务器
-rfs-provider  ── 主动连出 (QUIC) ──▶  rfs-mounter ──FUSE──▶ ~/rfs/<你的名字>
-(真正读写磁盘)                         (监听端口，发请求)     (Claude Code 在这里工作)
+rfs-provider  ── iroh：打洞直连，不通走中继 ──▶  rfs-mounter ──FUSE──▶ ~/rfs/<你的名字>
+(真正读写磁盘)                                   (发请求)               (Claude Code 在这里工作)
 ```
 
 **全部命令、参数、日志和环境变量的速查见 [docs/USAGE.md](docs/USAGE.md)。**
 
 一台服务器可以同时服务多个用户：每个本地端用 `--name` 指定自己的目录名，互不影响（见下面的“多用户”一节）。
 
-连接方向：本地端连服务器，所以你的电脑不需要公网 IP、不需要开放端口。
-连上之后角色对调：服务器端发请求，本地端应答。
+连接方向：本地端连服务器，连上之后角色对调：服务器端发请求，本地端应答。
+默认用内置的 [iroh](https://iroh.computer)：**两端都不需要公网 IP、不需要开放端口**，能打洞就直连，打不通自动走中继（可以自建）。
+原来的直连方式（QUIC，需要服务器有本地电脑能访问的 UDP 端口）仍然保留，用 `rfs-mounter -q` 启用。
+服务器只接受**配对过的电脑**（凭 iroh 公钥 / 客户端证书识别），见“连接与配对”。
 
 ## 状态
 
-**Rust 代码没有经过编译验证。** 这些代码是在没有 Rust 工具链、没有外网的环境里写的，没有 `cargo build` 过，第一次编译很可能要修几处小错误，请把报错贴给我。
-**协议是 v6，与旧版本不兼容：三个程序要一起升级。**
+**协议是 v7，与旧版本不兼容：三个程序要一起升级。** 旧版本连上来会收到“请把两端升级到同一版本”的提示。
 
-真实运行过的部分（在沙箱里）：
-- **LD_PRELOAD 钩子**（C）：`bash scripts/test-hook.sh`，35 项检查，只需要 cc 和 bash。覆盖 `execl/execlp/execle/execv/execvp/execve/execvpe/posix_spawn/posix_spawnp`、真实的 bash 和 Python `subprocess`，
-  以及 shell 集成脚本（`command_not_found`、命令历史能在交互式 bash 里按 ↑ 找回、不重复你亲手敲的命令）。musl/Alpine 上请在你的服务器上也跑一遍。
-- 引号处理、历史记录格式、序号解析这些纯算法：用 Python 复刻后核对过逻辑。
+在 Linux（x86_64）上编译并真实运行过：`cargo test` 全部单元测试，`scripts/test-hook.sh`、`scripts/verify-*.sh`（iroh 和直连两种方式各跑一遍），
+以及用编译出来的三个程序做的端到端测试（两种连接方式、本机自建中继、只走中继、断线重连、四个安全修复、`rfs-run` 在本地执行命令）。
+结果和没能跑的部分见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。
 
-**没有验证过的部分：** 全部 Rust 代码；macOS 上的一切（C 钩子的 macOS 分支只通过了语法检查）；Windows 的命名管道、PATH 写入、PowerShell 集成；musl。
-编译后请依次运行：`cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`、`bash scripts/test-hook.sh`、`bash scripts/verify-exec.sh`（需要 FUSE 环境）；
+**没有验证过的部分：** macOS 和 Windows 上的一切（rfs-mounter 的 macOS / Windows 版本、C 钩子的 macOS 分支、Windows 的命名管道和 PowerShell 集成）；musl。
 Windows 请按 `BUILD-WINDOWS.md` 末尾的清单，macOS 请按 `BUILD-MACOS.md` 的清单。
 
 ## 三个平台，三个程序
@@ -63,33 +62,64 @@ cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run
 
 ## 运行
 
-**服务器**（先启动）。什么参数都不用给：监听 UDP 7000，挂载根目录是 `~/rfs`（Windows 是盘符 `R:`），不存在会自动创建：
+**服务器**（先启动）。什么参数都不用给：挂载根目录是 `~/rfs`（Windows 是盘符 `R:`），不存在会自动创建：
 
 ```
 rfs-mounter
 ```
 
-它启动后会打印一行**连接地址**（要的话再加一个 `--exec`，见下）：
+它启动后会打印一行命令（里面是**连接码**，带着一个 10 分钟内有效的一次性配对口令）：
 
 ```
-rfs-provider rfs://203.0.113.5:7000#3f9a…（64 位指纹）
+rfs-provider rfs1q3x…（一串字母数字）
 ```
 
-**你的电脑**：进入要共享的项目目录，把那一行粘贴过来就行（项目目录省略 = 当前目录，名字省略 = 你的系统用户名）：
+**你的电脑**：进入要共享的项目目录，把那一行粘贴运行就行（项目目录省略 = 当前目录，名字省略 = 你的系统用户名）：
 
 ```
 cd 我的项目
-rfs-provider rfs://203.0.113.5:7000#3f9a…
+rfs-provider rfs1q3x…
 ```
 
-连接地址 `rfs://[名字@]主机[:端口]#指纹` 把“连到哪、叫什么名字、怎么确认服务器是真的”合成一段，只需要复制一次：
-- **主机**可以是 IP 也可以是域名，每次重连都会重新解析，服务器换了 IP 也能连上；
-- 要换个名字：`rfs://alice@203.0.113.5:7000#…`，或者 `--name alice`；
-- **以后在这个目录里直接运行 `rfs-provider`**，它记得上次的连接地址和选项（存在 `~/.rfs/provider/`，`rfs-provider --forget` 忘掉，`--no-save` 不记）；
-- 服务器只检测到内网地址时，横幅里照用它（同一内网、Tailscale 里能直接连）并提醒你从外网连接要换成公网地址；什么都检测不到时写 `<服务器地址>` 让你自己换。用 `--public-host 域名`（或环境变量 `RFS_PUBLIC_HOST`）可以让它直接打印对的。
-- 连不上时，最常见的原因是服务器的防火墙或云服务商的安全组没有放行 **UDP** 7000（不是 TCP）。
+就这两步。**以后在这个目录里直接运行 `rfs-provider`**：它记得连接码（不含口令）和选项（存在 `~/.rfs/provider/`，`rfs-provider --forget` 忘掉，`--no-save` 不记），
+服务器也记得这台电脑，不用再配对。
 
-旧写法仍然可用：`rfs-mounter 0.0.0.0:7000 ~/rfs`、`rfs-provider 主机:7000 /项目目录 --name alice --pin 指纹`。
+## 连接与配对
+
+**两种连接方式**
+
+| | 默认：iroh | 直连：`rfs-mounter -q`（`--quic`） |
+| --- | --- | --- |
+| 服务器要公网 IP / 开端口吗 | 不用 | 要：本地电脑能访问服务器的 UDP 端口（默认 7000） |
+| 你的电脑要吗 | 不用 | 不用 |
+| 怎么连 | 先打洞直连；打不通（对称 NAT、UDP 被封）走中继，之后继续尝试升级成直连 | 直接连服务器的地址 |
+| 服务器打印的 | `rfs-provider rfs1…`（连接码） | `rfs-provider rfs://主机:7000#指纹.口令`（连接地址） |
+| 怎么确认服务器是真的 | 连接码里有服务器的公钥 | 连接地址里有服务器证书的指纹 |
+
+iroh 的中继只转发加密过的数据，看不到内容。中继用 `--relay` 选：
+- `--relay default`（默认）：n0 公司的公共中继，零配置；服务器的地址变了（换网络）时也能通过它的地址发现服务找到。
+- `--relay https://relay.example.com`：自建的 [iroh-relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay)（`cargo install iroh-relay`），地址写进连接码，本地端自动用它；这时不使用任何第三方服务。
+- `--relay none`：不用中继，只能直连（同一内网、Tailscale，或服务器有公网 IP）。
+
+服务器的公网地址或域名可以用 `--public-host`（或 `RFS_PUBLIC_HOST`）告诉它：直连方式写进连接地址；iroh 方式作为额外的直连地址写进连接码。
+UDP 端口默认 7000（两种方式都是），`--port` 可改。
+
+**配对**：服务器只接受配对过的电脑。电脑的身份是它自己生成的私钥（iroh 方式在 `~/.rfs/endpoint.key`，直连方式在 `~/.rfs/client-cert.der`、`client-key.der`），
+第一次用连接码里的一次性口令配对，服务器把这台电脑的公钥和名字记在 `~/.rfs-mounter/authorized`（`RFS_IDENTITY_DIR` 可改）。
+
+```
+rfs-mounter pair                       # 再配对一台电脑：打印一个新的连接码（服务器要在运行）
+rfs-mounter pair --name bob --owner bob --ttl 30
+                                       # 只能用名字 bob；挂载点归服务器上的用户 bob；30 分钟内有效
+rfs-mounter paired                     # 列出配对过的电脑
+rfs-mounter unpair bob                 # 取消用过 bob 这个名字的电脑的配对
+```
+
+- 口令只能用一次，过期作废；口令文件只存口令的哈希。没配对的电脑连上来会被拒绝，并被告知去服务器上运行 `rfs-mounter pair`。
+- 配对过的电脑共享第二个目录（换一个名字）不用再配对；但不能用**另一台电脑**的名字（会被拒绝，而不是把对方挤掉）。同一台电脑重复启动，新的连接顶掉旧的。
+- 原来的直连写法仍然可用：`rfs-mounter -q 0.0.0.0:7000 ~/rfs`、`rfs-provider 主机:7000 /项目目录 --name alice --pin 指纹`（后者只能用于已经配对过的电脑，因为它不带口令）。
+- 连不上时：iroh 方式先看服务器日志里有没有“已连上中继”；直连方式最常见的原因是服务器的防火墙或云服务商的安全组没有放行 **UDP** 7000（不是 TCP）。
+  连上后两端的日志都会打印实际走的路径（直连还是中继）。
 
 连上之后，服务器上的 `~/rfs/alice` 就是你电脑上那个目录。试试：
 
@@ -124,11 +154,13 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 服务端（Linux）支持多个用户同时使用，每个用户的“配置路径”由客户端指定：
 
 ```
-# 服务器（监听地址请按上面的安全建议选择，例如 Tailscale 地址）
-./rfs-mounter 100.x.y.z:7000 /srv/rfs
+# 服务器
+rfs-mounter /srv/rfs
+rfs-mounter pair --name alice --owner alice     # 给 Alice 的连接码
+rfs-mounter pair --name bob --owner bob         # 给 Bob 的连接码
 
-# Alice 的电脑                                    # Bob 的电脑
-./rfs-provider host:7000 ~/work/app --name alice   ./rfs-provider host:7000 ~/code/site --name bob
+# Alice 的电脑                                  # Bob 的电脑
+cd ~/work/app && rfs-provider rfs1…（Alice 的）  cd ~/code/site && rfs-provider rfs1…（Bob 的）
 ```
 
 得到 `/srv/rfs/alice` 和 `/srv/rfs/bob`，各自独立：连接、块缓存、写序号、锁定状态都是分开的，
@@ -145,16 +177,16 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 | `RFS_MAX_MOUNTS` | 16 | 名字数量上限，防止被灌满挂载点 |
 | `RFS_CACHE_MB` | 256 | **每个名字**的块缓存上限。总占用 = 上限 × 同时使用的名字数，内存小的机器请调小 |
 
-被服务器拒绝时（名字不在白名单、数量超限、协议版本不一致、被同名的另一个本地端顶掉），本地端会打印原因并**退出**，不会无限重连。
+被服务器拒绝时（没有配对、名字不在白名单、数量超限、名字被另一台电脑占用、协议版本不一致、被同一台电脑的新连接顶掉），本地端会打印原因并**退出**，不会无限重连。
 
 Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上来的名字占用它，其他名字会被拒绝。Linux 和 macOS 服务端支持多用户。
 
-**多用户安全须知（请读）：**
+**多用户须知：**
 
-- 名字只是目录名，**不是身份**。目前没有认证，谁都可以用任何名字连进来；同名的新连接会顶掉旧连接。
-  在加上认证之前，请用 `RFS_ALLOW` 加防火墙/Tailscale/SSH 转发限制谁能连上来，并且只让互相信任的人共用一台服务器。
-- 挂载使用了 `AllowOther`，服务器上**所有**系统用户都能访问 `<mount-root>` 下的所有名字目录（受文件权限位约束，但权限位来自各自的本地文件）。
-  这套机制隔离的是“各个本地端的连接和缓存”，不是服务器上的系统账号。需要账号级隔离的话，请为每个用户单独运行一个 rfs-mounter（不同端口、不同挂载根目录、不同系统账号）。
+- 名字和电脑绑定：配对时服务器记下“哪台电脑（公钥）用哪个名字”，别的电脑用不了这个名字。
+- **挂载点只有它的主人（和 root）能访问**：服务器上的其他账号访问会得到“权限不够”。主人是配对时 `--owner` 指定的用户；
+  没指定就用服务器的默认主人（`rfs-mounter --owner` / `RFS_OWNER`；都没给时，以 root 运行是挂载根目录的主人，否则是运行 rfs-mounter 的用户）。
+  文件在服务器上都显示为主人所有。挂载仍然带 `AllowOther`（否则 root 运行时别的账号连主人自己都进不去），访问控制由 rfs 自己做。
 
 ## 在本地执行命令（rfs-run）
 
@@ -195,14 +227,16 @@ Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上�
 Linux 上需要有 C 编译器来编译钩子：Alpine `apk add gcc musl-dev`，Debian/Ubuntu `apt install gcc`；macOS 是 `xcode-select --install`。
 
 ```
-rfs-mounter            # 它会打印连接地址
+rfs-mounter            # 它会打印连接码
 ```
 
-你的电脑：把 rfs-mounter 打印的那一行粘贴过来，再加一个 `--exec`（任何命令；必须带指纹，连接地址里已经有了）：
+你的电脑：把 rfs-mounter 打印的那一行粘贴过来，再加一个 `--exec`（任何命令）：
 
 ```
-rfs-provider rfs://203.0.113.5:7000#3f9a… --exec
+rfs-provider rfs1q3x… --exec
 ```
+
+（直连方式也一样：`rfs-provider rfs://…#指纹.口令 --exec`，指纹在连接地址里已经有了。）
 
 **连上之后服务器这边自动完成设置**：第一个带 `--exec` 的本地端连上来时，`rfs-mounter` 运行一次 `rfs-run setup --auto`——
 Linux 编译并启用钩子，三个平台都会建好代理目录、写好 PATH 和 shell 集成脚本；macOS / Windows 随后按你电脑上的命令清单生成代理。
@@ -308,22 +342,21 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
   **`--exec-allow '*'`（任何命令）是最大的授权**：服务器上的任何进程，只要工作目录在挂载里，就能在你的电脑上运行任何程序——包括 `rm`、`curl ... | sh`、读你家目录里的东西。
   它不是“白名单”，而是“信任这台服务器和它上面跑的一切（包括 Claude Code 和它调用的工具）”。如果你不能完全信任，请改用明确的清单（`--exec-allow cargo,npm`）或者 `*` 加 `--exec-deny`。
   即使是明确的清单，cargo / npm / python 这类工具本身也会执行项目里的任意代码（build.rs、npm scripts、setup.py），所以清单只限制“服务器能直接启动什么”，不是沙箱。
-  这一点不会因为设置了 `--pin` 而改变：`--pin` 只保证连上的是你的服务器，不保证服务器上跑的东西可信。
+  这一点不会因为确认了服务器身份而改变：它只保证连上的是你的服务器，不保证服务器上跑的东西可信。
   已有的防护（都在你的电脑上、由 rfs-provider 自己检查，不信任服务器）：
-  默认关闭；必须用 `--exec-allow` 明确开启；**必须同时给 `--pin`**，否则拒绝启动（防止有人冒充服务器）；`--exec-deny` 优先于一切；
+  默认关闭；必须用 `--exec-allow` 明确开启；必须能确认服务器身份（iroh 连接码，或直连方式的指纹），否则拒绝启动；`--exec-deny` 优先于一切；
   明确清单模式下只能按命令名启动（不接受 `./x`、`/bin/x`），`*` 模式下带路径的程序必须在共享目录之内；工作目录必须在共享目录内；环境变量只放行固定清单；并发数有上限（`--exec-max`，默认 4）；
   服务器那条流一断，命令连同子进程立刻被终止。
-- **服务器身份**：`rfs-mounter` 第一次启动会生成一份证书，保存在 `~/.rfs-mounter/`（`RFS_IDENTITY_DIR` 可改），之后每次启动沿用，所以指纹不变。
-  本地端用 `--pin <指纹>`（或环境变量 `RFS_PIN`）固定它：指纹不一致就连不上，握手签名照常校验，只有持有私钥的真服务器才能通过。
-  想换证书：删掉那个目录里的 `cert.der`、`key.der` 重启，再把新指纹告诉本地端。
-- **服务器还不校验谁连进来。** 链路是 QUIC（TLS 1.3）加密的，`--pin` 解决的是“你的电脑确认对面是真服务器”，
-  反方向（服务器确认对面是你）还没有做：任何能连到监听端口的人，都可以用任意名字连上来，给服务器喂假文件。
-  所以：监听地址请绑定到 `127.0.0.1`（配合 SSH 端口转发）、Tailscale 地址，或用防火墙只允许你自己的 IP，**不要直接暴露到公网**。
-  多用户时尤其如此：任何能连上端口的人都可以用任意名字创建挂载点（`RFS_ALLOW` 只能限制名字，不能证明对方是谁）。
-  这个方向的认证（共享密钥或双向 TLS）是下一步。
+- **服务器身份**：`rfs-mounter` 第一次启动会生成身份，保存在 `~/.rfs-mounter/`（`RFS_IDENTITY_DIR` 可改），之后每次启动沿用：
+  iroh 方式是 `endpoint.key`（公钥就在连接码里），直连方式是 `cert.der`、`key.der`（指纹在连接地址里）。本地端只连持有对应私钥的服务器，中间人冒充不了。
+  想换：删掉对应文件重启，再重新配对。
+- **服务器只接受配对过的电脑**：见“连接与配对”。一次性口令只在连接码里出现一次，用过或过期就作废；之后凭电脑自己的私钥识别。
+  `RFS_ALLOW` 仍然可以进一步限制允许的名字。
+- **命令执行**：iroh 方式下连接码本身就能确认服务器身份；直连方式开启 `--exec` 时必须有服务器证书的指纹（连接地址里自带），否则拒绝启动。
 - 本地端只导出你指定的目录。含 `..` 的路径、以及解析后跑到导出目录之外的符号链接，一律拒绝；指向目录之外的符号链接在目录列表里直接隐藏。
 - **服务器创建符号链接有额外限制**（防止它在你的电脑上布下会把你带出导出目录的链接）：目标必须是相对路径；只允许开头的 `..`（`../x` 可以，`a/../x` 不行）；按字面解析后不能离开导出目录。所以绝对路径的链接会被拒绝——例如 Python venv 里的 `python3 -> /usr/bin/python3`，venv 在挂载目录里创建会失败；`node_modules/.bin`、git 里常见的相对链接都没问题。
-- **chmod 只取低 9 位**：setuid、setgid、sticky 一律丢弃，服务器上的程序不能借此在你的电脑上造出可提权的文件。不能改导出根目录自身的权限。chown 被忽略（所有文件在服务器上都显示为访问者所有）。
+- **chmod 只取低 9 位**：setuid、setgid、sticky 一律丢弃，服务器上的程序不能借此在你的电脑上造出可提权的文件。不能改导出根目录自身的权限。chown 被忽略（所有文件在服务器上都显示为挂载点的主人所有）。
+- **重命名不会让符号链接越界**：如果一个相对链接（或目录里的链接）挪到新位置后会指到导出目录之外，这次重命名被拒绝（应用程序看到“权限不够”）。
 - 已知限制：检查路径和实际打开文件之间有一个极小的时间窗口（符号链接竞态）。要彻底解决需要改用 `openat` 一类的接口，目前没做。
 - 缓存只在服务器内存里，不写服务器磁盘。
 - **Claude 读过的文件内容，会作为对话上下文发送给模型服务。** 挂载方案管不到这一层，这是使用 AI 编程工具本身的性质。
@@ -335,8 +368,8 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 - **没有内存日志了**：断线时，正在进行的请求会用同一个序号反复重发（最长 60 秒），直到成功或超时报错。
   本地端对已处理过的序号只确认、不重复执行，所以重发不会写两遍。
 - **`applied_seq` 已落盘**：本地端把已处理的最大序号存在导出目录之外（默认 `~/.rfs`），重启后恢复。
-- **冲突检测**：服务器端写入时带上它认为的文件版本（修改时间）。如果你在本地改过这个文件，写入会被拒绝（应用程序看到 `ESTALE`），
-  本地文件保持原样，被拒绝的数据另存到 `~/.rfs/conflicts/`。
+- **冲突检测**：服务器端写入和截断时带上它认为的文件版本（修改时间）。如果你在本地改过这个文件，写入或截断会被拒绝（应用程序看到 `ESTALE`），
+  本地文件保持原样，被拒绝的数据另存到 `~/.rfs/conflicts/`。所以服务器上 `> 文件` 这种“先截断再写”不会清掉你在本地刚做的修改。
 - **读取按 128 KiB 分块缓存**，缺的块合并成一次请求，顺带预读后面 2 块；缓存上限 256 MiB（LRU）。
 - **文件属性、目录列表只信任 1 秒**，读文件时还会核对版本，所以你在本地改了文件，服务器大约 1 秒内就能看到。
   这是在没有“变更主动推送”的情况下的折中；有了推送之后可以把时间拉长，速度会更好。
@@ -352,7 +385,6 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 
 ## 还没做的事
 
-- 服务器对本地端的身份认证（共享密钥或双向 TLS），并把“名字”和身份绑定起来（现在名字只是目录名）。服务器身份已经可以用 `--pin` 固定。
 - 命令执行的伪终端（交互程序、REPL）。
 - Windows 服务端的多用户（需要每个用户一个盘符或挂载到目录）。
 - 本地文件变化主动推送缓存失效。
@@ -385,8 +417,10 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 
 ## 测试脚本
 
-`scripts/` 下的 `verify-conflicts.sh`、`net-perf.sh`、`bench-cold-read.sh`、`diag-write-latency.sh` 都在装有 cargo 并能使用 FUSE 的 Linux 里运行
-（它们以 `mounter ... /mnt` + `provider ... --name rfs` 启动，所以挂载点仍是 `/mnt/rfs`）。
-新增的 `verify-multiuser.sh` 验证多用户隔离、同名顶替、白名单和名字校验。
-`test-hook.sh` 测试 LD_PRELOAD 钩子和 shell 集成（命令历史、command_not_found，只要 cc 和 bash，不需要 Rust 和 FUSE，35 项检查）。
-`verify-exec.sh` 验证在本地执行命令（含“任何命令”：项目脚本、只装在本地的命令、新装工具自动发现、shell 留在服务器、`--exec-deny`）：`--pin` 强制、命令确实在本地跑、退出码和 stdin/stdout/stderr、路径改写、不在白名单或挂载目录之外时退回服务器、符号链接代理、Ctrl-C 终止、指纹不对连不上、本地端离开后报错、命令历史（`history`、`again`、provider 的 `history` / `rerun`）。
+`scripts/` 下的脚本在装有 cargo、能使用 FUSE 的 Linux 里运行（以 root 运行时不需要 fusermount3）。它们共用 `scripts/lib-rfs.sh`：
+用绝对路径找 `target/release/` 下的程序，用 `rfs-mounter pair` 给每个本地端拿连接码；`RFS_TEST_MODE=iroh`（默认，`--relay none`，只走本机）或 `RFS_TEST_MODE=quic`（`-q`）选连接方式。
+
+- `verify-conflicts.sh`、`verify-meta.sh`、`net-perf.sh`、`bench-cold-read.sh`、`diag-write-latency.sh`：挂载点是 `/mnt/rfs`。
+- `verify-multiuser.sh`：多用户隔离、名字归属（另一台电脑不能抢名字、同一台电脑新的顶掉旧的）、白名单、名字校验、没配对的电脑被拒绝、连接码只能用一次。
+- `verify-exec.sh`（固定用直连方式，因为它检查指纹规则）：在本地执行命令，含“任何命令”、`--exec-deny`、退出码和 stdin/stdout/stderr、Ctrl-C、指纹不对连不上、命令历史。
+- `test-hook.sh`：LD_PRELOAD 钩子和 shell 集成（只要 cc 和 bash，不需要 Rust 和 FUSE）。

@@ -10,7 +10,7 @@
 # “命令是在本地执行的”靠环境变量 RFS_EXEC=1 判断：只有 rfs-provider 启动的本地命令才有它。
 #
 # 检查项：
-#   1. 开启 --exec-allow 却不给 --pin：本地端拒绝启动
+#   1. 直连方式开启 --exec-allow 却没有服务器指纹：本地端拒绝启动
 #   2. 在挂载目录里：命令在“本地”执行（RFS_EXEC=1），退出码、stdout、stderr、stdin 都正确
 #   3. 输出里的本地路径被改写成服务器路径；参数里的服务器路径被换成本地路径
 #   4. 命令在本地写的文件，服务器马上能看到
@@ -26,7 +26,10 @@
 # ============================================================================
 set -u
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq fuse3 libfuse3-dev pkg-config gcc >/dev/null 2>&1
+# 这个脚本测的是直连方式（它检查 --pin 的规则）；iroh 方式下的命令执行见 docs/TEST-REPORT.md 里的端到端测试
+export RFS_TEST_MODE=quic
+. "$(dirname "$0")/lib-rfs.sh"; need_fuse
+command -v gcc >/dev/null || { echo "需要 gcc（rfs-run setup 要编译钩子）"; exit 2; }
 cargo build --release -p rfs-mounter -p rfs-provider -p rfs-run 2>&1 | grep -E "^error|Finished"
 cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run 2>&1 | grep "test result"
 
@@ -36,9 +39,6 @@ ok(){ echo "  PASS: $1"; PASS=$((PASS+1)); }
 bad(){ echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 
 ROOT=/mnt/rfs-exec
-MOUNTER=./target/release/rfs-mounter
-PROVIDER=./target/release/rfs-provider
-RUN=./target/release/rfs-run
 ADDR=127.0.0.1:7000
 ALLOW=sh,cat,echo,sleep,env,pwd
 
@@ -46,21 +46,21 @@ rm -rf /tmp/ea /tmp/sa /tmp/rfs-id /tmp/rfsbin "$ROOT"; mkdir -p /tmp/ea /tmp/sa
 echo "hello" > /tmp/ea/a.txt
 export RFS_IDENTITY_DIR=/tmp/rfs-id
 
-$MOUNTER $ADDR $ROOT > /tmp/m.log 2>&1 & MPID=$!
-sleep 2
-FP=$(strip < /tmp/m.log | grep -o 'fingerprint[^:]*: [0-9a-f]\{64\}' | grep -o '[0-9a-f]\{64\}' | head -1)
+$MOUNTER $MFLAGS $ADDR $ROOT > /tmp/m.log 2>&1 & MPID=$!
+wait_mounter
+FP=$(server_pin)
 [ -n "$FP" ] && echo "指纹：$FP" || { echo "没有从 mounter 日志里找到指纹"; cat /tmp/m.log; exit 1; }
 
 cleanup(){
   kill -INT ${PA:-0} 2>/dev/null; sleep 1
   kill -INT $MPID 2>/dev/null; sleep 2
-  for d in "$ROOT"/*; do mountpoint -q "$d" 2>/dev/null && fusermount3 -u "$d" 2>/dev/null; done
+  unmount_under "$ROOT"
 }
 trap cleanup EXIT
 
-echo "===== 1. 开启 --exec-allow 必须同时给 --pin ====="
+echo "===== 1. 直连方式开启 --exec-allow 必须有服务器指纹 ====="
 OUT=$(timeout 5 $PROVIDER $ADDR /tmp/ea /tmp/sa --name alice --exec-allow $ALLOW 2>&1 | strip)
-echo "$OUT" | grep -q "必须同时设置 --pin" && ok "没有 --pin 时拒绝启动，并说明了原因" || bad "没有 --pin 也启动了：$OUT"
+echo "$OUT" | grep -q "必须有服务器的证书指纹" && ok "没有指纹时拒绝启动，并说明了原因" || bad "没有指纹也启动了：$OUT"
 
 echo "===== 8(先做). 指纹不对：连不上 ====="
 WRONG=$(printf 'ab%.0s' $(seq 32))
@@ -68,7 +68,8 @@ timeout 6 $PROVIDER $ADDR /tmp/ea /tmp/sa --name alice --pin "$WRONG" --exec-all
 sleep 1
 [ ! -e $ROOT/alice/a.txt ] && ok "指纹不一致时没有挂载成功" || bad "指纹不对居然连上了"
 
-$PROVIDER $ADDR /tmp/ea /tmp/sa --name alice --pin "$FP" --exec-allow $ALLOW > /tmp/p.log 2>&1 & PA=$!
+# 第一次：用 rfs-mounter pair 打印的连接地址（带指纹和一次性口令）配对
+$PROVIDER "$(pair_code)" /tmp/ea /tmp/sa --name alice --exec-allow $ALLOW > /tmp/p.log 2>&1 & PA=$!
 sleep 4
 [ "$(cat $ROOT/alice/a.txt 2>/dev/null)" = "hello" ] && ok "指纹正确时连接并挂载成功" || bad "指纹正确却没有挂载（见 /tmp/p.log）"
 
@@ -121,6 +122,7 @@ printf '#!/bin/sh\necho "local-only:${RFS_EXEC:-none}"\n' > /tmp/localbin/onlylo
 printf '#!/bin/sh\necho "server-only:${RFS_EXEC:-none}"\n' > /tmp/serverbin/serveronly; chmod +x /tmp/serverbin/serveronly
 printf '#!/bin/sh\necho "script:${RFS_EXEC:-none}"\n' > /tmp/ea/hello.sh;               chmod +x /tmp/ea/hello.sh
 # 本地端的 PATH 里有 onlylocal（服务器 PATH 里没有）；服务器的 PATH 里有 serveronly（本地没有）
+# 已经配对过的电脑：旧写法 主机:端口 --pin 也能连
 PATH=/tmp/localbin:$PATH $PROVIDER $ADDR /tmp/ea /tmp/sa --name alice --pin "$FP" \
     --exec-allow '*' --exec-deny printenv > /tmp/p2.log 2>&1 & PA=$!
 sleep 5

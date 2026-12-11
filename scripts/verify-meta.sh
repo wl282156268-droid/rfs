@@ -1,7 +1,7 @@
 # 验证 chmod / 改时间戳 / 符号链接（需要 Linux + FUSE，通常在 root 容器里跑：bash scripts/verify-meta.sh）
 set -u
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq fuse3 libfuse3-dev pkg-config >/dev/null 2>&1
+. "$(dirname "$0")/lib-rfs.sh"; need_fuse
 cargo build --release -p rfs-mounter -p rfs-provider 2>&1 | grep -E "^error|Finished"
 cargo test -p rfs-proto -p rfs-provider 2>&1 | grep "test result"
 
@@ -12,8 +12,8 @@ check(){ # check "说明" 命令...
 }
 fails(){ ! "$@"; }   # 期望命令失败
 start(){ rm -rf /tmp/export /tmp/state; mkdir -p /tmp/export /tmp/state /mnt/rfs; echo hello > /tmp/export/a.txt
-  ./target/release/rfs-mounter 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!; sleep 2
-  ./target/release/rfs-provider 127.0.0.1:7000 /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3; }
+  rm -rf "$RFS_IDENTITY_DIR"; $MOUNTER $MFLAGS 127.0.0.1:7000 /mnt > /tmp/m.log 2>&1 & MPID=$!
+  $PROVIDER "$(pair_code)" /tmp/export /tmp/state --name rfs > /tmp/p.log 2>&1 & PPID2=$!; sleep 3; }
 stop(){ kill -INT $PPID2; sleep 1; kill -INT $MPID; sleep 2; }
 M=/mnt/rfs; E=/tmp/export
 mode(){ stat -c %a "$1"; }

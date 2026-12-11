@@ -17,9 +17,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 ///     `Hello` 增加 `exec_deny` 和 `local_cmds`（本地 PATH 里有哪些命令，之后用 `InventoryUpdate` 持续刷新）；
 ///     `ExecSpec.argv[0]` 可以是挂载目录里的程序路径（`./gradlew`、`target/debug/app`）。
 /// v5：`ExecSpec` 增加 `server_win`（服务器是 Windows：挂载路径是 `X:` 这种盘符、用反斜杠、不区分大小写）。
+/// v7：连接改用 iroh（按公钥拨号，能打洞就直连，打不通走中继，两端都不需要公网 IP）。服务器认证本地端：
+///     只接受配对过的公钥（`Hello.pair_token` 用于第一次配对）；`Op::SetLen` 增加 `base_mtime_ns`，截断也做冲突检测。
 /// v4：`Hello` 增加 `exec_allow`（本地端允许服务器在本地执行的命令白名单）；新增 `Op::Exec`（在本地电脑上执行命令，
 ///     输出实时回传）以及配套的 `ExecIn` / `ExecOut`；`rfs-run` 与 `rfs-mounter` 之间的 `ShimRequest`。
-pub const PROTO_VERSION: u32 = 6;
+pub const PROTO_VERSION: u32 = 7;
 /// 命令输出每一帧的最大字节数。
 pub const EXEC_CHUNK: usize = 32 * 1024;
 /// 本地端默认放行的环境变量（其余一律丢弃，PATH、LD_PRELOAD、NODE_OPTIONS 这类能改变程序行为的绝不在内）。
@@ -140,7 +142,9 @@ pub enum Op {
     Unlink { path: String, seq: u64 },
     Rmdir { path: String, seq: u64 },
     Rename { from: String, to: String, seq: u64 },
-    SetLen { path: String, len: u64, seq: u64 },
+    /// 截断 / 改长度。和 `Write` 一样带基准版本：你在本地改过这个文件，就拒绝并报冲突，
+    /// 免得 `echo x > 文件` 这类“先截断再写”的操作把你本地刚改的内容清掉。
+    SetLen { path: String, len: u64, base_mtime_ns: Option<i64>, seq: u64 },
     /// chmod。本地端只取低 9 位（rwxrwxrwx），setuid / setgid / sticky 一律丢弃，
     /// 免得服务器上的程序借此在你的电脑上制造可提权的文件。
     SetMode { path: String, mode: u32, seq: u64 },
@@ -212,7 +216,12 @@ pub struct Hello {
     pub exec_deny: Vec<String>,
     /// 本地 PATH 里有哪些命令（规范化后的名字）。服务器据此判断“本地有没有这个命令”：没有就在服务器上运行。
     pub local_cmds: Vec<String>,
+    /// 连接码里的一次性配对口令。服务器还不认识这台电脑的公钥时，凭它完成配对；认识之后会被忽略。
+    pub pair_token: Option<[u8; TOKEN_LEN]>,
 }
+
+/// 握手消息的大小上限：还没确认对方身份之前，不让它让我们分配大块内存。
+pub const MAX_HELLO_FRAME: u32 = 1024 * 1024;
 
 /// 本地端发现 PATH 里的命令有变化（装了新工具）时，在连接上另开一条单向流发来的更新。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,13 +430,181 @@ pub fn history_now() -> u64 {
     now_ms()
 }
 
-// ------------------------------------------------------------------ 连接地址
+// ------------------------------------------------------------------ 连接码
 
-/// 默认端口。
+/// 默认端口（UDP）。服务器的 iroh 端点固定监听它，方便在防火墙上放行直连；两端都不需要公网 IP 也能连（走中继）。
 pub const DEFAULT_PORT: u16 = 7000;
 
-/// 连接地址 `rfs://[名字@]主机[:端口][#指纹]`：把“连到哪、叫什么名字、怎么确认服务器是真的”合成一段，
-/// 复制一次就够。`rfs-mounter` 启动时打印它，`rfs-provider` 直接接受它。
+/// iroh 连接的应用层协议名（ALPN）。协议版本变了就要换，避免新旧两端在握手之后才发现不兼容。
+pub const ALPN: &[u8] = b"rfs/7";
+
+/// 连接码的前缀。连接码 = 前缀 + base32（小写，无填充）编码的 [`ConnectCode`] + 4 字节校验。
+pub const CODE_PREFIX: &str = "rfs1";
+
+/// 一次性配对口令的长度（字节）。
+pub const TOKEN_LEN: usize = 16;
+
+/// 连接码里写的中继。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayChoice {
+    /// 用 iroh 官方的公共中继（并用它的 DNS 服务按公钥查找对方的最新地址）。
+    Default,
+    /// 自己部署的中继，例如 `https://relay.example.com`。
+    Custom(String),
+    /// 不用中继：只能直连（同一内网，或服务器有公网 IP 并放行了 UDP 端口）。
+    Disabled,
+}
+
+/// 服务器打印、本地端粘贴的连接码里的内容。
+/// 有了服务器的公钥，本地端只会连到持有对应私钥的服务器（相当于以前的 `--pin`，但不用另外传）；
+/// 一次性口令让服务器确认“这是我允许的电脑”，第一次连上后服务器记住这台电脑的公钥，口令随即作废。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectCode {
+    /// 服务器的公钥（iroh EndpointId）。
+    pub server: [u8; 32],
+    pub relay: RelayChoice,
+    /// 服务器的直连地址（可以为空）。打洞和同一内网直连时用，地址变了也不要紧：iroh 会经中继重新发现。
+    pub addrs: Vec<std::net::SocketAddr>,
+    /// 一次性配对口令。只用于第一次连接；配对成功后服务器认的是这台电脑的公钥。
+    pub token: Option<[u8; TOKEN_LEN]>,
+    /// 服务器指定的名字（`rfs-mounter pair --name`），本地端没有用 `--name` 时用它。
+    pub name: Option<String>,
+}
+
+const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// RFC 4648 base32，小写，不补 `=`。
+pub fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 8 + 4) / 5);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &b in data {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(B32[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(B32[((buf << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// [`base32_encode`] 的逆运算，不区分大小写。
+pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 5 / 8);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = B32.iter().position(|x| *x == c.to_ascii_lowercase())? as u32;
+        buf = (buf << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    // 多出来的位必须是 0，否则说明复制时多了或少了字符
+    if bits >= 5 || (buf & ((1 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn code_opts() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new().with_limit(4096).reject_trailing_bytes()
+}
+
+fn code_checksum(bytes: &[u8]) -> [u8; 4] {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in bytes {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h.to_be_bytes()
+}
+
+/// 把连接码编码成一行可以复制粘贴的文字：`rfs1` 开头，只含小写字母和数字。
+pub fn encode_code(c: &ConnectCode) -> String {
+    use bincode::Options;
+    // 变长整数编码，让码尽量短
+    let mut bytes = code_opts().serialize(c).expect("ConnectCode 序列化不会失败");
+    let sum = code_checksum(&bytes);
+    bytes.extend_from_slice(&sum);
+    format!("{CODE_PREFIX}{}", base32_encode(&bytes))
+}
+
+/// 解析连接码。复制时混进来的空白和换行会被忽略；校验不对（少复制了字符）会给出明确提示。
+pub fn decode_code(s: &str) -> std::result::Result<ConnectCode, String> {
+    let t: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let body = match t.get(..CODE_PREFIX.len()) {
+        Some(p) if p.eq_ignore_ascii_case(CODE_PREFIX) => &t[CODE_PREFIX.len()..],
+        _ => return Err(format!("连接码要以 {CODE_PREFIX} 开头")),
+    };
+    if body.len() > 2048 {
+        return Err("连接码太长".into());
+    }
+    let bytes = base32_decode(body).ok_or_else(|| "连接码里有不认识的字符，或者没有复制完整".to_string())?;
+    if bytes.len() < 4 {
+        return Err("连接码太短，可能没有复制完整".into());
+    }
+    let (data, sum) = bytes.split_at(bytes.len() - 4);
+    if code_checksum(data) != sum {
+        return Err("连接码校验不对，可能没有复制完整".into());
+    }
+    use bincode::Options;
+    let c: ConnectCode = code_opts()
+        .deserialize(data)
+        .map_err(|_| "连接码内容无法解析（服务器和本地端的版本可能不一致）".to_string())?;
+    if c.addrs.len() > 16 {
+        return Err("连接码里的地址太多".into());
+    }
+    if let RelayChoice::Custom(u) = &c.relay {
+        let ok = u.len() <= 256
+            && (u.starts_with("https://") || u.starts_with("http://"))
+            && !u.chars().any(|ch| ch.is_whitespace() || ch.is_control());
+        if !ok {
+            return Err("连接码里的中继地址不合法".into());
+        }
+    }
+    if let Some(n) = &c.name {
+        check_mount_name(n).map_err(|e| format!("连接码里的名字不合法：{e}"))?;
+    }
+    Ok(c)
+}
+
+/// 是直连地址（`rfs://…` 或 `主机:端口`，服务器用 `--quic` 启动时的方式），而不是 iroh 连接码。
+pub fn is_quic_address(s: &str) -> bool {
+    let t = s.trim();
+    t.get(..6).map(|p| p.eq_ignore_ascii_case("rfs://")).unwrap_or(false)
+        || t.parse::<std::net::SocketAddr>().is_ok()
+        || t.rsplit_once(':').map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()).unwrap_or(false)
+}
+
+/// 32 字节的公钥写成 64 位十六进制（服务器的授权文件、日志里用）。
+pub fn hex32(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// [`hex32`] 的逆运算。
+pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+// ------------------------------------------------------------------ 直连地址（--quic）
+
+/// 直连地址 `rfs://[名字@]主机[:端口][#指纹[.配对口令]]`（服务器用 `--quic` 启动时的连接方式，需要服务器有
+/// 本地电脑能直接访问到的 UDP 端口）：把“连到哪、叫什么名字、怎么确认服务器是真的、凭什么第一次配对”合成一段，
+/// 复制一次就够。`rfs-mounter --quic` 启动时打印它，`rfs-provider` 直接接受它。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RfsUrl {
     pub name: Option<String>,
@@ -436,6 +613,8 @@ pub struct RfsUrl {
     pub port: u16,
     /// 服务器证书的 SHA-256 指纹，规范化成 64 位小写十六进制。
     pub pin: Option<String>,
+    /// 一次性配对口令（第一次连接时用，配对成功后就作废）。
+    pub token: Option<[u8; TOKEN_LEN]>,
 }
 
 /// 解析证书指纹：64 位十六进制，可以带 `sha256:` 前缀，也可以用冒号分隔（和 openssl 的输出一样）。
@@ -476,10 +655,19 @@ pub fn parse_rfs_url(s: &str) -> std::result::Result<RfsUrl, String> {
         Some((r, f)) => (r, Some(f)),
         None => (rest, None),
     };
-    let pin = match frag.map(str::trim).filter(|f| !f.is_empty()) {
+    let frag = frag.map(str::trim).filter(|f| !f.is_empty());
+    // 指纹后面可以跟 “.配对口令”
+    let (frag, token) = match frag.and_then(|f| f.rsplit_once('.')) {
+        Some((p, t)) => (Some(p), Some(parse_token(t)?)),
+        None => (frag, None),
+    };
+    let pin = match frag {
         Some(f) => Some(pin_to_hex(&parse_pin(f)?)),
         None => None,
     };
+    if token.is_some() && pin.is_none() {
+        return Err("连接地址里有配对口令却没有指纹".into());
+    }
     let rest = rest.trim_end_matches('/');
     let (name, hostport) = match rest.split_once('@') {
         Some((n, h)) => {
@@ -514,10 +702,16 @@ pub fn parse_rfs_url(s: &str) -> std::result::Result<RfsUrl, String> {
     if port == 0 {
         return Err(bad_port());
     }
-    Ok(RfsUrl { name, host, port, pin })
+    Ok(RfsUrl { name, host, port, pin, token })
 }
 
-pub fn format_rfs_url(name: Option<&str>, host: &str, port: u16, pin_hex: &str) -> String {
+pub fn format_rfs_url(
+    name: Option<&str>,
+    host: &str,
+    port: u16,
+    pin_hex: &str,
+    token: Option<&[u8; TOKEN_LEN]>,
+) -> String {
     let h = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
     let mut s = String::from("rfs://");
     if let Some(n) = name {
@@ -530,8 +724,28 @@ pub fn format_rfs_url(name: Option<&str>, host: &str, port: u16, pin_hex: &str) 
     if !pin_hex.is_empty() {
         s.push('#');
         s.push_str(pin_hex);
+        if let Some(t) = token {
+            s.push('.');
+            s.push_str(&t.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
     }
     s
+}
+
+/// 配对口令：32 位十六进制（16 字节）。
+pub fn parse_token(s: &str) -> std::result::Result<[u8; TOKEN_LEN], String> {
+    let s = s.trim();
+    if s.len() != 2 * TOKEN_LEN {
+        return Err("连接地址里的配对口令不完整，请重新复制".into());
+    }
+    let mut out = [0u8; TOKEN_LEN];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = s
+            .get(2 * i..2 * i + 2)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+            .ok_or_else(|| "连接地址里的配对口令不完整，请重新复制".to_string())?;
+    }
+    Ok(out)
 }
 
 /// `--exec-allow` 里表示“任何命令”的写法。
@@ -775,10 +989,19 @@ where
     R: AsyncReadExt + Unpin,
     T: for<'de> Deserialize<'de>,
 {
+    read_frame_max(r, MAX_FRAME).await
+}
+
+/// 和 [`read_frame`] 一样，但帧长度上限由调用方指定（握手阶段用更小的上限）。
+pub async fn read_frame_max<R, T>(r: &mut R, max: u32) -> Result<T>
+where
+    R: AsyncReadExt + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let n = u32::from_be_bytes(len);
-    if n > MAX_FRAME {
+    if n > max {
         bail!("frame too large: {n}");
     }
     let mut buf = vec![0u8; n as usize];
@@ -841,6 +1064,7 @@ mod tests {
             exec_allow: vec!["cargo".into()],
             exec_deny: vec!["rm".into()],
             local_cmds: vec!["cargo".into(), "zig".into()],
+            pair_token: Some([5u8; TOKEN_LEN]),
         };
         let bytes = bincode::serialize(&h).unwrap();
         let back: Hello = bincode::deserialize(&bytes).unwrap();
@@ -848,6 +1072,7 @@ mod tests {
         assert_eq!(back.exec_allow, vec!["cargo".to_string()]);
         assert_eq!(back.exec_deny, vec!["rm".to_string()]);
         assert_eq!(back.local_cmds.len(), 2);
+        assert_eq!(back.pair_token, Some([5u8; TOKEN_LEN]));
     }
 
     #[test]
@@ -995,7 +1220,7 @@ mod tests {
         assert_eq!(u.pin.as_deref(), Some(pin.as_str()));
         // 端口、名字、指纹都可以省略
         let u = parse_rfs_url("rfs://203.0.113.5").unwrap();
-        assert_eq!((u.name, u.host.as_str(), u.port, u.pin), (None, "203.0.113.5", DEFAULT_PORT, None));
+        assert_eq!((u.name, u.host.as_str(), u.port, u.pin, u.token), (None, "203.0.113.5", DEFAULT_PORT, None, None));
         // 大小写不敏感的前缀、结尾的斜杠、指纹带冒号或 sha256: 前缀
         let colon = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
         let u = parse_rfs_url(&format!("RFS://h:9/#sha256:{colon}")).unwrap();
@@ -1006,12 +1231,12 @@ mod tests {
         assert_eq!(parse_rfs_url("rfs://[::1]").unwrap().port, DEFAULT_PORT);
         // 生成再解析，得到同一个结果
         for (n, h, p) in [(Some("alice"), "example.com", 7000u16), (None, "::1", 9), (Some("a.b"), "10.0.0.2", 65535)] {
-            let s = format_rfs_url(n, h, p, &pin);
+            let s = format_rfs_url(n, h, p, &pin, None);
             let u = parse_rfs_url(&s).unwrap();
             assert_eq!((u.name.as_deref(), u.host.as_str(), u.port), (n, h, p), "{s}");
             assert_eq!(u.pin.as_deref(), Some(pin.as_str()));
         }
-        assert_eq!(format_rfs_url(None, "h", 7000, ""), "rfs://h:7000");
+        assert_eq!(format_rfs_url(None, "h", 7000, "", None), "rfs://h:7000");
         // 非法输入
         for bad in [
             "http://x", "rfs://", "rfs://:7000", "rfs://h:0", "rfs://h:99999", "rfs://h:abc",
@@ -1020,6 +1245,104 @@ mod tests {
             assert!(parse_rfs_url(bad).is_err(), "{bad:?}");
         }
         assert_eq!(pin_to_hex(&parse_pin(&pin).unwrap()), pin);
+        // 配对口令跟在指纹后面
+        let tok = [0x5au8; TOKEN_LEN];
+        let s = format_rfs_url(Some("alice"), "h", 7000, &pin, Some(&tok));
+        let u = parse_rfs_url(&s).unwrap();
+        assert_eq!((u.pin.as_deref(), u.token), (Some(pin.as_str()), Some(tok)));
+        assert!(parse_rfs_url(&format!("rfs://h#{pin}.abcd")).is_err());
+        assert!(parse_rfs_url(&format!("rfs://h#.{}", "5a".repeat(16))).is_err());
+    }
+
+    #[test]
+    fn connect_code_roundtrip() {
+        let c = ConnectCode {
+            server: [7u8; 32],
+            relay: RelayChoice::Custom("https://relay.example.com".into()),
+            addrs: vec!["203.0.113.5:7000".parse().unwrap(), "[2001:db8::1]:7000".parse().unwrap()],
+            token: Some([9u8; TOKEN_LEN]),
+            name: Some("alice".into()),
+        };
+        let s = encode_code(&c);
+        assert!(s.starts_with(CODE_PREFIX), "{s}");
+        // 只有字母和数字，复制粘贴不会被拆开
+        assert!(s.chars().all(|ch| ch.is_ascii_alphanumeric()), "{s}");
+        let back = decode_code(&s).unwrap();
+        assert_eq!(back, c);
+        // 前后空白、中间被终端折行插进去的换行、大小写混用，都不影响
+        let messy = format!("  {}\n{}  ", &s[..20], s[20..].to_uppercase());
+        assert_eq!(decode_code(&messy).unwrap(), c);
+        // 最小的码：默认中继、没有地址、没有口令
+        let m = ConnectCode { server: [1u8; 32], relay: RelayChoice::Default, addrs: vec![], token: None, name: None };
+        assert_eq!(decode_code(&encode_code(&m)).unwrap(), m);
+        assert!(encode_code(&m).len() < 80);
+    }
+
+    #[test]
+    fn connect_code_rejects_damage() {
+        let c = ConnectCode { server: [3u8; 32], relay: RelayChoice::Disabled, addrs: vec![], token: None, name: None };
+        let s = encode_code(&c);
+        // 改掉任意一个字符，校验和都能发现
+        for i in CODE_PREFIX.len()..s.len() {
+            let mut b: Vec<char> = s.chars().collect();
+            b[i] = if b[i] == 'a' { 'b' } else { 'a' };
+            let t: String = b.into_iter().collect();
+            assert!(decode_code(&t).is_err(), "改了第 {i} 个字符还能解析：{t}");
+        }
+        assert!(decode_code(&s[..s.len() - 1]).is_err());
+        assert!(decode_code("rfs1").is_err());
+        assert!(decode_code("hello").is_err());
+        assert!(decode_code(&format!("rfs1{}", "a".repeat(5000))).is_err());
+        // 自定义中继必须是 http(s) 地址
+        let bad = ConnectCode { relay: RelayChoice::Custom("ftp://x".into()), ..c.clone() };
+        assert!(decode_code(&encode_code(&bad)).is_err());
+        // 名字也要合法
+        let bad = ConnectCode { name: Some("a b".into()), ..c };
+        assert!(decode_code(&encode_code(&bad)).is_err());
+    }
+
+    #[test]
+    fn base32_roundtrip() {
+        for n in 0..40usize {
+            let data: Vec<u8> = (0..n as u8).map(|x| x.wrapping_mul(37)).collect();
+            let e = base32_encode(&data);
+            assert_eq!(base32_decode(&e).unwrap(), data, "{n}");
+        }
+        assert!(base32_decode("0").is_none()); // 不在字母表里
+    }
+
+    #[test]
+    fn quic_addresses_are_recognized() {
+        for old in ["rfs://alice@example.com:7000#abcd", "RFS://h", "example.com:7000", "10.0.0.2:7000", "[::1]:7000"] {
+            assert!(is_quic_address(old), "{old}");
+        }
+        let code = encode_code(&ConnectCode {
+            server: [0u8; 32],
+            relay: RelayChoice::Default,
+            addrs: vec![],
+            token: None,
+            name: None,
+        });
+        for new in [code.as_str(), "/home/me/project", "."] {
+            assert!(!is_quic_address(new), "{new}");
+        }
+    }
+
+    #[test]
+    fn hex32_roundtrip() {
+        let k = [0xabu8; 32];
+        assert_eq!(parse_hex32(&hex32(&k)).unwrap(), k);
+        assert!(parse_hex32("abcd").is_none());
+        assert!(parse_hex32(&"zz".repeat(32)).is_none());
+    }
+
+    #[tokio::test]
+    async fn hello_frame_limit() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let big = vec![0u8; 4096];
+        write_frame(&mut a, &big).await.unwrap();
+        let r: Result<Vec<u8>> = read_frame_max(&mut b, 1024).await;
+        assert!(r.is_err());
     }
 
     #[test]

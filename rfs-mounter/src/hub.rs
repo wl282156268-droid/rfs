@@ -22,8 +22,15 @@ use tracing::{info, warn};
 /// 挂载句柄。丢弃它就是卸载（具体做什么由各平台的挂载函数决定）。
 pub type Guard = Box<dyn Send>;
 
+/// 挂载点归谁：只有这个用户（和 root）能访问，文件也显示成归他所有。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// 按名字创建挂载点的函数（Linux 使用）。会在阻塞线程里调用。
-pub type Mounter = Arc<dyn Fn(&str, Arc<Core>) -> Result<Guard> + Send + Sync>;
+pub type Mounter = Arc<dyn Fn(&str, Arc<Core>, Owner) -> Result<Guard> + Send + Sync>;
 
 /// 一个名字对应的全部状态。
 pub struct Slot {
@@ -47,7 +54,7 @@ impl Slot {
     pub fn lock_down(&self, why: &'static [u8]) {
         self.net.set_locked(true);
         if let Some(c) = self.net.replace_conn(None) {
-            c.close(0u32.into(), why);
+            c.close(0, why);
         }
         self.core.reset_caches();
     }
@@ -131,8 +138,9 @@ impl Hub {
         }
     }
 
-    /// 取得某个名字的状态，没有就创建并挂载。名字必须已经通过 `check_mount_name`。
-    pub async fn slot_for(&self, name: &str) -> std::result::Result<Arc<Slot>, Refusal> {
+    /// 取得某个名字的状态，没有就创建并挂载（归 `owner` 所有）。名字必须已经通过 `check_mount_name`。
+    /// 名字已经挂载着时 `owner` 不起作用：挂载点的归属在创建时就定了。
+    pub async fn slot_for(&self, name: &str, owner: Owner) -> std::result::Result<Arc<Slot>, Refusal> {
         if self.closing.load(Ordering::SeqCst) {
             return Err(Refusal::Closing);
         }
@@ -173,12 +181,12 @@ impl Hub {
         let core = Arc::new(Core::new(net.clone(), self.cache_bytes));
         let guard = {
             let (n, c) = (name.to_string(), core.clone());
-            tokio::task::spawn_blocking(move || (*mounter)(&n, c))
+            tokio::task::spawn_blocking(move || (*mounter)(&n, c, owner))
                 .await
                 .map_err(|e| Refusal::Mount(e.to_string()))?
                 .map_err(|e| Refusal::Mount(format!("{e:#}")))?
         };
-        info!("[{name}] new user slot ({} of max {})", slots.len() + 1, self.max);
+        info!("[{name}] new user slot ({} of max {}), owner uid {} gid {}", slots.len() + 1, self.max, owner.uid, owner.gid);
         let slot = Arc::new(Slot::new(name, net, core, Some(guard)));
         slots.insert(name.to_string(), slot.clone());
         Ok(slot)

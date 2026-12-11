@@ -78,6 +78,11 @@ impl Cache {
             .map(|v| v.1.clone())
     }
 
+    /// 最近一次看到的属性，不管是否过期（截断时用作基准版本）。
+    pub fn attr_any(&self, path: &str) -> Option<Entry> {
+        self.attrs.get(path).map(|v| v.1.clone())
+    }
+
     pub fn put_attr(&mut self, path: &str, e: Entry) {
         let changed = match self.attrs.get(path) {
             Some((_, old)) => old.mtime_ns != e.mtime_ns || old.size != e.size,

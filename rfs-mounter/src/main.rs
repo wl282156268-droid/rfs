@@ -1,5 +1,6 @@
 //! rfs-mounter：运行在服务器上（Linux 用 FUSE 挂载，macOS 用 macFUSE / FUSE-T，Windows 用 WinFsp 挂载）。
-//! 监听端口，等本地端连进来；同时把文件系统挂载出来，让 Claude Code 之类的程序像读写本地磁盘一样使用你的文件。
+//! 等本地端连进来（默认用 iroh：两端都不需要公网 IP；`-q` 用原来的直连 QUIC）；同时把文件系统挂载出来，
+//! 让 Claude Code 之类的程序像读写本地磁盘一样使用你的文件。只接受配对过的电脑（见 auth.rs）。
 //!
 //! 多用户（Linux）：每个本地端连上时用 `--name` 指定自己的名字，服务器把它挂载到 `<mount-root>/<名字>`。
 //! 不同名字各自拥有独立的连接、缓存和锁定状态，互不影响。名字在第一次连接时才创建挂载点。
@@ -7,6 +8,8 @@
 //!
 //! 按 Ctrl-C（Windows 上还包括关闭窗口、注销、关机）：先锁住所有用户的访问并清空缓存，再逐个卸载。
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod auth;
 mod cache;
 mod cli;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -27,9 +30,13 @@ use fscore::Core;
 use hub::Hub;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use rfs_proto::{
-    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, Hello, InventoryUpdate, BYE_CODE, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE,
-    VERSION_CODE,
+    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, read_frame_max, Hello, InventoryUpdate, BYE_CODE, MAX_HELLO_FRAME,
+    PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use rfs_net::{Conn, Listener, Pending};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use hub::Owner;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -37,7 +44,7 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use tracing::{info, warn};
 
-/// 服务器身份（自签证书 + 私钥）存放的目录：环境变量 RFS_IDENTITY_DIR，默认 `~/.rfs-mounter`。
+/// 服务器身份（iroh 私钥、直连用的自签证书）和配对记录存放的目录：环境变量 RFS_IDENTITY_DIR，默认 `~/.rfs-mounter`。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn identity_dir() -> Result<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("RFS_IDENTITY_DIR") {
@@ -47,7 +54,7 @@ fn identity_dir() -> Result<std::path::PathBuf> {
     let home = vars
         .iter()
         .find_map(|v| std::env::var_os(v))
-        .ok_or_else(|| anyhow!("找不到用户主目录；请设置环境变量 RFS_IDENTITY_DIR 指定证书存放目录"))?;
+        .ok_or_else(|| anyhow!("找不到用户主目录；请设置环境变量 RFS_IDENTITY_DIR 指定身份存放目录"))?;
     Ok(std::path::PathBuf::from(home).join(".rfs-mounter"))
 }
 
@@ -113,79 +120,126 @@ fn init_logging() {
     }
 }
 
-/// 读取已保存的服务器身份；没有就生成一份并保存。
-/// 固定下来是为了让证书指纹不随重启变化，本地端才能用 `--pin` 固定它、识别冒充者。
-/// 想换证书（比如私钥泄露）：删掉这个目录里的 cert.der 和 key.der，重启后会生成新的，本地端要换新指纹。
+/// 服务器正在用的“连接方式模板”（不带口令的连接码或连接地址）保存在这里，`rfs-mounter pair` 读它来生成新的连接码。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn load_or_create_identity() -> Result<(Vec<u8>, Vec<u8>)> {
-    use std::io::Write;
+fn endpoint_addr_path() -> Result<std::path::PathBuf> {
+    Ok(identity_dir()?.join("endpoint.addr"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn write_template(t: &str) {
+    if let Ok(p) = endpoint_addr_path() {
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, format!("{t}\n")).and_then(|_| std::fs::rename(&tmp, &p)).is_err() {
+            warn!("无法写入 {}（rfs-mounter pair 会用不了）", p.display());
+        }
+    }
+}
+
+/// 建好监听端点。返回 (监听器, 连接方式模板, 要提醒用户的话)。
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn open_listener(margs: &cli::MounterArgs) -> Result<(Listener, String, Option<String>)> {
     let dir = identity_dir()?;
-    let (cp, kp) = (dir.join("cert.der"), dir.join("key.der"));
-    if let (Ok(c), Ok(k)) = (std::fs::read(&cp), std::fs::read(&kp)) {
-        return Ok((c, k));
+    if margs.quic {
+        // 直连：沿用原来的证书文件，指纹不变，以前的连接地址照样能用（第一次还要配对一次）
+        let (cert, key) = rfs_net::load_or_create_cert(&dir.join("cert.der"), &dir.join("key.der"))?;
+        let (ep, fp) = rfs_net::quic_server(margs.bind, cert, key)?;
+        info!("直连 QUIC 监听 UDP {}，证书指纹 {fp}", margs.bind);
+        let env_host = std::env::var("RFS_PUBLIC_HOST").ok();
+        let (host, warn) = cli::host_for_url(margs, env_host.as_deref(), cli::guess_local_ip());
+        let t = rfs_proto::format_rfs_url(None, &host, margs.bind.port(), &fp, None);
+        return Ok((Listener::Quic(ep), t, warn));
     }
-    std::fs::create_dir_all(&dir)?;
-    let ck = rcgen::generate_simple_self_signed(vec!["rfs".to_string()])?;
-    let cert: Vec<u8> = ck.cert.der().to_vec();
-    let key: Vec<u8> = ck.key_pair.serialize_der();
-    std::fs::write(&cp, &cert)?;
-    #[cfg(unix)]
+    let key = rfs_net::load_or_create_secret(&dir.join("endpoint.key"))?;
+    let id = *key.public().as_bytes();
+    let ep = rfs_net::iroh_endpoint(key, &margs.relay, Some(margs.bind), false).await?;
+    info!("iroh 已启动，公钥 {}，UDP {}", rfs_proto::hex32(&id), margs.bind);
+    let wait = if margs.relay == rfs_proto::RelayChoice::Disabled { Duration::from_millis(500) } else { Duration::from_secs(10) };
+    let (relay, addrs) = rfs_net::iroh_self_addr(&ep, wait).await;
+    let mut warn = None;
+    match (&margs.relay, relay) {
+        (rfs_proto::RelayChoice::Disabled, _) => {}
+        (_, Some(r)) => info!("已连上中继 {r}"),
+        (_, None) => {
+            warn = Some("还没连上中继（网络不通或中继地址不对）。同一内网可以直连；其他情况先检查服务器能否访问外网。".to_string());
+        }
+    }
+    let t = cli::iroh_template(id, &margs.relay, iroh_addrs(margs, addrs));
+    // 地址会变（换网络、NAT 映射变化）：定时刷新模板，`rfs-mounter pair` 总能拿到新的
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&kp)?;
-        f.write_all(&key)?;
+        let (ep, margs) = (ep.clone(), margs.clone());
+        tokio::spawn(async move {
+            let mut last = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let (_, addrs) = rfs_net::iroh_self_addr(&ep, Duration::from_millis(1)).await;
+                let t = cli::iroh_template(id, &margs.relay, iroh_addrs(&margs, addrs));
+                if t != last {
+                    write_template(&t);
+                    last = t;
+                }
+            }
+        });
     }
-    #[cfg(not(unix))]
-    {
-        let mut f = std::fs::File::create(&kp)?;
-        f.write_all(&key)?;
+    Ok((Listener::Iroh(ep), t, warn))
+}
+
+/// 连接码里的直连地址：iroh 发现的 + `--public-host`（解析成 IP）。
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn iroh_addrs(margs: &cli::MounterArgs, found: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let mut v = Vec::new();
+    let host = margs.public_host.clone().or_else(|| std::env::var("RFS_PUBLIC_HOST").ok());
+    if let Some(h) = host.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()) {
+        let hp = if h.contains(':') && !h.starts_with('[') { format!("[{h}]:{}", margs.bind.port()) } else { format!("{h}:{}", margs.bind.port()) };
+        if let Ok(it) = hp.to_socket_addrs() {
+            v.extend(it);
+        }
     }
-    info!("generated a new server identity in {}", dir.display());
-    Ok((cert, key))
+    v.extend(found);
+    rfs_net::pick_addrs(v)
+}
+
+/// 本地端是谁、能不能用这个名字。返回挂载点该归谁（None = 用默认主人）。
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn check_peer(auth: &auth::Auth, conn: &Conn, hello: &Hello) -> std::result::Result<Option<String>, String> {
+    let Some(id) = conn.peer_id() else {
+        return Err("服务器要求本地端出示身份（新版 rfs-provider 会自动出示）：请升级 rfs-provider".to_string());
+    };
+    let rec = auth.authorize(&id, &hello.mount, hello.pair_token.as_ref())?;
+    Ok(rec.owner)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+async fn handle_connection(
+    hub: Arc<Hub>,
+    auth: Arc<auth::Auth>,
+    default_owner: Owner,
+    incoming: Pending,
+    setup_root: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let from = incoming.remote();
+    let conn = incoming.connect().await?;
 
-/// 自签证书。身份靠本地端的 `--pin` 指纹固定来确认。
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn server_config() -> Result<(quinn::ServerConfig, String)> {
-    let (cert, key) = load_or_create_identity()?;
-    let fp = ring::digest::digest(&ring::digest::SHA256, &cert);
-    let fp_hex = hex(fp.as_ref());
-    info!("server certificate fingerprint (rfs-provider --pin): {fp_hex}");
-    let cert = rustls::pki_types::CertificateDer::from(cert);
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key);
-    let mut cfg = quinn::ServerConfig::with_single_cert(vec![cert], key.into())?;
-    let mut tc = quinn::TransportConfig::default();
-    tc.keep_alive_interval(Some(Duration::from_secs(5)));
-    tc.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-    cfg.transport_config(Arc::new(tc));
-    Ok((cfg, fp_hex))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming, setup_root: Option<std::path::PathBuf>) -> Result<()> {
-    let conn = incoming.await?;
-
-    // 握手限时，防止陌生连接一直占着
-    let hello = tokio::time::timeout(Duration::from_secs(5), async {
+    // 握手限时，防止陌生连接一直占着；还没确认身份之前，消息大小也要限制
+    let hello = tokio::time::timeout(Duration::from_secs(10), async {
         let mut rx = conn.accept_uni().await?;
-        let h: Hello = read_frame(&mut rx).await?;
+        let h: Hello = read_frame_max(&mut rx, MAX_HELLO_FRAME).await?;
         Ok::<Hello, anyhow::Error>(h)
     })
     .await
-    .map_err(|_| anyhow!("hello timed out"))??;
+    .map_err(|_| anyhow!("hello timed out ({from})"))?;
+    let hello = match hello {
+        Ok(h) => h,
+        Err(e) => {
+            // 多半是两端版本不一致（握手消息的格式变了）
+            conn.close(VERSION_CODE, "协议版本不一致：请把 rfs-provider 和 rfs-mounter 升级到同一版本".as_bytes());
+            return Err(anyhow!("bad hello from {from}: {e}"));
+        }
+    };
 
     if hello.version != PROTO_VERSION {
-        conn.close(VERSION_CODE.into(), b"protocol version mismatch");
+        conn.close(VERSION_CODE, "协议版本不一致：请把 rfs-provider 和 rfs-mounter 升级到同一版本".as_bytes());
         return Err(anyhow!(
             "protocol version mismatch: provider {} vs mounter {}",
             hello.version,
@@ -196,22 +250,62 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming, setup_root:
     // 名字来自对端，不能信任：先检查再用（它会变成目录名）
     let name = hello.mount.clone();
     if let Err(why) = check_mount_name(&name) {
-        conn.close(
-            REFUSED_CODE.into(),
-            format!("挂载名不合法：{why}").as_bytes(),
-        );
+        conn.close(REFUSED_CODE, format!("挂载名不合法：{why}").as_bytes());
         return Err(anyhow!("refused invalid mount name {name:?}: {why}"));
     }
 
-    let slot = match hub.slot_for(&name).await {
+    // 只接受配对过的电脑（第一次凭连接码里的一次性口令配对）
+    let owner_spec = {
+        let (auth, conn2, h) = (auth.clone(), conn.clone(), hello.clone());
+        tokio::task::spawn_blocking(move || check_peer(&auth, &conn2, &h)).await?
+    };
+    let owner_spec = match owner_spec {
+        Ok(o) => o,
+        Err(why) => {
+            conn.close(REFUSED_CODE, why.as_bytes());
+            return Err(anyhow!("[{name}] refused {from}: {why}"));
+        }
+    };
+    let owner = match owner_spec.as_deref() {
+        Some(spec) => match resolve_owner(spec) {
+            Ok(o) => o,
+            Err(e) => {
+                warn!("[{name}] 配对记录里的主人 {spec:?} 无效（{e:#}），改用默认主人");
+                default_owner
+            }
+        },
+        None => default_owner,
+    };
+
+    let slot = match hub.slot_for(&name, owner).await {
         Ok(s) => s,
         Err(r) => {
-            conn.close(REFUSED_CODE.into(), r.to_string().as_bytes());
+            conn.close(REFUSED_CODE, r.to_string().as_bytes());
             return Err(anyhow!("[{name}] refused: {r:?}"));
         }
     };
     let (net, core) = (&slot.net, &slot.core);
-    info!("[{name}] provider connected, applied_seq={}", hello.applied_seq);
+
+    // 同一个名字正被另一台（也配对过的）电脑用着：拒绝新的，而不是把原来的挤掉
+    if let Some(cur) = net.current() {
+        if cur.peer_id() != conn.peer_id() {
+            conn.close(REFUSED_CODE, format!("名字 {name:?} 正被另一台电脑使用；换个名字（--name）再连").as_bytes());
+            return Err(anyhow!("[{name}] refused {from}: name in use by another computer"));
+        }
+    }
+    info!("[{name}] provider connected from {from}, applied_seq={}", hello.applied_seq);
+    {
+        // 连接刚建立时 iroh 可能先走中继，打洞成功后再换成直连：过一会儿记一下实际走的路径
+        let c = conn.clone();
+        let n = name.clone();
+        tokio::spawn(async move {
+            info!("[{n}] path: {}", c.path_summary());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if c.close_reason().is_none() {
+                info!("[{n}] path after 5s: {}", c.path_summary());
+            }
+        });
+    }
 
     // 新连接取代旧连接。断线期间本地文件可能变过，所以先清空可重新获取的缓存。
     core.reset_caches();
@@ -257,7 +351,8 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming, setup_root:
         });
     }
     if let Some(old) = net.replace_conn(Some(conn.clone())) {
-        old.close(REPLACED_CODE.into(), b"replaced by a new connection with the same name");
+        // 同一台电脑重连（旧连接还没超时）：新的取代旧的
+        old.close(REPLACED_CODE, b"replaced by a new connection from the same computer");
     }
     // 本地端装了新工具时会另开一条单向流发来更新；连接断开时这个循环自然结束
     if !allow.is_empty() {
@@ -285,11 +380,7 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming, setup_root:
     }
 
     let reason = conn.closed().await;
-    let deliberate = matches!(
-        &reason,
-        quinn::ConnectionError::ApplicationClosed(ac)
-            if ac.error_code == quinn::VarInt::from_u32(BYE_CODE)
-    );
+    let deliberate = reason.app_code() == Some(u64::from(BYE_CODE));
     // 只有“当前这条”连接断开才需要善后；被新连接顶掉的旧连接不用
     if net.is_current(&conn) {
         if deliberate {
@@ -303,6 +394,53 @@ async fn handle_connection(hub: Arc<Hub>, incoming: quinn::Incoming, setup_root:
         core.reset_caches();
     }
     Ok(())
+}
+
+/// 服务器上的用户（用户名或 uid）→ uid/gid。
+#[cfg(unix)]
+fn resolve_owner(spec: &str) -> Result<Owner> {
+    use std::ffi::{CStr, CString};
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let rc = if let Ok(uid) = spec.parse::<u32>() {
+        unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut out) }
+    } else {
+        let c = CString::new(spec).map_err(|_| anyhow!("用户名不合法"))?;
+        unsafe { libc::getpwnam_r(c.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut out) }
+    };
+    if rc != 0 || out.is_null() {
+        // 纯数字的 uid 即使没有账号也可以用（组用同一个数字）
+        if let Ok(uid) = spec.parse::<u32>() {
+            return Ok(Owner { uid, gid: uid });
+        }
+        return Err(anyhow!("服务器上没有用户 {spec:?}"));
+    }
+    let _ = unsafe { CStr::from_ptr(pwd.pw_name) };
+    Ok(Owner { uid: pwd.pw_uid, gid: pwd.pw_gid })
+}
+
+#[cfg(windows)]
+fn resolve_owner(_spec: &str) -> Result<Owner> {
+    // Windows 的访问控制由 WinFsp 的安全描述符负责，这里用不到
+    Ok(Owner { uid: 0, gid: 0 })
+}
+
+/// 默认的主人：`--owner` / `RFS_OWNER`；否则以 root 运行时是挂载根目录的主人，其他情况是运行 rfs-mounter 的用户。
+#[cfg(unix)]
+fn default_owner(spec: Option<&str>, root: &std::path::Path) -> Result<Owner> {
+    if let Some(s) = spec.map(str::to_string).or_else(|| std::env::var("RFS_OWNER").ok()).filter(|s| !s.trim().is_empty()) {
+        auth::check_owner(s.trim())?;
+        return resolve_owner(s.trim());
+    }
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if uid == 0 {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = std::fs::metadata(root) {
+            return Ok(Owner { uid: md.uid(), gid: md.gid() });
+        }
+    }
+    Ok(Owner { uid, gid })
 }
 
 /// 本地端报上来的命令清单来自对端，不能信任：限制数量，逐个检查格式。
@@ -402,24 +540,32 @@ async fn shutdown_signal() {
     }
 }
 
-/// 监听 QUIC、接受本地端连接，直到收到退出信号；退出前先锁住所有用户的访问并清空缓存。
+/// 监听、接受本地端连接，直到收到退出信号；退出前先锁住所有用户的访问并清空缓存。
 /// 挂载/卸载由各平台的 main 负责。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-async fn serve(hub: Arc<Hub>, margs: &cli::MounterArgs, setup_root: Option<std::path::PathBuf>) -> Result<()> {
-    let (cfg, fingerprint) = server_config()?;
-    let endpoint = quinn::Endpoint::server(cfg, margs.bind)?;
-    info!("QUIC listening on {}; waiting for providers to connect", margs.bind);
-    // 把“怎么连上来”直接打印出来：一行可以粘贴的连接地址
-    println!("{}", cli::banner(margs, &fingerprint, std::env::var("RFS_PUBLIC_HOST").ok().as_deref()));
+async fn serve(
+    hub: Arc<Hub>,
+    margs: &cli::MounterArgs,
+    default_owner: Owner,
+    setup_root: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let auth = Arc::new(auth::Auth::new(&identity_dir()?));
+    let (listener, template, warn) = open_listener(margs).await?;
+    write_template(&template);
+    // 启动时就生成一个一次性口令，把“怎么连上来”直接打印出来：一行可以粘贴的命令
+    let token = auth.new_token(None, None, Duration::from_secs(cli::DEFAULT_TTL_MIN * 60))?;
+    let connect = cli::fill_template(&template, &token, None)?;
+    info!("waiting for providers to connect (owner uid {} gid {})", default_owner.uid, default_owner.gid);
+    println!("{}", cli::banner(margs, &connect, warn.as_deref(), cli::DEFAULT_TTL_MIN));
 
     loop {
         tokio::select! {
-            incoming = endpoint.accept() => {
+            incoming = listener.accept() => {
                 let Some(incoming) = incoming else { break };
-                let (hub, setup_root) = (hub.clone(), setup_root.clone());
+                let (hub, auth, setup_root) = (hub.clone(), auth.clone(), setup_root.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(hub, incoming, setup_root).await {
-                        warn!("connection ended: {e}");
+                    if let Err(e) = handle_connection(hub, auth, default_owner, incoming, setup_root).await {
+                        warn!("connection ended: {e:#}");
                     }
                 });
             }
@@ -437,8 +583,54 @@ async fn serve(hub: Arc<Hub>, margs: &cli::MounterArgs, setup_root: Option<std::
 
     // 一键断开：先锁住所有用户并清空缓存、关掉他们的连接，再关端点
     hub.lock_all().await;
-    endpoint.close(0u32.into(), b"mounter exit");
+    if let Ok(p) = endpoint_addr_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    listener.close().await;
     Ok(())
+}
+
+/// `rfs-mounter pair / unpair / paired`：管理哪些电脑可以连上来。
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn run_admin(cmd: cli::Cmd) -> Result<()> {
+    let auth = auth::Auth::new(&identity_dir()?);
+    match cmd {
+        cli::Cmd::Pair(p) => {
+            if let Some(o) = &p.owner {
+                auth::check_owner(o)?;
+                #[cfg(unix)]
+                resolve_owner(o)?;
+            }
+            let t = std::fs::read_to_string(endpoint_addr_path()?).map_err(|_| {
+                anyhow!("rfs-mounter 好像没有在运行（找不到 {}）。先启动 rfs-mounter，再运行 pair", endpoint_addr_path().map(|p| p.display().to_string()).unwrap_or_default())
+            })?;
+            let token = auth.new_token(p.name.as_deref(), p.owner.as_deref(), Duration::from_secs(p.ttl_min * 60))?;
+            let connect = cli::fill_template(&t, &token, p.name.as_deref())?;
+            println!("在【你的电脑】上，进入要共享的项目目录，运行：\n\n    rfs-provider {connect}\n");
+            println!("这一行 {} 分钟内有效，只能配对一台电脑。", p.ttl_min);
+            Ok(())
+        }
+        cli::Cmd::Unpair(name) => {
+            let n = auth.unpair(&name)?;
+            if n == 0 {
+                println!("没有找到名字 {name:?} 的配对记录");
+            } else {
+                println!("已取消用过 {name:?} 的电脑的配对（共删掉 {n} 条记录）。它们正在用的连接下次断开后就连不上了；要立刻断开请重启 rfs-mounter");
+            }
+            Ok(())
+        }
+        cli::Cmd::Paired => {
+            let rs = auth.records();
+            if rs.is_empty() {
+                println!("还没有配对过的电脑。运行 rfs-mounter pair 生成连接码");
+            }
+            for r in rs {
+                println!("{:<24} {}  主人 {}", r.name, &rfs_proto::hex32(&r.id)[..16], r.owner.as_deref().unwrap_or("（默认）"));
+            }
+            Ok(())
+        }
+        cli::Cmd::Serve(_) => unreachable!(),
+    }
 }
 
 /// Linux 的挂载句柄：丢弃时先卸载 FUSE，再删掉我们创建的空目录。
@@ -468,6 +660,7 @@ fn linux_mount(
     root: &std::path::Path,
     name: &str,
     core: Arc<Core>,
+    owner: Owner,
     rt: tokio::runtime::Handle,
 ) -> Result<hub::Guard> {
     let path = root.join(name);
@@ -480,7 +673,7 @@ fn linux_mount(
             path.display()
         )
     })?;
-    let fs = fusefs::RfsFs::new(core, rt);
+    let fs = fusefs::RfsFs::new(core, rt, owner);
     #[cfg(target_os = "linux")]
     let options = vec![
         fuser::MountOption::FSName("rfs".to_string()),
@@ -538,7 +731,10 @@ async fn main() -> Result<()> {
     use std::path::PathBuf;
 
     init_logging();
-    let margs = cli::parse_args(std::env::args().skip(1).collect(), &default_root())?;
+    let margs = match cli::parse_cmd(std::env::args().skip(1).collect(), &default_root())? {
+        cli::Cmd::Serve(m) => m,
+        other => return run_admin(other),
+    };
     info!("rfs-mounter 启动（pid {}），挂载根目录 {}", std::process::id(), margs.root);
     let path = PathBuf::from(&margs.root);
     // 残留的 FUSE 挂载会让 stat 永远阻塞，所以放进阻塞线程并限时
@@ -570,7 +766,7 @@ async fn main() -> Result<()> {
     let rt = tokio::runtime::Handle::current();
     let mounter: hub::Mounter = {
         let root = root.clone();
-        Arc::new(move |name: &str, core: Arc<Core>| linux_mount(&root, name, core, rt.clone()))
+        Arc::new(move |name: &str, core: Arc<Core>, owner: Owner| linux_mount(&root, name, core, owner, rt.clone()))
     };
     let hub = Arc::new(Hub::multi(mounter, cache_bytes()?, max_mounts()?, allow_list()?));
 
@@ -583,7 +779,8 @@ async fn main() -> Result<()> {
         }
     };
 
-    let res = serve(hub.clone(), &margs, Some(root.clone())).await;
+    let owner = default_owner(margs.owner.as_deref(), &root)?;
+    let res = serve(hub.clone(), &margs, owner, Some(root.clone())).await;
     if let Some(s) = exec_srv {
         s.stop();
     }
@@ -633,7 +830,10 @@ async fn main() -> Result<()> {
 
     init_logging();
     // Windows 上同一时间只服务一个名字（第一个连上来的本地端），其他名字会被拒绝；挂载点默认 R:
-    let margs = cli::parse_args(std::env::args().skip(1).collect(), "R:")?;
+    let margs = match cli::parse_cmd(std::env::args().skip(1).collect(), "R:")? {
+        cli::Cmd::Serve(m) => m,
+        other => return run_admin(other),
+    };
     let mountpoint = margs.root.clone();
 
     // 没装 WinFsp 时给出明确提示后退出
@@ -657,7 +857,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let res = serve(hub.clone(), &margs, None).await;
+    let res = serve(hub.clone(), &margs, Owner { uid: 0, gid: 0 }, None).await;
     if let Some(s) = exec_srv {
         s.stop();
     }
