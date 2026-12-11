@@ -30,7 +30,9 @@
 - **设计原则：不维护命令清单，拦截“启动程序”。** Linux 上用 `LD_PRELOAD` 钩子（`rfs-run/hook/rfs_hook.c`，C，由 `rfs-run setup` 用服务器的 cc 编译，源码用 `include_str!` 内置）；
   钩子只看“进程工作目录是否在挂载里”，命中就改成 `rfs-run __hook <p|x> <file> <argv0> args...`，**判断去哪里执行的逻辑全在 Rust 里**（`rfs-mounter/src/exec.rs::plan`），钩子里不放策略。
   钩子必须保持：不 malloc（可能在 fork 后的子进程里）、拿不准就放行原调用、shell 和包装器（sh/bash/env/sudo…）永远不拦截——否则 Claude Code 的 `bash -c` 会被整个搬到本地而失效。
+  进程本身就是 rfs-run（`/proc/self/exe` 和 `RFS_RUN_BIN` 是同一个文件）时钩子一律放行：只靠 `RFS_HOOK_DISABLE` 不够，Rust 的 exec 会先换掉 environ，钩子读到的新环境里没有它，会无限递归。
   钩子改动后必须跑 `bash scripts/test-hook.sh`（只要 cc 和 bash，流水线里也跑）。
+  `verify-exec.sh` 的 `in_alice` 要在**已加载钩子的 shell** 里跑命令（像交互式终端重启后的样子），否则测不到真实情况。
   **`rfs-run` 自己必须在进程里设 `RFS_HOOK_DISABLE=1`，并在启动真正的命令前 `env_remove` 它**（`unix.rs::restore_hook_env`）：
   动态链接的开发版 rfs-run 会被 LD_PRELOAD 拦截自己的 exec，造成无限递归；musl 静态的发布版不会，所以只在开发版上才暴露。
 - 服务器上没装的命令靠 bash/zsh 的 `command_not_found_handle(r)` → `rfs-run --nf`；PATH 里的同名符号链接是没有 LD_PRELOAD 环境时的补充。
@@ -61,6 +63,8 @@
   默认是 iroh 连接码 `rfs1…`（`rfs_proto::encode_code` / `decode_code`：base32 + 校验和，含服务器公钥、中继、直连地址、口令、名字）；`-q` 是原来的直连 `rfs://[名字@]主机[:端口]#指纹[.口令]`（`parse_rfs_url` / `format_rfs_url`）。
   这些都是两端共用的唯一实现，改格式要同时改测试和 `PROTO_VERSION`。
 - **连接层**在 `rfs-net`：`Conn` / `SendS` / `RecvS` 把 iroh 和 quinn 包成一样的接口，上层（`net.rs`、`exec.rs`、provider）不直接用 quinn 或 iroh。
+  iroh 的 `proxy_from_env` 不看 `NO_PROXY`：自建中继在 `NO_PROXY` 里时不要开代理（`relay_bypasses_proxy`）。连接、配对、四个安全修复的端到端测试是 `scripts/verify-net.sh`。
+- Linux 挂载点卸载时“设备忙”会留下 `Transport endpoint is not connected` 的残留挂载：`LinuxMount::drop` 之后再做一次延迟卸载（`lazy_unmount`），不要去掉。
   iroh 方式：`--relay default` 用 N0 预设（含 n0 的地址发现）；自建中继或 `none` 用 Minimal 预设，不碰任何第三方服务。
 - **认证**（`rfs-mounter/src/auth.rs`）：服务器只接受配对过的电脑。身份 = iroh 公钥（直连方式是客户端证书 DER 的 SHA-256）。
   `<RFS_IDENTITY_DIR>/authorized` 一行一台：`<身份hex> <名字> <主人|->`，每次连接都重新读；一次性口令在 `pair/`，文件名是口令哈希，用 rename 占用保证只用一次。

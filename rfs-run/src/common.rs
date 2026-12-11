@@ -79,11 +79,28 @@ pub fn display_argv(cwd: &str, argv0: &str, args: &[String]) -> Vec<String> {
     let under_cwd = if cwd.is_empty() { None } else { argv0.strip_prefix(cwd).and_then(|r| r.strip_prefix('/')) };
     let first = match under_cwd {
         Some(rest) if !rest.is_empty() => format!("./{rest}"),
-        _ => argv0.to_string(),
+        _ => short_name(argv0, std::env::var_os("PATH").as_deref()).unwrap_or_else(|| argv0.to_string()),
     };
     let mut v = vec![first];
     v.extend(args.iter().cloned());
     v
+}
+
+/// shell 按 PATH 找到命令后，启动的是完整路径（/usr/bin/grep）。如果按名字在 PATH 里查找找到的正是这个文件，
+/// 历史里就写成用户敲的名字（grep），重新运行时也照样按名字查找。
+fn short_name(argv0: &str, path: Option<&std::ffi::OsStr>) -> Option<String> {
+    if !argv0.starts_with('/') {
+        return None;
+    }
+    let p = std::path::Path::new(argv0);
+    let name = p.file_name()?.to_str()?;
+    for dir in std::env::split_paths(path?) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return (cand == p).then(|| name.to_string());
+        }
+    }
+    None
 }
 
 /// `rfs-run history [N]`：列出最近 N 条（默认 30）。
@@ -410,4 +427,26 @@ pub fn abs_lexical(cwd: &Path, file: &str) -> String {
         }
     }
     out.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_found_on_path_are_shown_by_name() {
+        let dir = std::env::temp_dir().join(format!("rfs-shortname-{}", std::process::id()));
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(dir.join("tool"), b"").unwrap();
+        std::fs::write(other.join("tool"), b"").unwrap();
+        let path = std::env::join_paths([&dir, &other]).unwrap();
+        let first = dir.join("tool").display().to_string();
+        let second = other.join("tool").display().to_string();
+        assert_eq!(short_name(&first, Some(&path)).as_deref(), Some("tool"));
+        // PATH 里排在前面的是另一个同名程序：按名字运行会运行错的，保留完整路径
+        assert_eq!(short_name(&second, Some(&path)), None);
+        assert_eq!(short_name("./tool", Some(&path)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

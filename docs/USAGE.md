@@ -125,6 +125,7 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | --- | --- | --- |
 | `RFS_LOG` / `RFS_LOG_FILE` | info / `~/.rfs-mounter/rfs-mounter.log` | 日志级别 / 日志文件 |
 | `RFS_PUBLIC_HOST` | 自动检测 | 同 `--public-host` |
+| `HTTPS_PROXY` / `NO_PROXY` | — | 有代理时 iroh 经代理连中继（两端都一样）；自建中继的地址在 `NO_PROXY` 里（如内网地址、`127.0.0.1`）就不经代理 |
 | `RFS_IDENTITY_DIR` | `~/.rfs-mounter` | 身份（`endpoint.key`、`cert.der` / `key.der`）和配对记录的目录。删掉身份文件重启会换身份，之前的连接码作废 |
 | `RFS_OWNER` | 见 `--owner` | 挂载点默认的主人 |
 | `RFS_ALLOW` | 不限制 | 名字白名单，例如 `alice,bob` |

@@ -423,4 +423,5 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 - `verify-conflicts.sh`、`verify-meta.sh`、`net-perf.sh`、`bench-cold-read.sh`、`diag-write-latency.sh`：挂载点是 `/mnt/rfs`。
 - `verify-multiuser.sh`：多用户隔离、名字归属（另一台电脑不能抢名字、同一台电脑新的顶掉旧的）、白名单、名字校验、没配对的电脑被拒绝、连接码只能用一次。
 - `verify-exec.sh`（固定用直连方式，因为它检查指纹规则）：在本地执行命令，含“任何命令”、`--exec-deny`、退出码和 stdin/stdout/stderr、Ctrl-C、指纹不对连不上、命令历史。
+- `verify-net.sh`：连接和这次修的安全问题，端到端：自建 iroh-relay 上只走中继（设置 `IROH_RELAY=iroh-relay 的路径`，没有就跳过这一节）、断线重连（不带参数重新运行 rfs-provider、服务器重启后自动连回）、没配对的电脑被拒绝、只有所有者能访问、截断不覆盖本地改动、改名不让符号链接逃出项目、`paired` / `unpair`、直连方式（`-q`）。
 - `test-hook.sh`：LD_PRELOAD 钩子和 shell 集成（只要 cc 和 bash，不需要 Rust 和 FUSE）。

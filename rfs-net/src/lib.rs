@@ -370,8 +370,12 @@ pub async fn iroh_endpoint(
         .secret_key(key)
         .alpns(vec![rfs_proto::ALPN.to_vec()])
         .relay_mode(relay_mode(relay)?)
-        .transport_config(tc)
-        .proxy_from_env();
+        .transport_config(tc);
+    // 有 HTTPS_PROXY / HTTP_PROXY 时经代理连中继。iroh 自己不看 NO_PROXY，所以自建中继在 NO_PROXY 里
+    // （比如内网地址、127.0.0.1）时不走代理，否则会被送到连不到它的代理上。
+    if !relay_bypasses_proxy(relay, std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).ok().as_deref()) {
+        b = b.proxy_from_env();
+    }
     if relay_only {
         b = b.clear_ip_transports();
     } else if let Some(addr) = bind {
@@ -379,6 +383,55 @@ pub async fn iroh_endpoint(
     }
     let ep = b.bind().await.map_err(|e| anyhow!("启动 iroh 失败：{e}"))?;
     Ok(ep)
+}
+
+/// 自建中继的主机是否被 NO_PROXY 排除在代理之外。支持 `*`、主机名、域名后缀（`.example.com` 或 `example.com`）、
+/// IP 和 CIDR（`10.0.0.0/8`）。
+fn relay_bypasses_proxy(relay: &RelayChoice, no_proxy: Option<&str>) -> bool {
+    let (RelayChoice::Custom(url), Some(list)) = (relay, no_proxy) else { return false };
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let ip: Option<std::net::IpAddr> = host.parse().ok();
+    list.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).any(|e| {
+        if e == "*" || e == host {
+            return true;
+        }
+        if let (Some(ip), Some((net, bits))) = (ip, e.split_once('/')) {
+            if let (Ok(net), Ok(bits)) = (net.parse::<std::net::IpAddr>(), bits.parse::<u32>()) {
+                return in_cidr(ip, net, bits);
+            }
+        }
+        if ip.is_some() {
+            return false;
+        }
+        let suffix = e.trim_start_matches("*.").trim_start_matches('.');
+        host.ends_with(&format!(".{suffix}")) || host == suffix
+    })
+}
+
+fn in_cidr(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u32) -> bool {
+    use std::net::IpAddr::*;
+    match (ip, net) {
+        (V4(a), V4(n)) if bits <= 32 => {
+            let m = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            u32::from(a) & m == u32::from(n) & m
+        }
+        (V6(a), V6(n)) if bits <= 128 => {
+            let m = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+            u128::from(a) & m == u128::from(n) & m
+        }
+        _ => false,
+    }
 }
 
 /// 按连接码拨号。
@@ -652,5 +705,25 @@ impl Dialer {
                 let _ = tokio::time::timeout(Duration::from_secs(3), e.close()).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_hosted_relay_listed_in_no_proxy_skips_the_proxy() {
+        let r = |u: &str| RelayChoice::Custom(u.to_string());
+        let np = Some("localhost,127.0.0.0/8,.corp.example,relay.lan,10.0.0.0/8");
+        assert!(relay_bypasses_proxy(&r("http://127.0.0.1:3340"), np));
+        assert!(relay_bypasses_proxy(&r("https://relay.corp.example/"), np));
+        assert!(relay_bypasses_proxy(&r("https://RELAY.lan:443"), np));
+        assert!(relay_bypasses_proxy(&r("https://10.2.3.4"), np));
+        assert!(!relay_bypasses_proxy(&r("https://relay.example.com"), np));
+        assert!(!relay_bypasses_proxy(&r("https://11.0.0.1"), np));
+        assert!(relay_bypasses_proxy(&r("https://anything"), Some("*")));
+        assert!(!relay_bypasses_proxy(&r("https://relay.example.com"), None));
+        assert!(!relay_bypasses_proxy(&RelayChoice::Default, Some("*")));
     }
 }

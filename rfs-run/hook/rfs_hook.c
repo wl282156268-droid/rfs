@@ -38,6 +38,7 @@
 #ifdef __APPLE__
 /* 动态库里不能直接引用 environ；用 _NSGetEnviron() */
 #include <crt_externs.h>
+#include <mach-o/dyld.h>
 #define ENVIRON (*_NSGetEnviron())
 /* macOS 的 dyld 不是靠“同名覆盖”，而是靠 __DATA,__interpose 表：定义同名的函数会和系统的冲突，所以用别的名字 */
 #define HOOK(n) rfs_hook_##n
@@ -64,7 +65,32 @@ static execvp_fn real_execvp;
 static spawn_fn real_posix_spawn;
 static spawn_fn real_posix_spawnp;
 
+/* 当前进程就是 rfs-run 自己（或者指向它的代理）：它启动的任何程序都不拦截。
+ * 不能只靠 rfs-run 设置的 RFS_HOOK_DISABLE：rfs-run 启动真正的命令时会把这个变量从新环境里去掉，
+ * 而 Rust 的 exec 先换掉 environ 再调用 execvp，钩子读到的已经是新环境，结果又被拦截回 rfs-run，无限循环。 */
+static int self_is_runner;
+
+static int self_exe(char out[PATH_MAX]) {
+#ifdef __APPLE__
+    char tmp[PATH_MAX];
+    uint32_t sz = sizeof tmp;
+    if (_NSGetExecutablePath(tmp, &sz) != 0) return 0;
+    return realpath(tmp, out) != NULL;
+#else
+    char tmp[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", tmp, sizeof tmp - 1);
+    if (n <= 0) return 0;
+    tmp[n] = 0;
+    return realpath(tmp, out) != NULL;
+#endif
+}
+
 __attribute__((constructor)) static void rfs_hook_init(void) {
+    {
+        const char *bin = getenv("RFS_RUN_BIN");
+        char me[PATH_MAX], target[PATH_MAX];
+        if (bin && *bin && realpath(bin, target) && self_exe(me) && strcmp(me, target) == 0) self_is_runner = 1;
+    }
 #ifdef __APPLE__
     /* dyld 的 interpose 不作用于本动态库自己，所以这里直接引用就是系统原来的函数 */
     real_execve = execve;
@@ -121,7 +147,7 @@ static int cwd_in_mount(void) {
 /* 要拦截就返回 rfs-run 的路径，否则返回 NULL */
 static const char *redirect_target(const char *file) {
     if (!file || !*file) return NULL;
-    if (getenv("RFS_HOOK_DISABLE")) return NULL;
+    if (self_is_runner || getenv("RFS_HOOK_DISABLE")) return NULL;
     const char *bin = getenv("RFS_RUN_BIN");
     if (!bin || !*bin) return NULL;
     /* 启动的就是 rfs-run 自己（不管它叫什么名字）：绝不拦截，否则 command_not_found 处理会无限递归 */

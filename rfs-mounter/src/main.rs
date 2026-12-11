@@ -644,7 +644,42 @@ struct LinuxMount {
 impl Drop for LinuxMount {
     fn drop(&mut self) {
         drop(self.session.take()); // 丢弃会话 = 卸载
+        // 有进程的当前目录还在挂载点里时，上面的卸载会因为“设备忙”失败；rfs-mounter 退出后它就成了
+        // “Transport endpoint is not connected”的残留挂载，下次启动会直接失败。所以再做一次延迟卸载：
+        // 挂载点马上从目录树里摘掉，等占用它的进程离开后内核再真正释放。没有残留时这一步什么也不做。
+        #[cfg(target_os = "linux")]
+        lazy_unmount(&self.path);
         let _ = std::fs::remove_dir(&self.path); // 只会删掉空目录；失败就留着
+    }
+}
+
+/// 挂载点如果还挂着，就延迟卸载（root 用 umount2(MNT_DETACH)，普通用户用 fusermount3 -uz）。
+#[cfg(target_os = "linux")]
+fn lazy_unmount(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let still_mounted = std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|m| {
+            let want = path.as_os_str().as_bytes();
+            // mountinfo 第 5 列是挂载点（空格等字符被转义成 \040，我们的挂载名不含这些字符）
+            m.lines().any(|l| l.split(' ').nth(4).map(|p| p.as_bytes() == want).unwrap_or(false))
+        })
+        .unwrap_or(false);
+    if !still_mounted {
+        return;
+    }
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return };
+    let ok = unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } == 0
+        || std::process::Command::new("fusermount3")
+            .args(["-u", "-z"])
+            .arg(path)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    if ok {
+        warn!("{} 正被进程占用（当前目录还在里面），已改为延迟卸载：这些进程离开后自动释放", path.display());
+    } else {
+        warn!("没能卸载 {}；之后可执行 fusermount3 -u {} 清理", path.display(), path.display());
     }
 }
 

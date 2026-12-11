@@ -130,7 +130,9 @@ sleep 5
 HOME=/tmp/fakehome $RUN setup --mount-root $ROOT --dir /tmp/rfsbin2 > /tmp/setup.out 2>&1
 grep -q "已编译并启用钩子" /tmp/setup.out && ok "rfs-run setup 编译并启用了钩子" || { bad "setup 没能启用钩子"; cat /tmp/setup.out; }
 grep -q "RFS_HOOK_ROOT" /tmp/fakehome/.profile && grep -q "init.bash" /tmp/fakehome/.profile && [ -f /tmp/fakehome/.rfs/init.bash ] && ok "shell 配置里写入了钩子环境变量，并安装了 command_not_found / 历史集成脚本" || bad "shell 配置没有写对"
-in_alice(){ HOME=/tmp/fakehome timeout 30 bash -c ". /tmp/fakehome/.profile; export PATH=/tmp/serverbin:\$PATH; cd $ROOT/alice; $1" 2>&1; }
+# 像真实的终端一样：先读 ~/.profile，再启动一个已经加载了钩子的 shell 来运行命令
+# （交互式终端里 init.bash 会自动重启一次 shell 让它加载钩子；bash -c 不是交互式的，所以这里手动 exec 一次）
+in_alice(){ HOME=/tmp/fakehome timeout 30 bash -c '. /tmp/fakehome/.profile; export PATH=/tmp/serverbin:$PATH; cd "$1" && exec bash -c "$2"' _ "$ROOT/alice" "$1" 2>&1; }
 [ "$(in_alice './hello.sh')" = "script:1" ] && ok "项目里的脚本 ./hello.sh 在本地执行" || bad "./hello.sh 行为不对：$(in_alice './hello.sh')"
 [ "$(in_alice 'onlylocal')" = "local-only:1" ] && ok "只装在你电脑上的命令（服务器上没有）也能直接敲，在本地执行" || bad "onlylocal 行为不对：$(in_alice 'onlylocal')"
 [ "$(in_alice 'serveronly')" = "server-only:none" ] && ok "只装在服务器上的命令留在服务器上（本地没有它）" || bad "serveronly 行为不对：$(in_alice 'serveronly')"
