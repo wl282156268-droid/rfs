@@ -12,7 +12,7 @@
 //! 不管哪条路，`rfs-run` 都会先问 rfs-mounter：这条命令该不该在本地执行？不该就原样在服务器上运行。
 //! 每条经过 rfs-run 的命令都会记进命令历史（~/.rfs/history），shell 集成脚本把它放进 shell 的历史里，按 ↑ 就能重新运行。
 
-use crate::common::{self, Remote, SetupArgs};
+use super::common::{self, Remote, SetupArgs};
 use anyhow::{anyhow, Result};
 use rfs_proto::{ExecIn, ExecSignal};
 use std::ffi::OsString;
@@ -24,11 +24,11 @@ use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 
-/// 钩子的 C 源码，内置在 rfs-run 里，`rfs-run setup` 用服务器上的 cc 编译它（这样不用为每种 libc 预编译）。
-const HOOK_C: &str = include_str!("../hook/rfs_hook.c");
+/// 钩子的 C 源码，内置在 rfs-mounter 里，`rfs-run setup` 用服务器上的 cc 编译它（这样不用为每种 libc 预编译）。
+const HOOK_C: &str = include_str!("../../hook/rfs_hook.c");
 /// shell 集成脚本：`rfs-run setup` 把它们装到 ~/.rfs/，`rfs-run remove` 删掉。
-const INIT_BASH: &str = include_str!("../shell/init.bash");
-const INIT_ZSH: &str = include_str!("../shell/init.zsh");
+const INIT_BASH: &str = include_str!("../../shell/init.bash");
+const INIT_ZSH: &str = include_str!("../../shell/init.zsh");
 
 /// 预加载库用的环境变量：Linux 是 LD_PRELOAD，macOS 是 DYLD_INSERT_LIBRARIES。
 #[cfg(target_os = "macos")]
@@ -56,6 +56,8 @@ const DEFAULT_CMDS: &[&str] = &[
 
 const USAGE: &str = "\
 rfs-run —— 把服务器上的命令交给你的电脑执行
+（rfs-run 是 rfs-mounter 以这个名字被调用时的身份，不是单独的程序；还没 setup、PATH 里没有 rfs-run 时，
+  用 rfs-mounter run 加同样的参数，例如 rfs-mounter run doctor）
 
 用法：
   rfs-run setup [--mount-root 目录] [--dir 目录] [--hook | --no-hook] [--proxies] [--add a,b] [--only a,b] [--no-rc]
@@ -69,7 +71,7 @@ rfs-run —— 把服务器上的命令交给你的电脑执行
              --add 追加、--only 只要指定的。
         目录默认：root 用 /usr/local/bin，普通用户用 ~/.rfs/bin。环境变量写进 ~/.profile、~/.bashrc、~/.zshrc
         里已有的那些（--no-rc 不修改），新开终端后生效。
-        rfs-mounter 在第一个开启了命令执行（--exec）的本地端连上来时会自动运行 `rfs-run setup --auto`，通常不用手动运行；
+        rfs-mounter 在第一个开启了命令执行（--exec）的本地端连上来时会自动运行 `rfs-mounter run setup --auto`，通常不用手动运行；
         --auto 在内容没变时什么都不做。
   rfs-run remove [--dir 目录]     撤销 setup（命令历史会保留；之后 rfs-mounter 也不再自动设置）
   rfs-run doctor                  检查当前环境：socket、钩子、PATH、当前目录是否在挂载里
@@ -93,21 +95,15 @@ fn restore_hook_env(cmd: &mut std::process::Command) {
     }
 }
 
-pub fn main() {
-    // rfs-run 自己如果是动态链接的（比如用 cargo build 编的开发版；发布用的 musl 静态版不受影响），
-    // LD_PRELOAD 会把它自己的 exec 也拦截，变成无限递归地启动自己。所以在自己的进程里先关掉钩子；
-    // 启动真正的命令时再把这个开关去掉（见 restore_hook_env）。
+/// `args[0]` 是调用名（rfs-run 或代理的命令名），`invoked` 是分流时认出的名字（见 `run::dispatch`）。
+pub fn main(args: Vec<OsString>, invoked: String) -> ! {
+    // 以 glibc 动态链接的开发版会被 LD_PRELOAD 拦截自己的 exec（发布用的 musl 静态版不受影响），
+    // 变成无限递归地启动自己。所以在自己的进程里先关掉钩子；启动真正的命令时再把这个开关去掉（见 restore_hook_env）。
     HOOK_WAS_DISABLED.store(std::env::var_os("RFS_HOOK_DISABLE").is_some(), Ordering::SeqCst);
     std::env::set_var("RFS_HOOK_DISABLE", "1");
 
-    let args: Vec<OsString> = std::env::args_os().collect();
-    let invoked = args
-        .first()
-        .map(|a| base_name(a))
-        .unwrap_or_else(|| "rfs-run".to_string());
-
     // 以别的名字被调用（比如符号链接 cargo -> rfs-run）：它就是那条命令的代理
-    if invoked != "rfs-run" {
+    if invoked != super::RUN_NAME {
         std::process::exit(launch(true, &invoked, &OsString::from(&invoked), args[1..].to_vec()));
     }
 
@@ -143,13 +139,6 @@ fn report(r: Result<()>) -> i32 {
             1
         }
     }
-}
-
-fn base_name(a: &OsString) -> String {
-    Path::new(a)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
 }
 
 fn is_tty(fd: i32) -> bool {
@@ -374,15 +363,19 @@ fn exec_real(search: bool, file: &str, argv0: &OsString, args: &[OsString]) -> i
         return if err.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 };
     }
     let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+    let me_id = me.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.dev(), m.ino()));
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {
         let cand = dir.join(file);
         if !is_executable(&cand) {
             continue;
         }
-        if let (Some(me), Ok(c)) = (&me, std::fs::canonicalize(&cand)) {
-            if &c == me {
-                continue; // 这是代理自己
+        if let Ok(c) = std::fs::canonicalize(&cand) {
+            // 这是代理自己：指向 rfs-run 的符号链接，或者就是这个程序（含硬链接）。
+            // 用 `rfs-mounter run <命令>` 调用时 me 是 rfs-mounter，代理指向的是代理目录里的 rfs-run，所以也要按名字认。
+            let same_file = std::fs::metadata(&c).ok().map(|m| (m.dev(), m.ino())) == me_id && me_id.is_some();
+            if Some(&c) == me.as_ref() || same_file || c.file_name().map(|n| n == super::RUN_NAME).unwrap_or(false) {
+                continue;
             }
         }
         let shown = cand.display().to_string();
@@ -582,7 +575,7 @@ fn setup(args: &[OsString]) -> Result<()> {
     let stamp = setup_stamp(&a, root.as_deref());
     if a.auto {
         if common::opted_out() {
-            println!("你运行过 rfs-run remove，所以不自动设置（手动运行 rfs-run setup 可以恢复）。");
+            println!("你运行过 rfs-run remove，所以不自动设置（手动运行 rfs-mounter run setup 可以恢复）。");
             return Ok(());
         }
         let hook_ok = !a.hook || hook_lib_path().map(|l| l.is_file()).unwrap_or(false);
@@ -607,10 +600,13 @@ fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
     let target = a.dir.join("rfs-run");
     let same = std::fs::canonicalize(&target).map(|t| t == exe).unwrap_or(false);
     if !same {
-        // 复制一份放到目录里：之后符号链接用相对路径指向它，整个目录自包含
+        // 把自己（rfs-mounter）以 rfs-run 这个名字放进目录：之后符号链接用相对路径指向它，整个目录自包含，
+        // 删掉或挪走下载的 rfs-mounter 也不影响。同一个文件系统上用硬链接（不占空间），否则复制一份。
         let _ = std::fs::remove_file(&target);
-        std::fs::copy(&exe, &target)?;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+        if !linkable(&exe) || std::fs::hard_link(&exe, &target).is_err() {
+            std::fs::copy(&exe, &target)?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+        }
     }
 
     // 1. PATH 里的同名代理（只在你明确要求时）
@@ -688,6 +684,14 @@ fn setup_with(a: &SetupArgs, root: Option<PathBuf>) -> Result<bool> {
     Ok(complete)
 }
 
+/// 能不能用硬链接代替复制：文件得是自己的、别人改不了。否则（比如 root 设置时 rfs-mounter 是普通用户的文件），
+/// 那个用户改了它就等于改了 root PATH 里的程序，所以复制一份归自己所有的。
+fn linkable(exe: &Path) -> bool {
+    std::fs::metadata(exe)
+        .map(|m| m.uid() == unsafe { libc::geteuid() } && m.permissions().mode() & 0o022 == 0)
+        .unwrap_or(false)
+}
+
 fn remove(args: &[OsString]) -> Result<()> {
     let mut dir = default_dir()?;
     let mut it = args.iter();
@@ -719,7 +723,7 @@ fn remove(args: &[OsString]) -> Result<()> {
     let touched = update_rc_files(None)?;
     common::set_opt_out(true);
     println!(
-        "已删除 {n} 个代理、钩子和 shell 集成脚本（rfs-mounter 也不会再自动设置，手动 rfs-run setup 可恢复）；清理了：{}（命令历史 ~/.rfs/history 保留）",
+        "已删除 {n} 个代理、钩子和 shell 集成脚本（rfs-mounter 也不会再自动设置，手动 rfs-mounter run setup 可恢复）；清理了：{}（命令历史 ~/.rfs/history 保留）",
         if touched.is_empty() { "（没有需要清理的配置）".to_string() } else { touched.join(", ") }
     );
     Ok(())
@@ -830,7 +834,7 @@ fn doctor() -> i32 {
     if cfg!(target_os = "macos") {
         println!("  macOS：默认不用钩子，靠 rfs-mounter 按你电脑上的命令清单自动生成的代理（在 PATH 里 rfs-run 所在的目录）。");
     } else if root.is_none() || !preload.contains("librfs_hook") {
-        println!("  → 钩子没有在当前进程的环境里生效。rfs-mounter 在带 --exec 的本地端连上时会自动设置（也可以手动 rfs-run setup）；");
+        println!("  → 钩子没有在当前进程的环境里生效。rfs-mounter 在带 --exec 的本地端连上时会自动设置（也可以手动 rfs-mounter run setup）；");
         println!("    设置之后请新开终端（或 `. ~/.profile`），并在新终端里重新启动 Claude Code / VS Code 服务端。");
     }
     match common::history_file() {
@@ -852,7 +856,7 @@ fn doctor() -> i32 {
         println!("  command -v {name}：{st}");
     }
     if common::opted_out() {
-        println!("  自动设置：已停用（你运行过 rfs-run remove；手动 rfs-run setup 可恢复）");
+        println!("  自动设置：已停用（你运行过 rfs-run remove；手动 rfs-mounter run setup 可恢复）");
     }
     println!("  能否在本地执行，还取决于你的电脑：rfs-provider 要带 --exec（或 --exec-allow，并设置 --pin）。");
     0

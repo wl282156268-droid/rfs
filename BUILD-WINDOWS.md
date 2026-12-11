@@ -55,11 +55,14 @@ Ctrl-C、关闭窗口、注销、关机都会先锁住访问、清空缓存，�
 
 ## 命令转发（rfs-run.exe）在 Windows 上的检查清单
 
+发布包里只有 `rfs-provider.exe`、`rfs-mounter.exe`（和 `winfsp-x64.dll`）：命令代理 `rfs-run.exe` 合并进了 `rfs-mounter.exe`，
+`setup` 会把 `rfs-mounter.exe` 复制进代理目录并命名为 `rfs-run.exe`，它按文件名切换身份。
+
 没有自动化测试覆盖命名管道和 PATH 设置，请在装了 WinFsp 的 Windows 上手工过一遍（本地端可以是同一台机器，也可以是另一台 Mac / Linux / Windows）：
 
 1. `rfs-mounter.exe 0.0.0.0:7000 X:`，日志里应有 `server certificate fingerprint` 和 `exec pipe: \\.\pipe\rfs-exec-<用户名>`。
 2. 本地端：`rfs-provider 服务器:7000 <项目目录> --name alice --pin <指纹> --exec-allow *`（PowerShell 里写 `'*'`）。
-3. 管理员 PowerShell：`rfs-run.exe setup`，输出应写“已把它加到系统 PATH 的最前面”。新开一个终端，`rfs-run.exe doctor` 应显示：连接 rfs-mounter 成功；`where cargo（第一个）` 是代理，生效。
+3. 管理员 PowerShell：`rfs-mounter.exe run setup`，输出应写“已把它加到系统 PATH 的最前面”；`%USERPROFILE%\.rfs\bin\rfs-run.exe` 应当和 `rfs-mounter.exe` 一样大。新开一个终端，`rfs-run.exe doctor` 应显示：连接 rfs-mounter 成功；`where cargo（第一个）` 是代理，生效。
 4. `cd X:\` 后执行 `rfs-run.exe cmd /c "echo %RFS_EXEC%"`，应输出 `1`（只有本地端启动的命令才有这个变量）。
 5. `cd X:\` 后执行 `rfs-run.exe cmd /c exit 7`，再 `echo %ERRORLEVEL%` 应为 7；`rfs-run.exe cmd /c "echo err 1>&2" 2>NUL` 应当什么都不显示（stderr 是单独回来的）。
 6. 本地端是 Mac/Linux 时：`cd X:\sub` 后 `rfs-run.exe pwd`（需把 pwd 加进 `--exec-allow`），输出应是 `X:\sub` 而不是本地路径。
@@ -75,3 +78,6 @@ Ctrl-C、关闭窗口、注销、关机都会先锁住访问、清空缓存，�
 15. **命令历史**：用 `--exec` 连接后，在 `X:\` 里运行几个命令。`rfs-run.exe history` 应列出它们（`L` = 在本地执行）；`rfs-run.exe again` 重新运行最后一条；
     新开的 PowerShell 里按 ↑ 应当能找回这些命令（`rfs-run.exe setup` 把集成脚本写进了 `文档\WindowsPowerShell\profile.ps1` 和 `文档\PowerShell\profile.ps1`）。cmd.exe 没有这个能力。
 16. `rfs-run.exe remove` 之后，上面两个 profile.ps1 里的 `# >>> rfs-run >>>` 段应当被去掉，原有内容不受影响。
+17. **一个程序**：代理目录里的 `rfs-run.exe` 和代理（`cargo.exe` 等）旁边没有 `winfsp-x64.dll` 也能正常运行（WinFsp 是延迟加载的，代理用不到它）；
+    `rfs-mounter.exe run doctor` 和 `rfs-run.exe doctor` 输出一样；`rfs-mounter.exe`（不带 run）仍然是服务器。
+18. **从旧版本升级**：以前装过单独的 `rfs-run.exe` 的机器，换成新的 `rfs-mounter.exe` 后用 `--exec` 连一次，代理目录里的 `rfs-run.exe` 应当被换成新的（和 `rfs-mounter.exe` 一样大），旧代理随后也换掉。

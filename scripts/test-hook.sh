@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# test-hook.sh —— 测试 LD_PRELOAD 钩子（rfs-run/hook/rfs_hook.c）和 shell 配置片段。
+# test-hook.sh —— 测试 LD_PRELOAD 钩子（rfs-mounter/hook/rfs_hook.c）和 shell 配置片段。
 # 只需要 cc 和 bash，不需要 Rust、FUSE 或任何网络；用一个假的 rfs-run 记录“被拦截了什么”。
 #   bash scripts/test-hook.sh
 # ============================================================================
@@ -12,7 +12,7 @@ PASS=0; FAIL=0
 ok(){ echo "  PASS: $1"; PASS=$((PASS+1)); }
 bad(){ echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 
-cc -O2 -Wall -Wextra -fPIC -shared -o "$T/librfs_hook.so" "$REPO/rfs-run/hook/rfs_hook.c" -ldl || { echo "钩子编译失败"; exit 1; }
+cc -O2 -Wall -Wextra -fPIC -shared -o "$T/librfs_hook.so" "$REPO/rfs-mounter/hook/rfs_hook.c" -ldl || { echo "钩子编译失败"; exit 1; }
 ok "钩子能编译，没有警告"
 
 cat > "$T/fake-rfs-run" <<'EOS'
@@ -75,6 +75,8 @@ cd "$T/mnt/alice"
 [ "$(RFS_HOOK_SKIP=echo LD_PRELOAD=$PL "$T/t" execv)" = "hello" ] && ok "RFS_HOOK_SKIP 跳过指定命令" || bad "RFS_HOOK_SKIP 无效"
 [ "$(env -u RFS_HOOK_ROOT LD_PRELOAD=$PL "$T/t" execv)" = "hello" ] && ok "没有 RFS_HOOK_ROOT 时什么都不拦截" || bad "没有 RFS_HOOK_ROOT 也拦截了"
 [ "$(env -u RFS_RUN_BIN LD_PRELOAD=$PL "$T/t" execv)" = "hello" ] && ok "没有 RFS_RUN_BIN 时什么都不拦截" || bad "没有 RFS_RUN_BIN 也拦截了"
+cp "$T/t" "$T/rfs-mounter-t"
+[ "$(LD_PRELOAD=$PL "$T/rfs-mounter-t" execv)" = "hello" ] && ok "rfs-mounter 自己（rfs-mounter run …）启动的程序不拦截" || bad "rfs-mounter 启动的程序被拦截了"
 
 echo "===== 真实的 bash / python：shell 和包装器留在服务器，它们启动的命令被拦截 ====="
 cd "$T/mnt/alice/sub"
@@ -94,13 +96,13 @@ cd /tmp
 out=$(LD_PRELOAD=$PL bash -c 'echo $((1+2)); ls "$0" >/dev/null && echo ls-ok' "$T")
 [ "$out" = $'3\nls-ok' ] && ok "挂载目录之外一切照常" || bad "挂载目录之外行为异常：$out"
 
-echo "===== shell 集成脚本（rfs-run/shell/*）====="
+echo "===== shell 集成脚本（rfs-mounter/shell/*）====="
 HOME_FAKE="$T/home"; mkdir -p "$HOME_FAKE/.rfs"
-cp "$REPO/rfs-run/shell/init.bash" "$REPO/rfs-run/shell/init.zsh" "$HOME_FAKE/.rfs/"
-bash -n "$REPO/rfs-run/shell/init.bash" && ok "init.bash 语法通过" || bad "init.bash 语法错误"
-if command -v zsh >/dev/null; then zsh -n "$REPO/rfs-run/shell/init.zsh" && ok "init.zsh 语法通过" || bad "init.zsh 语法错误"; else echo "  SKIP: 这台机器没有 zsh，init.zsh 没有测试"; fi
+cp "$REPO/rfs-mounter/shell/init.bash" "$REPO/rfs-mounter/shell/init.zsh" "$HOME_FAKE/.rfs/"
+bash -n "$REPO/rfs-mounter/shell/init.bash" && ok "init.bash 语法通过" || bad "init.bash 语法错误"
+if command -v zsh >/dev/null; then zsh -n "$REPO/rfs-mounter/shell/init.zsh" && ok "init.zsh 语法通过" || bad "init.zsh 语法错误"; else echo "  SKIP: 这台机器没有 zsh，init.zsh 没有测试"; fi
 
-# 写进 ~/.profile 等配置的那一段（与 rfs-run/src/unix.rs 的 rc_block 保持一致）：会被 sh / dash 读到，不能含 bash 专用语法
+# 写进 ~/.profile 等配置的那一段（与 rfs-mounter/src/run/unix.rs 的 rc_block 保持一致）：会被 sh / dash 读到，不能含 bash 专用语法
 cat > "$T/rcblock.sh" <<EOS
 export RFS_RUN_BIN="$T/fake-rfs-run"
 export RFS_HOOK_ROOT="$T/mnt"

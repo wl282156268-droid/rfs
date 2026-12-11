@@ -268,6 +268,7 @@ pub struct SetupArgs {
     #[cfg_attr(windows, allow(dead_code))]
     pub mount_root: Option<PathBuf>,
     /// Linux / macOS：是否启用“钩子”（Linux 的 LD_PRELOAD、macOS 的 DYLD_INSERT_LIBRARIES），拦截该目录里启动的任何程序。
+    #[cfg_attr(windows, allow(dead_code))]
     pub hook: bool,
     /// `--auto`：rfs-mounter 在第一个开启了命令执行的本地端连上来时自动调用。内容和上次一样就什么都不做；
     /// 你运行过 `rfs-run remove` 的话也不做（手动 `rfs-run setup` 会恢复自动设置）。
@@ -399,7 +400,7 @@ pub fn set_opt_out(opt_out: bool) {
         let _ = std::fs::create_dir_all(&d);
         let _ = std::fs::write(
             d.join(OPT_OUT),
-            "你运行过 rfs-run remove，所以 rfs-mounter 不再自动设置。手动运行 rfs-run setup 会删掉这个文件并恢复。\n",
+            "你运行过 rfs-run remove，所以 rfs-mounter 不再自动设置。手动运行 rfs-mounter run setup 会删掉这个文件并恢复。\n",
         );
     } else {
         let _ = std::fs::remove_file(d.join(OPT_OUT));

@@ -19,25 +19,28 @@ rfs-provider  ── iroh：打洞直连，不通走中继 ──▶  rfs-mounte
 
 ## 状态
 
-**协议是 v7，与旧版本不兼容：三个程序要一起升级。** 旧版本连上来会收到“请把两端升级到同一版本”的提示。
+**协议是 v7，与旧版本不兼容：两端要一起升级。** 旧版本连上来会收到“请把两端升级到同一版本”的提示。
 
 在 Linux（x86_64）上编译并真实运行过：`cargo test` 全部单元测试，`scripts/test-hook.sh`、`scripts/verify-*.sh`（iroh 和直连两种方式各跑一遍），
-以及用编译出来的三个程序做的端到端测试（两种连接方式、本机自建中继、只走中继、断线重连、四个安全修复、`rfs-run` 在本地执行命令）。
+以及用编译出来的程序做的端到端测试（两种连接方式、本机自建中继、只走中继、断线重连、四个安全修复、`rfs-run` 在本地执行命令）。
 结果和没能跑的部分见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。
 
 **没有验证过的部分：** macOS 和 Windows 上的一切（rfs-mounter 的 macOS / Windows 版本、C 钩子的 macOS 分支、Windows 的命名管道和 PowerShell 集成）；musl。
 Windows 请按 `BUILD-WINDOWS.md` 末尾的清单，macOS 请按 `BUILD-MACOS.md` 的清单。
 
-## 三个平台，三个程序
+## 三个平台，两个程序
 
-每个平台的发布包里都有同样的三个程序：`rfs-provider`（运行在**你的电脑**上）、`rfs-mounter`（运行在**服务器**上）、`rfs-run`（服务器上的命令入口，让命令在你的电脑上执行）。
+每个平台的发布包里都有同样的两个程序：`rfs-provider`（运行在**你的电脑**上）、`rfs-mounter`（运行在**服务器**上）。
+**服务器上只需要 `rfs-mounter` 这一个程序**：让命令在你的电脑上执行的命令入口 `rfs-run` 已经合并进去了（以前是单独的程序），
+`rfs-mounter` 按被调用时的名字切换身份——叫 `rfs-mounter` 时是服务器，叫 `rfs-run` 时是命令入口，叫 `cargo`、`npm` 这些名字（代理）时就是那条命令。
+自动设置会把它以 `rfs-run` 的名字放进代理目录，所以之后照样敲 `rfs-run doctor`、`rfs-run history`；还没设置时用 `rfs-mounter run doctor`（参数完全一样）。
 三个平台的功能尽量一致；操作系统本身限制了的地方，下表如实列出：
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | `rfs-provider`（你的电脑） | ✓ | ✓ | ✓ |
 | `rfs-mounter`（服务器） | FUSE（`fuse3`） | macFUSE 或 FUSE-T（**未验证**） | WinFsp |
-| `rfs-run` | ✓ | ✓ | ✓ |
+| 命令入口 `rfs-run`（合并在 `rfs-mounter` 里） | ✓ | ✓ | ✓ |
 | 多个用户同时用 | ✓ | ✓ | 只有一个盘符，单用户 |
 | 在本地执行任何命令（按名字敲的） | LD_PRELOAD 钩子，**不用任何代理** | 自动生成的代理 + `command_not_found`；钩子可选 | 自动生成的代理 |
 | 在本地执行挂载目录里的程序（`./gradlew`、`target/debug/app`） | ✓ 钩子 | 开启钩子时（Homebrew 的 shell）；系统 shell 受 SIP 限制 | 拦截不到，需要显式写 `rfs-run.exe .\app.exe` |
@@ -54,11 +57,11 @@ Windows 请按 `BUILD-WINDOWS.md` 末尾的清单，macOS 请按 `BUILD-MACOS.md
 
 ```
 cargo build --release
-cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run
+cargo test -p rfs-proto -p rfs-provider -p rfs-mounter
 ```
 
 服务器上的依赖：Linux 需要 fuse3（提供 fusermount3），例如 `sudo apt install fuse3`；macOS 需要 macFUSE 或 FUSE-T；Windows 需要 WinFsp。
-`scripts/build.sh` 在各系统上打出包含三个程序的发布包（见“打包与流水线”）。
+`scripts/build.sh` 在各系统上打出包含两个程序的发布包（见“打包与流水线”）。
 
 ## 运行
 
@@ -199,7 +202,7 @@ Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上�
 
 **能不用代理的地方，就不用代理。** 代理（在 PATH 里放一个同名的假命令）只能覆盖“按名字敲的命令”，而且每个命令都要有一份。所以每个平台用的是**该系统允许的最直接的办法**：
 
-- **Linux：LD_PRELOAD 钩子，零代理。**（`rfs-run/hook/rfs_hook.c`，`rfs-run setup` 用服务器上的 cc 编译）：钩住 `execve`、`execvp`、`posix_spawn` 这一族。
+- **Linux：LD_PRELOAD 钩子，零代理。**（`rfs-mounter/hook/rfs_hook.c`，`rfs-run setup` 用服务器上的 cc 编译）：钩住 `execve`、`execvp`、`posix_spawn` 这一族。
   只要一个进程的**当前目录在挂载目录里**，它启动的任何程序——不论是按名字、绝对路径还是 `./x` 相对路径——都先交给 `rfs-run` 判断。覆盖 shell、Node、Python、Rust 等一切会启动子进程的程序。
   再加上 **command_not_found 处理**（bash 的 `command_not_found_handle`、zsh 的 `command_not_found_handler`）：服务器上根本没装、只有你的电脑上才有的命令（`zig`、`bazel`、公司内部工具）找不到时，转给 `rfs-run`。
 - **macOS：** 系统自带的 shell 受 SIP 保护，会丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认用 `command_not_found` 加**自动生成**的代理（见“macOS 服务端”）；用 Homebrew 的 shell 时可以打开钩子。
@@ -223,7 +226,7 @@ Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上�
 
 ### 设置
 
-服务器：只要启动 `rfs-mounter`（`rfs-run` 要和它放在同一个目录，发布的包里本来就是这样）。
+服务器：只要启动 `rfs-mounter`（只有这一个程序，命令入口 `rfs-run` 就在它里面）。
 Linux 上需要有 C 编译器来编译钩子：Alpine `apk add gcc musl-dev`，Debian/Ubuntu `apt install gcc`；macOS 是 `xcode-select --install`。
 
 ```
@@ -238,14 +241,17 @@ rfs-provider rfs1q3x… --exec
 
 （直连方式也一样：`rfs-provider rfs://…#指纹.口令 --exec`，指纹在连接地址里已经有了。）
 
-**连上之后服务器这边自动完成设置**：第一个带 `--exec` 的本地端连上来时，`rfs-mounter` 运行一次 `rfs-run setup --auto`——
-Linux 编译并启用钩子，三个平台都会建好代理目录、写好 PATH 和 shell 集成脚本；macOS / Windows 随后按你电脑上的命令清单生成代理。
+**连上之后服务器这边自动完成设置**：第一个带 `--exec` 的本地端连上来时，`rfs-mounter` 运行一次 `rfs-mounter run setup --auto`——
+把自己以 `rfs-run` 的名字放进代理目录（Linux / macOS 同一个文件系统上用硬链接，不占空间；否则复制一份，Windows 是复制一份），Linux 编译并启用钩子，三个平台都会建好代理目录、写好 PATH 和 shell 集成脚本；macOS / Windows 随后按你电脑上的命令清单生成代理。
 过程写在 rfs-mounter 的日志里。内容没变时（同一个版本、同样的目录）什么都不做，所以每次重启都可以放心地自动运行。
 - 设置写进的是**运行 rfs-mounter 的那个用户**的配置（`~/.profile`、`~/.bashrc`、`~/.zshrc`；Windows 是 PATH 和 PowerShell profile）。
-  你在服务器上用另一个用户工作的话，用那个用户手动运行一次 `rfs-run setup`。
-- 不想让它改配置：`RFS_AUTO_SETUP=0`，之后手动运行 `rfs-run setup`。运行过 `rfs-run remove` 也会停止自动设置（手动 `rfs-run setup` 恢复）。
+  你在服务器上用另一个用户工作的话，用那个用户手动运行一次 `rfs-mounter run setup`。
+- 从旧版本升级：以前单独的 `rfs-run` 不用再放在 rfs-mounter 旁边（放着也不会再用）。新的 rfs-mounter 第一次自动设置时会把代理目录里旧的 `rfs-run` 换成自己，
+  已有的代理和 shell 配置保持原样。
+- 改名：`rfs-mounter` 可以改成 `rfs-mounter-x86_64` 这样以 `rfs-mounter` 开头的名字；改成别的名字，它会以为自己是那条命令的代理。
+- 不想让它改配置：`RFS_AUTO_SETUP=0`，之后手动运行 `rfs-mounter run setup`。运行过 `rfs-run remove` 也会停止自动设置（手动 `rfs-mounter run setup` 恢复）。
 - Windows：自动设置时 rfs-mounter.exe 是什么身份就写哪个 PATH。代理要排在 `C:\Program Files` 里的命令前面，必须写**系统 PATH**，
-  所以请用管理员身份启动 rfs-mounter.exe，或者用管理员身份手动运行一次 `rfs-run.exe setup`。
+  所以请用管理员身份启动 rfs-mounter.exe，或者用管理员身份手动运行一次 `rfs-mounter.exe run setup`。
 
 `--exec` 就是 `--exec-allow '*'`，意思是“任何命令”。想收紧就用明确的清单（`--exec-allow cargo,npm,dotnet`：只允许按名字启动清单里的命令，`./x` 这类带路径的不行），
 或者 `--exec` 加拒绝清单（`--exec-deny rm,git`）。选项只需要给一次，之后在这个目录里直接运行 `rfs-provider` 就会沿用。
@@ -300,9 +306,10 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 你的电脑上的命令一样（粘贴连接地址，加 `--exec`）。Windows 没有 LD_PRELOAD 这样的机制，所以做法不同：
 
 - **按你电脑上的命令清单自动生成代理**：`rfs-mounter.exe` 收到你电脑的命令清单（并随着你装新工具持续更新）后，给每个命令在代理目录里生成一个 `rfs-run.exe` 的同名硬链接
+  （`rfs-run.exe` 是自动设置复制进代理目录的 `rfs-mounter.exe`，按文件名切换身份；它不调用 WinFsp，旁边不需要 `winfsp-x64.dll`）
   （`zig.exe`、`bazel.exe` ……，几乎不占空间）。Windows 自带的命令（System32 里已有的）不生成，免得盖掉系统命令；shell 和上面的“只在服务器上运行”清单同样不生成。
-  代理目录（默认 `%USERPROFILE%\.rfs\bin`，`RFS_SHIM_DIR` 可改）由自动设置（或手动 `rfs-run.exe setup`）建好并加进 PATH。
-  你电脑上卸载了的命令，代理也会被删掉；`rfs-run.exe` 升级后，旧代理会换成新版本（正在运行的那几个下次再换）。
+  代理目录（默认 `%USERPROFILE%\.rfs\bin`，`RFS_SHIM_DIR` 可改）由自动设置（或手动 `rfs-mounter.exe run setup`）建好并加进 PATH。
+  你电脑上卸载了的命令，代理也会被删掉；`rfs-mounter.exe` 升级后，自动设置会把代理目录里的 `rfs-run.exe` 和旧代理换成新版本（正在运行的那几个下次再换）。
 - **PATH**：Windows 的 PATH 是“系统在前、用户在后”。代理要排在 `C:\Program Files\dotnet`、`nodejs` 这些系统级安装之前，就必须写进**系统 PATH**，所以 `setup` 需要管理员身份；
   不是管理员时它会退而写用户 PATH，并明确提醒你（那种情况下系统级安装的命令仍会排在前面，代理不生效）。新开的终端、重新连接的 VS Code 才会看到新的 PATH。
 - **路径替换**：服务器路径是 `X:\...`。参数里的 `X:\src\a.rs`、`x:/src/a.rs`（不区分大小写）会换成本地路径；输出里的本地路径会换成 `X:\...`（反斜杠），所以报错点得开。
@@ -395,7 +402,7 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 
 ## 打包与流水线
 
-`scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台。**每个平台的包里都有三个程序**：`rfs-provider`、`rfs-mounter`、`rfs-run`（Windows 是 `.exe`）：
+`scripts/build.sh` 是唯一的打包脚本：在哪个系统上运行，就编译该系统能产出的平台。**每个平台的包里都有两个程序**：`rfs-provider`、`rfs-mounter`（Windows 是 `.exe`；命令入口 `rfs-run` 已经合并在 `rfs-mounter` 里）：
 
 | 包 | 在哪里编 | 条件 |
 | --- | --- | --- |
@@ -403,11 +410,11 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 | `macos-arm64` / `macos-x86_64` | macOS | 编 `rfs-mounter` 需要 macFUSE 或 FUSE-T 的开发文件 + pkg-config；缺少时直接报错并告诉你怎么装（`RFS_ALLOW_MISSING_MOUNTER=1` 可以先跳过，但这个包就不完整了） |
 | `windows-x86_64` | Windows（Git Bash） | MSVC 生成工具 + LLVM；运行 `rfs-mounter.exe` 的机器要装 WinFsp |
 
-你的电脑上用的是 `rfs-provider`，服务器上用的是 `rfs-mounter` 和 `rfs-run`，所以“你的电脑”和“服务器”可以是任意组合（比如 Mac 上的 provider 连 Linux 服务器）。
+你的电脑上用的是 `rfs-provider`，服务器上用的是 `rfs-mounter`，所以“你的电脑”和“服务器”可以是任意组合（比如 Mac 上的 provider 连 Linux 服务器）。
 
 `azure-pipelines.yml` 是对应的 Azure Pipelines 流水线：
 
-1. **检查**（Linux）：`cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run`，并编译 rfs-mounter / rfs-provider / rfs-run。
+1. **检查**（Linux）：`cargo test -p rfs-proto -p rfs-provider -p rfs-mounter`，并编译 rfs-mounter / rfs-provider。
    同一步里还会运行 `bash scripts/test-hook.sh`（只需要 cc 和 bash，测 LD_PRELOAD 钩子和 shell 集成）。
 2. **打包**：Linux、macOS、Windows 各开一个 agent，都执行 `bash scripts/build.sh`，产物作为流水线 artifact。macOS 的打包步骤设置了 `RFS_INSTALL_DEPS=1`：`build.sh` 找不到 FUSE 时会用 brew 安装 pkgconf、macFUSE / FUSE-T，并自动生成 pkg-config 要找的 `osxfuse.pc`；仍然失败时产物里的 `rfs-mounter-build.log` 有完整输出和诊断。
    Windows 默认要求 rfs-mounter.exe 必须编过（`RFS_REQUIRE_WINDOWS_MOUNTER=1`），完整编译输出 `rfs-mounter-build.log` 始终随产物上传。

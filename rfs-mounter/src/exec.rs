@@ -6,7 +6,7 @@
 //! 所以没有开启这个功能时，服务器上的体验和以前完全一样。`RFS_EXEC_STRICT=1` 时，挂载目录里本该在本地执行的命令
 //! 在本地端不可用时报错，不退回服务器（见 [`strict`]）。
 //!
-//! 第一个开启了命令执行的本地端连上来时，自动运行一次 `rfs-run setup --auto`（[`ensure_setup`]），不用再手动设置。
+//! 第一个开启了命令执行的本地端连上来时，自动运行一次 `rfs-mounter run setup --auto`（[`ensure_setup`]），不用再手动设置。
 //!
 //! 本机通道：
 //!   - Linux：unix socket，默认权限 0600（只有运行 rfs-mounter 的用户能用）。
@@ -72,17 +72,16 @@ pub fn strict() -> bool {
 /// 自动设置只做一次（同一个 rfs-mounter 进程里）；完成后才能生成代理（代理目录和 rfs-run 都是 setup 建的）。
 static SETUP: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
-/// 和 rfs-mounter 放在一起的 rfs-run（三个程序在同一个包、同一个目录里）。
-fn sibling_rfs_run() -> Option<PathBuf> {
+/// rfs-mounter 自己：命令代理（原来的 rfs-run）已经合并进来，`rfs-mounter run setup` 就是原来的 `rfs-run setup`。
+fn self_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let p = exe.parent()?.join(if cfg!(windows) { "rfs-run.exe" } else { "rfs-run" });
-    p.is_file().then_some(p)
+    exe.is_file().then_some(exe)
 }
 
-/// 第一个开启了命令执行的本地端连上来时调用：自动运行一次 `rfs-run setup --auto`
-/// （Linux 编译并启用钩子；三个平台都会建好代理目录、写好 PATH / shell 集成脚本）。
-/// setup 可以重复运行，`--auto` 在内容没变时什么都不做。`RFS_AUTO_SETUP=0` 关掉，改为手动运行 `rfs-run setup`。
+/// 第一个开启了命令执行的本地端连上来时调用：自动运行一次 `rfs-mounter run setup --auto`
+/// （把自己复制一份到代理目录、命名为 rfs-run；Linux 编译并启用钩子；三个平台都会写好 PATH / shell 集成脚本）。
+/// setup 可以重复运行，`--auto` 在内容没变时什么都不做。`RFS_AUTO_SETUP=0` 关掉，改为手动运行 `rfs-mounter run setup`。
 /// `mount_root`：Linux / macOS 的挂载根目录（钩子要拦截的目录）；Windows 为 None。
 pub async fn ensure_setup(mount_root: Option<PathBuf>) {
     SETUP
@@ -98,22 +97,21 @@ pub async fn ensure_setup(mount_root: Option<PathBuf>) {
 
 async fn run_auto_setup(mount_root: Option<PathBuf>) {
     if std::env::var("RFS_AUTO_SETUP").map(|v| matches!(v.trim(), "0" | "false" | "no" | "off")).unwrap_or(false) {
-        info!("RFS_AUTO_SETUP=0：不自动设置；需要时请手动运行 rfs-run setup");
+        info!("RFS_AUTO_SETUP=0：不自动设置；需要时请手动运行 rfs-mounter run setup");
         return;
     }
-    let Some(bin) = sibling_rfs_run() else {
-        warn!(
-            "没有在 rfs-mounter 旁边找到 rfs-run，没法自动设置“在本地执行命令”；请把 rfs-run 和 rfs-mounter 放在同一个目录，或手动运行 rfs-run setup"
-        );
+    let Some(bin) = self_exe() else {
+        warn!("找不到 rfs-mounter 自己的路径，没法自动设置“在本地执行命令”；请手动运行 rfs-mounter run setup");
         return;
     };
     let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("run");
     cmd.arg("setup").arg("--auto");
     if let Some(r) = &mount_root {
         cmd.arg("--mount-root").arg(r);
     }
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-    info!("自动设置“在本地执行命令”：{} setup --auto", bin.display());
+    info!("自动设置“在本地执行命令”：{} run setup --auto", bin.display());
     // 编译钩子可能要几秒；给足时间，但不能让它永远挂着
     match tokio::time::timeout(Duration::from_secs(180), cmd.output()).await {
         Ok(Ok(out)) => {
@@ -123,11 +121,11 @@ async fn run_auto_setup(mount_root: Option<PathBuf>) {
                 }
             }
             if !out.status.success() {
-                warn!("自动设置没有完成（rfs-run setup 退出码 {:?}），见上面的输出；可以手动运行 rfs-run setup 重试", out.status.code());
+                warn!("自动设置没有完成（rfs-run setup 退出码 {:?}），见上面的输出；可以手动运行 rfs-mounter run setup 重试", out.status.code());
             }
         }
         Ok(Err(e)) => warn!("无法运行 {}：{e}", bin.display()),
-        Err(_) => warn!("rfs-run setup 超过 180 秒没有结束，已放弃；可以手动运行 rfs-run setup 重试"),
+        Err(_) => warn!("rfs-run setup 超过 180 秒没有结束，已放弃；可以手动运行 rfs-mounter run setup 重试"),
     }
 }
 
@@ -249,7 +247,7 @@ pub fn sync_shims(allow: Vec<String>, deny: Vec<String>, cmds: Vec<String>) {
         let me = dir.join(if cfg!(windows) { "rfs-run.exe" } else { "rfs-run" });
         if !me.is_file() {
             warn!(
-                "没有找到 {}：本地命令的代理没有生成。自动设置失败了（见上面的日志），或者设置了 RFS_AUTO_SETUP=0；请运行 rfs-run setup",
+                "没有找到 {}：本地命令的代理没有生成。自动设置失败了（见上面的日志），或者设置了 RFS_AUTO_SETUP=0；请运行 rfs-mounter run setup",
                 me.display()
             );
             return;

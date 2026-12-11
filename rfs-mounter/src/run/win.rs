@@ -9,7 +9,7 @@
 //!     `C:\Program Files\nodejs`、dotnet 这类系统级安装之前，所以 setup 优先写系统 PATH（需要管理员），
 //!     不是管理员时退而写用户 PATH，并提醒你。
 
-use crate::common::{self, Remote, SetupArgs};
+use super::common::{self, Remote, SetupArgs};
 use anyhow::{anyhow, Result};
 use rfs_proto::{ExecIn, ExecSignal};
 use std::ffi::OsString;
@@ -19,7 +19,7 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 
 /// PowerShell 集成脚本：把命令历史放进 PSReadLine 的历史，按 ↑ 找回并重新运行。
-const PS_PROFILE: &str = include_str!("../shell/profile.ps1");
+const PS_PROFILE: &str = include_str!("../../shell/profile.ps1");
 
 /// 加了 `rfs-run setup --proxies` 才会预先建立的常用命令代理。其余命令的代理由 rfs-mounter 按你电脑上的命令清单自动生成。
 const DEFAULT_CMDS: &[&str] = &[
@@ -37,6 +37,8 @@ const DEFAULT_CMDS: &[&str] = &[
 
 const USAGE: &str = "\
 rfs-run —— 把服务器上的命令交给你的电脑执行（Windows 服务器）
+（rfs-run 是 rfs-mounter.exe 以这个名字被调用时的身份，不是单独的程序；还没 setup、PATH 里没有 rfs-run 时，
+  用 rfs-mounter.exe run 加同样的参数，例如 rfs-mounter.exe run doctor）
 
 用法：
   rfs-run setup [--dir 目录] [--proxies] [--add a,b] [--only a,b] [--no-path]
@@ -46,7 +48,7 @@ rfs-run —— 把服务器上的命令交给你的电脑执行（Windows 服务
         同时把命令历史接进 PowerShell：按 ↑ 就能找回并重新运行 rfs-run 记下的命令。用管理员身份运行时写进系统 PATH（才能排在 C:\\Program Files 里的
         dotnet、node 之前）；否则写进用户 PATH，系统级安装的命令可能仍然排在它前面。
         --add 追加命令（例如 git），--only 只代理你指定的命令，--no-path 不修改 PATH。
-        rfs-mounter.exe 在第一个开启了命令执行（--exec）的本地端连上来时会自动运行 `rfs-run setup --auto`，通常不用手动运行；
+        rfs-mounter.exe 在第一个开启了命令执行（--exec）的本地端连上来时会自动运行 `rfs-mounter run setup --auto`，通常不用手动运行；
         自动运行时 rfs-mounter.exe 是什么身份就写哪个 PATH：想写系统 PATH，就用管理员身份启动 rfs-mounter.exe（或手动以管理员运行一次 setup）。
   rfs-run remove [--dir 目录]     撤销 setup（之后 rfs-mounter.exe 也不再自动设置）
   rfs-run doctor                  检查当前环境：管道、PATH、当前目录
@@ -60,14 +62,10 @@ rfs-run —— 把服务器上的命令交给你的电脑执行（Windows 服务
           RFS_HISTORY=0 不记命令历史；RFS_HISTORY_FILE 指定历史文件；
           RFS_RUN_ENV=A,B 额外把这些环境变量传给本地命令（本地端要用 --exec-env 放行）。";
 
-pub fn main() {
-    let args: Vec<OsString> = std::env::args_os().collect();
-    // 程序按自己的文件名决定身份：cargo.exe 就是 cargo 的代理，rfs-run.exe 才是命令行工具本身
-    let invoked = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
-        .unwrap_or_else(|| "rfs-run".to_string());
-    if invoked != "rfs-run" {
+/// `args[0]` 是调用名，`invoked` 是 exe 的文件名（不含 .exe，小写；见 `run::dispatch`）。
+/// 程序按自己的文件名决定身份：cargo.exe 就是 cargo 的代理，rfs-run.exe 才是命令行工具本身。
+pub fn main(args: Vec<OsString>, invoked: String) -> ! {
+    if invoked != super::RUN_NAME {
         std::process::exit(run_command(&invoked, args[1..].to_vec()));
     }
 
@@ -449,7 +447,7 @@ fn setup(args: &[OsString]) -> Result<()> {
     let stamp = setup_stamp(&a);
     if a.auto {
         if common::opted_out() {
-            println!("你运行过 rfs-run remove，所以不自动设置（手动运行 rfs-run setup 可以恢复）。");
+            println!("你运行过 rfs-run remove，所以不自动设置（手动运行 rfs-mounter run setup 可以恢复）。");
             return Ok(());
         }
         if common::stamp_matches(&stamp) && a.dir.join("rfs-run.exe").is_file() {
@@ -565,7 +563,7 @@ fn remove(args: &[OsString]) -> Result<()> {
     let scope = ps_update_path(&dir, false).unwrap_or_default();
     common::set_opt_out(true);
     println!(
-        "已删除 {n} 个代理；已从 PATH 里去掉：{}（rfs-mounter.exe 也不会再自动设置，手动 rfs-run setup 可恢复）",
+        "已删除 {n} 个代理；已从 PATH 里去掉：{}（rfs-mounter.exe 也不会再自动设置，手动 rfs-mounter run setup 可恢复）",
         if scope.is_empty() { "（没有需要清理的）" } else { scope.as_str() }
     );
     Ok(())
@@ -615,7 +613,7 @@ fn doctor() -> i32 {
         None => println!("  命令历史：已关闭（RFS_HISTORY=0）"),
     }
     if common::opted_out() {
-        println!("  自动设置：已停用（你运行过 rfs-run remove；手动 rfs-run setup 可恢复）");
+        println!("  自动设置：已停用（你运行过 rfs-run remove；手动 rfs-mounter run setup 可恢复）");
     }
     println!("  能否在本地执行，还取决于你的电脑：rfs-provider 要带 --exec（或 --exec-allow，并设置 --pin）。");
     0

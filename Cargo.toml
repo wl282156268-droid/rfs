@@ -1,5 +1,5 @@
 [workspace]
-members = ["rfs-proto", "rfs-net", "rfs-provider", "rfs-mounter", "rfs-run"]
+members = ["rfs-proto", "rfs-net", "rfs-provider", "rfs-mounter"]
 resolver = "2"
 
 [workspace.dependencies]

@@ -1,6 +1,8 @@
 # rfs 命令使用说明
 
-三个程序：**rfs-mounter**（服务器，先启动）、**rfs-provider**（你的电脑）、**rfs-run**（服务器上的命令代理，和 rfs-mounter 放在同一目录）。
+两个程序：**rfs-mounter**（服务器，先启动）、**rfs-provider**（你的电脑）。
+服务器上的命令代理 **rfs-run** 合并在 rfs-mounter 里：rfs-mounter 以 `rfs-run` 的名字被调用时就是它（自动设置会把它以这个名字放进 PATH）；
+还没设置时用 `rfs-mounter run …`，参数和 `rfs-run …` 完全一样。
 原理和安全须知见 [README](../README.md)，这里只讲怎么用。
 
 ## 1. 最快上手
@@ -71,9 +73,10 @@ rfs-provider <主机:端口> <项目目录> --name 名字 [--pin 指纹] [状态
 设置按目录保存在 `~/.rfs/provider/`。状态（已处理的写序号）和冲突文件（`conflicts/`）默认放在 `~/.rfs/`，不能放在项目目录里。
 本地执行的命令会带上环境变量 `RFS_EXEC=1`，脚本可以据此判断自己是不是被服务器调起的。
 
-## 4. rfs-run（服务器上的命令代理）
+## 4. rfs-run（服务器上的命令代理，合并在 rfs-mounter 里）
 
 平时不用直接调用：钩子、代理和 `command_not_found` 会自动把挂载目录里的命令交给它。
+下面的 `rfs-run` 都可以写成 `rfs-mounter run`（PATH 里还没有 rfs-run 时用这个，比如 `rfs-mounter run doctor`）。
 
 ```
 rfs-run setup [选项]        # 设置（通常由 rfs-mounter 自动完成，可重复运行）
@@ -137,7 +140,7 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | `RFS_EXEC_PIPE` | `\\.\pipe\rfs-exec-<用户名>` | Windows：命令转发的命名管道 |
 | `RFS_EXEC_STRICT` | 关 | `1`：挂载目录里本该在本地执行的命令，本地端不可用时报错，不退回服务器 |
 | `RFS_SERVER_ONLY` | — | 追加“只在服务器上运行”的命令 |
-| `RFS_AUTO_SETUP` | 开 | `0`：不自动运行 `rfs-run setup` |
+| `RFS_AUTO_SETUP` | 开 | `0`：不自动运行 `rfs-mounter run setup` |
 | `RFS_HOOK_WATCH` | 开 | Linux：`0` 关闭“没加载钩子的进程”提醒 |
 | `RFS_SHIM_DIR` | `~/.rfs/bin` | macOS / Windows：代理目录 |
 | `RFS_SHIM_FORCE` | — | macOS：给系统目录里的这些命令也生成代理（如 `git,python3`） |
@@ -176,4 +179,4 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | 想确保一定在本地跑 | 服务器上 `RFS_EXEC_STRICT=1 rfs-mounter` |
 | `Transport endpoint is not connected` | 上次异常退出的残留挂载：`fusermount3 -u <挂载点>` |
 | 写入报 `ESTALE` | 你在本地改过这个文件；被拒的内容在 `~/.rfs/conflicts/` |
-| 自动设置没生效 | 看 rfs-mounter 日志里的 `rfs-run setup:` 行；运行过 `rfs-run remove` 的话要手动 `rfs-run setup` |
+| 自动设置没生效 | 看 rfs-mounter 日志里的 `rfs-run setup:` 行；运行过 `rfs-run remove` 的话要手动 `rfs-mounter run setup` |

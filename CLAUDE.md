@@ -27,13 +27,13 @@
 
 ## 在本地执行命令
 
-- **设计原则：不维护命令清单，拦截“启动程序”。** Linux 上用 `LD_PRELOAD` 钩子（`rfs-run/hook/rfs_hook.c`，C，由 `rfs-run setup` 用服务器的 cc 编译，源码用 `include_str!` 内置）；
+- **设计原则：不维护命令清单，拦截“启动程序”。** Linux 上用 `LD_PRELOAD` 钩子（`rfs-mounter/hook/rfs_hook.c`，C，由 `rfs-run setup` 用服务器的 cc 编译，源码用 `include_str!` 内置）；
   钩子只看“进程工作目录是否在挂载里”，命中就改成 `rfs-run __hook <p|x> <file> <argv0> args...`，**判断去哪里执行的逻辑全在 Rust 里**（`rfs-mounter/src/exec.rs::plan`），钩子里不放策略。
   钩子必须保持：不 malloc（可能在 fork 后的子进程里）、拿不准就放行原调用、shell 和包装器（sh/bash/env/sudo…）永远不拦截——否则 Claude Code 的 `bash -c` 会被整个搬到本地而失效。
-  进程本身就是 rfs-run（`/proc/self/exe` 和 `RFS_RUN_BIN` 是同一个文件）时钩子一律放行：只靠 `RFS_HOOK_DISABLE` 不够，Rust 的 exec 会先换掉 environ，钩子读到的新环境里没有它，会无限递归。
+  进程本身就是 rfs-run（`/proc/self/exe` 和 `RFS_RUN_BIN` 是同一个文件，或者 exe 的名字以 `rfs-mounter` 开头，即 `rfs-mounter run …`）时钩子一律放行：只靠 `RFS_HOOK_DISABLE` 不够，Rust 的 exec 会先换掉 environ，钩子读到的新环境里没有它，会无限递归。
   钩子改动后必须跑 `bash scripts/test-hook.sh`（只要 cc 和 bash，流水线里也跑）。
   `verify-exec.sh` 的 `in_alice` 要在**已加载钩子的 shell** 里跑命令（像交互式终端重启后的样子），否则测不到真实情况。
-  **`rfs-run` 自己必须在进程里设 `RFS_HOOK_DISABLE=1`，并在启动真正的命令前 `env_remove` 它**（`unix.rs::restore_hook_env`）：
+  **`rfs-run` 自己必须在进程里设 `RFS_HOOK_DISABLE=1`，并在启动真正的命令前 `env_remove` 它**（`run/unix.rs::restore_hook_env`）：
   动态链接的开发版 rfs-run 会被 LD_PRELOAD 拦截自己的 exec，造成无限递归；musl 静态的发布版不会，所以只在开发版上才暴露。
 - 服务器上没装的命令靠 bash/zsh 的 `command_not_found_handle(r)` → `rfs-run --nf`；PATH 里的同名符号链接是没有 LD_PRELOAD 环境时的补充。
 - 本地端用 `Hello.local_cmds`（本地 PATH 里的命令清单，每 30 秒通过 `InventoryUpdate` 刷新）让服务器知道“本地有没有这个命令”；`--exec-allow '*'` = 任何命令；`--exec-deny` 优先；
@@ -47,9 +47,11 @@
 - Windows 服务端没有 LD_PRELOAD 的等价物：`rfs-mounter.exe` 按 `local_cmds` 在代理目录里动态生成同名 `rfs-run.exe` 硬链接（`exec.rs::sync_shims`），跳过 System32 里已有的名字；挂载盘里按路径启动的程序拦截不到（README 里写明了）。
 - Windows 服务端也支持：`rfs-run.exe` ↔ `rfs-mounter.exe` 用命名管道（`rfs_proto::exec_pipe_name`），代理是 rfs-run.exe 的同名副本（硬链接），程序按自己的文件名决定身份；
   `ExecSpec.server_win` 让本地端按 `X:\...` 的写法做路径替换（不区分大小写、反斜杠）。服务器的 PATH 里系统目录在用户目录之前，所以 setup 优先写系统 PATH。
-- `exec.rs`（mounter）里的转发逻辑是平台无关的泛型（`handle` / `run`），只有“监听”部分分 unix socket / 命名管道；`rfs-run` 同理，会话逻辑在 `common.rs`。
+- `exec.rs`（mounter）里的转发逻辑是平台无关的泛型（`handle` / `run`），只有“监听”部分分 unix socket / 命名管道；`rfs-run`（`rfs-mounter/src/run/`）同理，会话逻辑在 `run/common.rs`。
+- 代理路径（每条被拦截的命令都要走）必须轻：`main.rs::main` 先调用 `run::dispatch()`，以 rfs-run 或代理的名字被调用时在那里跑完退出，
+  不初始化日志、多线程运行时、iroh、FUSE / WinFsp。不要把这些初始化挪到 `dispatch` 之前，也不要改回 `#[tokio::main]`。
 - 不要在 `rfs-run` 里直接丢弃 tokio 运行时（会等阻塞的 stdin 读取线程）；用 `shutdown_background()`。
-- **自动设置**：第一个 `exec_allow` 非空的本地端连上时，`rfs-mounter` 调用同目录的 `rfs-run setup --auto`（`exec.rs::ensure_setup`，每个进程一次，三个平台都做），macOS / Windows 要等它完成后再 `sync_shims`。
+- **自动设置**：第一个 `exec_allow` 非空的本地端连上时，`rfs-mounter` 运行自己的 `run setup --auto`（`exec.rs::ensure_setup`，每个进程一次，三个平台都做），macOS / Windows 要等它完成后再 `sync_shims`。
   `--auto` 靠 `~/.rfs/setup.stamp`（版本 + 选项 + 内置源码的摘要）判断“没变就跳过”；`rfs-run remove` 写 `~/.rfs/no-auto-setup` 表示用户撤销过，`--auto` 必须尊重它，手动 `setup` 才清掉。`RFS_AUTO_SETUP=0` 关闭。
 - **代理的增删**只针对清单 `<代理目录>/.rfs-auto-shims` 里记着的名字（`exec.rs::sync_dir`）；用户 `setup --add` 建的、目录里别的文件永远不动。Windows 上 rfs-run.exe 升级后旧的硬链接要换新（按大小 + 修改时间判断）。
 - **严格模式** `RFS_EXEC_STRICT=1`（mounter 的环境变量，`exec.rs::unavailable`）：只把“本地端没连上 / 没开启执行”从 Fallback 改成报错；shell、包装器、`--exec-deny`、白名单之外、本地没有的命令仍然退回服务器。默认关闭，不能改成默认打开（会破坏“没开功能时和以前一样”）。
@@ -57,7 +59,11 @@
 
 ## 平台一致性（不要破坏）
 
-- **每个平台的包里必须有三个程序**：rfs-provider、rfs-mounter、rfs-run。新增功能时三个平台都要考虑；做不到的地方（Windows 没法拦截按路径启动的程序、macOS 的 SIP）要在 README 的平台表里写明，不能悄悄缺失。
+- **服务器上只有一个程序 rfs-mounter**：命令代理 rfs-run 合并在里面（`rfs-mounter/src/run/`），按调用名字分流（`run::dispatch`）：
+  名字以 `rfs-mounter` 开头 = 服务器（`rfs-mounter run …` = `rfs-run …`），`rfs-run` = 命令行工具，其他名字 = 那条命令的代理。
+  `setup` 把 rfs-mounter 以 `rfs-run` 的名字放进代理目录（Unix：自己的、别人改不了的文件用硬链接，否则复制；Windows 复制），钩子和代理都指向这一份。
+  不要再拆出单独的 rfs-run 程序，也不要往包里放 rfs-run。
+- **每个平台的包里必须有两个程序**：rfs-provider、rfs-mounter（含命令代理）。新增功能时三个平台都要考虑；做不到的地方（Windows 没法拦截按路径启动的程序、macOS 的 SIP）要在 README 的平台表里写明，不能悄悄缺失。
 - **能不用代理就不用代理**：Linux 靠 LD_PRELOAD 钩子，零代理。macOS / Windows 的代理是 rfs-mounter 按 `Hello.local_cmds` **自动生成**的（`exec.rs::sync_shims`），不是人维护的清单；新增“固定命令清单”的做法要三思。
 - **连接要尽量简单**：服务器启动后打印一行 `rfs-provider <连接码>`（`rfs-mounter/src/cli.rs::banner`），provider 粘贴即可，并且按目录记住（`rfs-provider/src/profile.rs`，不存一次性口令）。
   默认是 iroh 连接码 `rfs1…`（`rfs_proto::encode_code` / `decode_code`：base32 + 校验和，含服务器公钥、中继、直连地址、口令、名字）；`-q` 是原来的直连 `rfs://[名字@]主机[:端口]#指纹[.口令]`（`parse_rfs_url` / `format_rfs_url`）。
@@ -73,7 +79,7 @@
 - **修改类操作带基准版本**：写入、截断（`SetLen`）、改时间都带 `base_mtime_ns`，本地改过就返回 Conflict（服务器上是 ESTALE），不能覆盖用户的本地修改。
 - **重命名检查符号链接**（provider `check_links_after_move`）：挪动后会指到导出目录外的相对链接（含目录里的），这次重命名拒绝。
 - **命令历史**：`rfs-run` 在 `common::record` 里记（`L` = 本地执行，`S` = 在挂载里但留在服务器上，和 rfs 无关的不记）；格式和读写在 `rfs-proto`（`HistoryEntry`、`history_*`、`shell_quote` / `shell_split`）。
-  shell 集成脚本是 `rfs-run/shell/` 下的真实文件（`include_str!` 内置），`scripts/test-hook.sh` 直接加载它们来测——不要在 Rust 里再复制一份。
+  shell 集成脚本是 `rfs-mounter/shell/` 下的真实文件（`include_str!` 内置），`scripts/test-hook.sh` 直接加载它们来测——不要在 Rust 里再复制一份。
   `init.bash` / `init.zsh` 只能由 bash / zsh 加载，会被 sh / dash 读到的配置（rc_block）里不能出现 bash 专用语法。
 
 ## 运行注意

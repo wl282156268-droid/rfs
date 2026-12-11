@@ -1,6 +1,6 @@
 # macOS 上的构建与检查清单
 
-macOS 的发布包里有 `rfs-provider`、`rfs-mounter`、`rfs-run` 三个程序，和 Linux、Windows 一样。
+macOS 的发布包里有 `rfs-provider`、`rfs-mounter` 两个程序，和 Linux、Windows 一样（命令代理 `rfs-run` 合并在 `rfs-mounter` 里，按调用名字切换身份）。
 其中 **`rfs-mounter`（服务端）这条路径没有在真实的 macOS 上编译或运行过**，下面的清单就是为了让你第一次跑起来时逐项确认。
 
 ## 准备
@@ -28,7 +28,7 @@ macOS 的发布包里有 `rfs-provider`、`rfs-mounter`、`rfs-run` 三个程序
    在干净的机器 / CI 上加 `RFS_INSTALL_DEPS=1`，找不到 FUSE 时脚本会用 brew 安装 pkgconf 和 FUSE-T / macFUSE
    （装的是编译需要的库文件；挂载还要按上面第 2 步批准系统扩展）。
    编译失败时，完整输出和 FUSE 诊断信息在 `dist/macos-<arch>/rfs-mounter-build.log`；
-   只想先要 `rfs-provider` 和 `rfs-run` 时设置 `RFS_ALLOW_MISSING_MOUNTER=1`（这个包就缺少 `rfs-mounter`）。
+   只想先要 `rfs-provider` 时设置 `RFS_ALLOW_MISSING_MOUNTER=1`（这个包就缺少 `rfs-mounter`，也就没有命令代理）。
 
 ## 检查清单
 
@@ -39,10 +39,12 @@ macOS 的发布包里有 `rfs-provider`、`rfs-mounter`、`rfs-run` 三个程序
 3. Finder 里该卷显示为 `rfs-<名字>`；项目目录里**没有** `._*` 文件（`noappledouble` 生效）。
 4. 按 Ctrl-C 退出 `rfs-provider` 后，`ls ~/rfs/<名字>` 应当失败；再次连上后恢复。
 5. `rfs-mounter` 被强杀后，残留的挂载用 `umount -f ~/rfs/<名字>` 清理。
-6. `rfs-run setup`：应当安装 `~/.rfs/init.zsh`，把 `~/.rfs/bin` 加进 `~/.zprofile` 或 `~/.zshrc`（`rfs-run` 只改已经存在的 `~/.profile`、`~/.bashrc`、`~/.zshrc`，一个都没有时才新建 `~/.profile`；zsh 用户请确认 `~/.zshrc` 存在）。
+6. `rfs-mounter run setup`（之后 PATH 里就有 `rfs-run`）：`~/.rfs/bin/rfs-run` 应当是 `rfs-mounter` 的硬链接或副本（`cmp` 一致，`codesign -v` 通过）；应当安装 `~/.rfs/init.zsh`，把 `~/.rfs/bin` 加进 `~/.zprofile` 或 `~/.zshrc`（`rfs-run` 只改已经存在的 `~/.profile`、`~/.bashrc`、`~/.zshrc`，一个都没有时才新建 `~/.profile`；zsh 用户请确认 `~/.zshrc` 存在）。
 7. 本地端用 `--exec` 连接后，等不超过 30 秒，`~/.rfs/bin` 里应当出现指向 `rfs-run` 的符号链接（日志里有“为本地的 N 个命令生成了代理”）；位于 `/usr/bin` 等系统目录里的命令默认不生成。
 8. 新开终端，在 `~/rfs/<名字>` 里敲一个只装在“你的电脑”上的命令，应当在本地执行；`rfs-run history` 里应当有记录，按 ↑ 能找回。
 9. （可选）`rfs-run setup --hook` 编译钩子；在 Homebrew 的 bash 里，`./脚本` 应当被拦截。系统自带的 `/bin/zsh` 里**不会**被拦截，这是 SIP 的限制，不是 bug。
+10. **一个程序的启动开销**：代理现在就是 `rfs-mounter`，它在 macOS 上动态链接 FUSE 的库（libfuse-t / macFUSE），每次启动代理都要加载它。
+    在挂载目录之外运行 `time ~/.rfs/bin/rfs-run -- true` 几次，应当在几毫秒内；如果明显变慢，请记下数字反馈。
 
 ## 排查
 

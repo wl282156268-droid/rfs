@@ -20,6 +20,10 @@
 #   8. 指纹不对：本地端连不上（防冒充）
 #   9. 本地端主动离开后：命令报清楚的错，不会悄悄退回服务器
 #  11. 命令历史：rfs-run history / again、rfs-provider history / rerun
+#  12. 服务器上只有一个程序：rfs-run 合并进了 rfs-mounter（按调用名字分流）
+#      - `rfs-mounter run <命令>` 不用 setup 就能用；setup 把 rfs-mounter 以 rfs-run 的名字放进代理目录；
+#      - rfs-mounter 自动设置时运行的是自己（`rfs-mounter run setup --auto`），不再需要旁边有 rfs-run；
+#      - 以 rfs-mounter 的名字调用时还是服务器（pair 照常），`--auto` 内容没变时什么都不做
 #  10. 任何命令（--exec-allow '*'）：rfs-run setup 编译并启用 LD_PRELOAD 钩子后，
 #      - 挂载目录里的项目脚本（./hello.sh）、只装在“你的电脑”上的命令（onlylocal）、本地新装的命令（35 秒内自动发现）都在本地执行；
 #      - 只装在服务器上的命令、shell 和包装器（bash、env）、--exec-deny 里的命令留在服务器上
@@ -30,8 +34,8 @@ export DEBIAN_FRONTEND=noninteractive
 export RFS_TEST_MODE=quic
 . "$(dirname "$0")/lib-rfs.sh"; need_fuse
 command -v gcc >/dev/null || { echo "需要 gcc（rfs-run setup 要编译钩子）"; exit 2; }
-cargo build --release -p rfs-mounter -p rfs-provider -p rfs-run 2>&1 | grep -E "^error|Finished"
-cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run 2>&1 | grep "test result"
+cargo build --release -p rfs-mounter -p rfs-provider 2>&1 | grep -E "^error|Finished"
+cargo test -p rfs-proto -p rfs-provider -p rfs-mounter 2>&1 | grep "test result"
 
 strip(){ sed 's/\x1b\[[0-9;]*m//g'; }
 PASS=0; FAIL=0
@@ -68,6 +72,7 @@ timeout 6 $PROVIDER $ADDR /tmp/ea /tmp/sa --name alice --pin "$WRONG" --exec-all
 sleep 1
 [ ! -e $ROOT/alice/a.txt ] && ok "指纹不一致时没有挂载成功" || bad "指纹不对居然连上了"
 
+# 这个脚本里的 $RUN 是指向 rfs-mounter 的符号链接（名字叫 rfs-run，见 lib-rfs.sh）；包里已经没有单独的 rfs-run
 # 第一次：用 rfs-mounter pair 打印的连接地址（带指纹和一次性口令）配对
 $PROVIDER "$(pair_code)" /tmp/ea /tmp/sa --name alice --exec-allow $ALLOW > /tmp/p.log 2>&1 & PA=$!
 sleep 4
@@ -155,6 +160,21 @@ in_alice './hello.sh' >/dev/null
 PH=$($PROVIDER history 2>&1)
 echo "$PH" | grep -q "hello.sh" && ok "rfs-provider history 列出了服务器让你的电脑执行过的命令" || bad "provider 的历史里没有 hello.sh：$PH"
 [ "$($PROVIDER rerun 2>/dev/null | tail -1)" != "" ] && ok "rfs-provider rerun 能在本地重新运行" || bad "rfs-provider rerun 没有输出"
+
+echo "===== 12. 服务器上只有一个程序（rfs-run 合并进 rfs-mounter）====="
+[ ! -e "$(dirname "$MOUNTER")/rfs-run" ] || [ -L "$(dirname "$MOUNTER")/rfs-run" ] && ok "编译产物里没有单独的 rfs-run 程序（只有测试用的符号链接）" || bad "还编出了单独的 rfs-run"
+[ "$(cd $ROOT/alice && $MOUNTER run sh -c 'echo ${RFS_EXEC:-none}')" = "1" ] && ok "rfs-mounter run <命令>：不用 setup 也能在本地执行" || bad "rfs-mounter run 没有走本地"
+[ "$(cd /tmp && $MOUNTER run sh -c 'echo ${RFS_EXEC:-none}')" = "none" ] && ok "rfs-mounter run 在挂载目录之外：在服务器上运行" || bad "rfs-mounter run 在挂载目录之外走了本地"
+$MOUNTER run --help | grep -q "rfs-run setup" && ok "rfs-mounter run --help 显示命令代理的用法" || bad "rfs-mounter run --help 不对"
+$MOUNTER --help 2>&1 | grep -q "rfs-mounter pair" && ok "以 rfs-mounter 的名字调用还是服务器（--help 是服务器的用法）" || bad "rfs-mounter --help 不对"
+cmp -s /tmp/rfsbin2/rfs-run "$MOUNTER" && ok "setup 把 rfs-mounter 以 rfs-run 的名字放进了代理目录" || bad "代理目录里的 rfs-run 不是 rfs-mounter"
+grep -q "run setup --auto" /tmp/m.log && ok "自动设置运行的是 rfs-mounter 自己（run setup --auto），不需要旁边有 rfs-run" || bad "日志里没有自动设置（见 /tmp/m.log）"
+grep -q "没有在 rfs-mounter 旁边找到 rfs-run" /tmp/m.log && bad "还在找旁边的 rfs-run" || ok "日志里没有“找不到 rfs-run”的警告"
+O=$(HOME=/tmp/fakehome3 $MOUNTER run setup --auto --dir /tmp/rfsbin3 --no-hook --no-rc 2>&1; HOME=/tmp/fakehome3 $MOUNTER run setup --auto --dir /tmp/rfsbin3 --no-hook --no-rc 2>&1)
+echo "$O" | grep -q "内容没有变化" && ok "setup --auto 第二次运行：内容没变就什么都不做" || bad "setup --auto 重复运行的行为不对：$O"
+ln -sfn rfs-run /tmp/rfsbin3/zz-proxy-test
+[ "$(cd /tmp && PATH=/tmp/rfsbin3:$PATH zz-proxy-test 2>&1)" = "zz-proxy-test: command not found" ] && ok "以别的名字调用就是那条命令的代理（找不到真命令时照常报 command not found，不会调用自己）" || bad "代理名字分流不对：$(cd /tmp && PATH=/tmp/rfsbin3:$PATH zz-proxy-test 2>&1)"
+rm -rf /tmp/rfsbin3 /tmp/fakehome3
 
 HOME=/tmp/fakehome $RUN remove --dir /tmp/rfsbin2 >/dev/null 2>&1
 grep -q "RFS_HOOK_ROOT" /tmp/fakehome/.profile && bad "remove 没有清理 shell 配置" || ok "rfs-run remove 清理了 shell 配置和钩子"

@@ -19,6 +19,7 @@ mod fscore;
 mod fusefs;
 mod hub;
 mod net;
+mod run;
 #[cfg(windows)]
 mod winfs;
 mod winutil;
@@ -753,16 +754,14 @@ fn linux_mount(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-#[tokio::main]
-async fn main() -> Result<()> {
+async fn serve_main() -> Result<()> {
     Err(anyhow!(
         "rfs-mounter 只支持 Linux（FUSE）、macOS（macFUSE / FUSE-T）和 Windows（WinFsp）。请在服务器上构建它；本地端 rfs-provider 可以在任何平台运行。"
     ))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::main]
-async fn main() -> Result<()> {
+async fn serve_main() -> Result<()> {
     use std::path::PathBuf;
 
     init_logging();
@@ -859,8 +858,7 @@ fn add_winfsp_to_path() {
 }
 
 #[cfg(windows)]
-#[tokio::main]
-async fn main() -> Result<()> {
+async fn serve_main() -> Result<()> {
     use net::Net;
 
     init_logging();
@@ -900,4 +898,11 @@ async fn main() -> Result<()> {
     tokio::task::block_in_place(|| mounted.unmount());
     info!("unmounted, cache wiped");
     res
+}
+
+/// 入口：先按调用名字分流（见 `run`）。以 rfs-run 或代理的名字被调用时，在这里就跑完退出——
+/// 每条被拦截的命令都要经过这条路径，所以不初始化日志、多线程运行时、iroh 或 FUSE。
+fn main() -> Result<()> {
+    run::dispatch();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve_main())
 }

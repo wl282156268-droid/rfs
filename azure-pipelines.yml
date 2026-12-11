@@ -5,9 +5,10 @@
 #   - 推送形如 v0.3.0 的 tag：额外执行“发布”阶段，生成各平台压缩包和 SHA256SUMS
 #
 # 打包全部委托给 scripts/build.sh：它在哪个系统上运行，就编译该系统能产出的平台。
-#   ubuntu  → dist/linux-x86_64-musl/   rfs-mounter、rfs-provider、rfs-run（Docker + Alpine，静态链接）
+#   ubuntu  → dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Docker + Alpine，静态链接）
 #   macOS   → dist/macos-x86_64/        rfs-provider（Microsoft 托管池的 macOS 镜像是 Intel）
-#   windows → dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe、rfs-run.exe（Windows 服务端，WinFsp）
+#   windows → dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
+#   命令代理（原来单独的 rfs-run）已经合并进 rfs-mounter：服务器上只需要 rfs-mounter 一个程序
 #   macOS Apple 芯片（macos-arm64）：只在付费的 “GitHub-hosted Agents” 池里提供，
 #                                    需要先在组织里开通该池；开通后把下面的参数 buildMacArm 改成 true
 #
@@ -16,7 +17,7 @@
 #     所以 scripts/build.sh 会在需要时自动生成一个指向 FUSE-T 的 osxfuse.pc，不用在流水线里手工处理。
 #   - 流水线给打包步骤设置了 RFS_INSTALL_DEPS=1：build.sh 找不到 FUSE 时会用 brew 安装 pkgconf、macFUSE / FUSE-T。
 #     安装的是编译用的库文件；构建机上不需要（也无法）真正挂载。
-#   - 默认要求 rfs-mounter 必须编译成功（每个平台的包里都要有三个程序）。想先只出 rfs-provider / rfs-run 时，
+#   - 默认要求 rfs-mounter 必须编译成功（每个平台的包里都要有 rfs-provider 和 rfs-mounter）。想先只出 rfs-provider 时，
 #     手动运行流水线时勾选参数 allowMissingMacMounter。失败时完整输出在产物里的 rfs-mounter-build.log。
 #
 # Windows 服务端（rfs-mounter.exe）的构建条件：
@@ -82,14 +83,14 @@ stages:
             displayName: 更新 Rust 工具链
           # 单元测试：协议里的名字校验、本地端的路径逃逸/符号链接逃逸/幂等/冲突/序号落盘、命令行解析，
           # 以及服务端里与平台无关的部分（含 Windows 后端用的路径/通配符/时间转换 winutil）
-          - bash: cargo test -p rfs-proto -p rfs-provider -p rfs-mounter -p rfs-run
+          - bash: cargo test -p rfs-proto -p rfs-provider -p rfs-mounter
             displayName: 单元测试
           # LD_PRELOAD 钩子是 C 写的，只需要 cc 和 bash：验证各种 exec / posix_spawn 都被拦截，以及 shell 配置片段
           - bash: bash scripts/test-hook.sh
             displayName: 测试 LD_PRELOAD 钩子
           # rfs-mounter 的 fuser 关闭了默认特性，不需要 libfuse 开发包，直接编译即可
-          - bash: cargo build --release -p rfs-mounter -p rfs-provider -p rfs-run
-            displayName: 编译 rfs-mounter / rfs-provider / rfs-run
+          - bash: cargo build --release -p rfs-mounter -p rfs-provider
+            displayName: 编译 rfs-mounter / rfs-provider
 
   # --------------------------------------------------------------------------
   # 打包：每个系统各开一个 agent，都执行 `bash scripts/build.sh`

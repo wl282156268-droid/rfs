@@ -7,7 +7,12 @@
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 MOUNTER=${MOUNTER:-$REPO/target/release/rfs-mounter}
 PROVIDER=${PROVIDER:-$REPO/target/release/rfs-provider}
-RUN=${RUN:-$REPO/target/release/rfs-run}
+# rfs-run 已经合并进 rfs-mounter：以 rfs-run 这个名字调用它就是命令代理。测试用一个指向它的符号链接，
+# 和 setup 装进代理目录的那份一样按名字分流。
+if [ -z "${RUN:-}" ]; then
+  RUN=$(dirname "$MOUNTER")/rfs-run
+  ln -sfn "$(basename "$MOUNTER")" "$RUN" 2>/dev/null || true
+fi
 RFS_TEST_MODE=${RFS_TEST_MODE:-iroh}
 case "$RFS_TEST_MODE" in
   iroh) MFLAGS="--relay none" ;;

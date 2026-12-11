@@ -9,13 +9,14 @@
  * 这样“挂载目录里运行的任何命令”——包括只装在你电脑上的工具、./gradlew 这样的项目脚本、
  * 刚在本地编出来的 target/debug/app——都不需要提前建立代理。
  *
- * 它由 `rfs-run setup` 用服务器上的 cc 编译（源码就内置在 rfs-run 里）。
+ * 它由 `rfs-run setup`（rfs-mounter 自动运行）用服务器上的 cc 编译（源码就内置在 rfs-mounter 里；rfs-run 是
+ * rfs-mounter 以这个名字被调用时的身份）。
  *   Linux：通过 LD_PRELOAD 加载，直接覆盖这些函数（`cc -shared -fPIC`）。
  *   macOS：通过 DYLD_INSERT_LIBRARIES 加载，用 dyld 的 __interpose 机制替换（`cc -dynamiclib`）。注意：SIP 保护的程序
  *          （/bin/zsh、/usr/bin 下的程序）会丢掉 DYLD_INSERT_LIBRARIES，所以 macOS 上默认不启用，主要靠 rfs-mounter 自动生成的代理。
  * 环境变量：
  *   RFS_HOOK_ROOT     rfs 挂载根目录；没有设置就什么都不拦截
- *   RFS_RUN_BIN       rfs-run 的路径
+ *   RFS_RUN_BIN       rfs-run 的路径（代理目录里那份以 rfs-run 命名的 rfs-mounter）
  *   RFS_HOOK_SKIP     追加：这些命令名永远不拦截（逗号分隔）
  *   RFS_HOOK_DISABLE  设置了就整个关闭
  *
@@ -89,7 +90,13 @@ __attribute__((constructor)) static void rfs_hook_init(void) {
     {
         const char *bin = getenv("RFS_RUN_BIN");
         char me[PATH_MAX], target[PATH_MAX];
-        if (bin && *bin && realpath(bin, target) && self_exe(me) && strcmp(me, target) == 0) self_is_runner = 1;
+        if (self_exe(me)) {
+            if (bin && *bin && realpath(bin, target) && strcmp(me, target) == 0) self_is_runner = 1;
+            /* rfs-run 已经合并进 rfs-mounter：`rfs-mounter run <命令>` 和 rfs-mounter 本身也一样不拦截 */
+            const char *base = strrchr(me, '/');
+            base = base ? base + 1 : me;
+            if (strncmp(base, "rfs-mounter", 11) == 0) self_is_runner = 1;
+        }
     }
 #ifdef __APPLE__
     /* dyld 的 interpose 不作用于本动态库自己，所以这里直接引用就是系统原来的函数 */

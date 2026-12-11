@@ -3,16 +3,18 @@
 # build.sh —— 唯一的构建脚本。在哪个系统上运行，就编译该系统能产出的所有平台。
 #
 # 产物（每个平台一个目录，互不覆盖）：
-#   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider、rfs-run（Alpine / 服务器用，静态链接；rfs-run 是服务器上的命令代理）
-#   dist/macos-<arch>/        rfs-provider、rfs-mounter、rfs-run（arch = arm64 或 x86_64；rfs-mounter 用 macFUSE 或 FUSE-T）
-#   dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe、rfs-run.exe（Windows 服务端，WinFsp；rfs-run.exe 是服务器上的命令代理）
+#   dist/linux-x86_64-musl/   rfs-mounter、rfs-provider（Alpine / 服务器用，静态链接）
+#   dist/macos-<arch>/        rfs-provider、rfs-mounter（arch = arm64 或 x86_64；rfs-mounter 用 macFUSE 或 FUSE-T）
+#   dist/windows-x86_64/      rfs-provider.exe、rfs-mounter.exe（Windows 服务端，WinFsp）
+#   服务器上只需要 rfs-mounter：命令代理（原来单独的 rfs-run）已经合并进去，按调用名字切换身份，
+#   rfs-mounter 会自动把自己以 rfs-run 的名字放进代理目录。
 #
 # 各平台的编译条件：
 #   linux-x86_64-musl  需要 Docker（任何宿主都走同一个容器，保证产物一致）
 #   macos-<arch>       需要在 macOS 上运行。编译 rfs-mounter 需要 macFUSE（https://macfuse.github.io）或 FUSE-T
 #                      （brew install --cask fuse-t）的开发文件，以及 pkg-config（brew install pkgconf）。
-#                      每个平台都必须有 rfs-provider、rfs-mounter、rfs-run 三个程序，所以 rfs-mounter 编译失败默认直接报错；
-#                      只想先要 rfs-provider 和 rfs-run 时，设置 RFS_ALLOW_MISSING_MOUNTER=1。完整编译输出写进 rfs-mounter-build.log。
+#                      每个平台都必须有 rfs-provider、rfs-mounter 两个程序，所以 rfs-mounter 编译失败默认直接报错；
+#                      只想先要 rfs-provider 时，设置 RFS_ALLOW_MISSING_MOUNTER=1。完整编译输出写进 rfs-mounter-build.log。
 #                      fuser 0.14 在 macOS 上先探测 `fuse`，再探测 `osxfuse >= 2.6.0`。FUSE-T 只有 fuse-t.pc，
 #                      本脚本会同时生成指向 libfuse-t 的 fuse.pc / osxfuse.pc，避免误链接机器上残留的 macFUSE。
 #                      RFS_MACOS_FUSE=fuse-t|macfuse 可显式指定后端；默认 auto 优先 FUSE-T。
@@ -91,12 +93,13 @@ build_linux_musl() {
       done
 
       cd /work
-      CARGO_TARGET_DIR=/tgt cargo build --release -p rfs-mounter -p rfs-provider -p rfs-run
-      cp /tgt/release/rfs-mounter /tgt/release/rfs-provider /tgt/release/rfs-run /out/
+      CARGO_TARGET_DIR=/tgt cargo build --release -p rfs-mounter -p rfs-provider
+      rm -f /out/rfs-run
+      cp /tgt/release/rfs-mounter /tgt/release/rfs-provider /out/
     '
   docker rm -f rfs-musl >/dev/null 2>&1 || true
 
-  (cd "$out" && sha rfs-mounter rfs-provider rfs-run)
+  (cd "$out" && sha rfs-mounter rfs-provider)
   BUILT=$((BUILT + 1))
 }
 
@@ -472,10 +475,11 @@ build_macos() {
   local out="$DIST/$arch_dir"
   log "编译 ${arch_dir}（本机原生）"
   mkdir -p "$out"
-  # rfs-provider 和 rfs-run 没有任何系统依赖：必须成功
-  cargo build --release -p rfs-provider -p rfs-run
-  cp "$ROOT/target/release/rfs-provider" "$ROOT/target/release/rfs-run" "$out/"
-  local files="rfs-provider rfs-run"
+  # rfs-provider 没有任何系统依赖：必须成功（命令代理 rfs-run 已经合并进 rfs-mounter，旧包里的单独文件删掉）
+  cargo build --release -p rfs-provider
+  rm -f "$out/rfs-run"
+  cp "$ROOT/target/release/rfs-provider" "$out/"
+  local files="rfs-provider"
   # rfs-mounter 链接 macFUSE / FUSE-T 的 libfuse：这是 macOS 上唯一可能因为缺少系统组件而失败的一步
   local mlog="$out/rfs-mounter-build.log"
   log "检查 macOS FUSE 后端（${MACOS_FUSE_BACKEND}）"
@@ -555,7 +559,7 @@ build_macos() {
     echo "的开发文件，以及 pkg-config（brew install pkgconf），并让 pkg-config 找得到它们的 fuse.pc（必要时设置 PKG_CONFIG_PATH）。" >&2
     echo "完整输出：$mlog" >&2
     if [ -n "${RFS_ALLOW_MISSING_MOUNTER:-}" ]; then
-      echo "已设置 RFS_ALLOW_MISSING_MOUNTER：继续，但这个包里【没有】rfs-mounter，不满足“每个平台三个程序”。" >&2
+      echo "已设置 RFS_ALLOW_MISSING_MOUNTER：继续，但这个包里【没有】rfs-mounter，不满足“每个平台都有 rfs-provider 和 rfs-mounter”。" >&2
     else
       exit 1
     fi
@@ -630,10 +634,8 @@ build_windows() {
   cargo build --release -p rfs-provider
   cp "$ROOT/target/release/rfs-provider.exe" "$out/"
 
-  # 命令代理（装在 Windows 服务器上，和 rfs-mounter.exe 配合）：必须成功
-  log "编译 windows-x86_64 rfs-run（命令代理）"
-  cargo build --release -p rfs-run
-  cp "$ROOT/target/release/rfs-run.exe" "$out/"
+  # 命令代理（原来的 rfs-run.exe）已经合并进 rfs-mounter.exe：旧包里留下的单独文件删掉
+  rm -f "$out/rfs-run.exe"
 
   # 服务端：完整编译输出同时写进 rfs-mounter-build.log（会随产物一起上传，失败了也在）
   log "编译 windows-x86_64 rfs-mounter（WinFsp 服务端）"
@@ -656,7 +658,7 @@ build_windows() {
   # 随包附带 Windows 使用说明
   [[ -f "$ROOT/BUILD-WINDOWS.md" ]] && cp "$ROOT/BUILD-WINDOWS.md" "$out/README-WINDOWS.md"
 
-  local files="rfs-provider.exe rfs-run.exe"
+  local files="rfs-provider.exe"
   [[ -f "$out/rfs-mounter.exe" ]] && files="$files rfs-mounter.exe"
   [[ -f "$out/winfsp-x64.dll" ]] && files="$files winfsp-x64.dll"
   (cd "$out" && sha $files)
