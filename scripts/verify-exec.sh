@@ -163,8 +163,10 @@ echo "$PH" | grep -q "hello.sh" && ok "rfs-provider history 列出了服务器�
 
 echo "===== 12. 服务器上只有一个程序（rfs-run 合并进 rfs-mounter）====="
 [ ! -e "$(dirname "$MOUNTER")/rfs-run" ] || [ -L "$(dirname "$MOUNTER")/rfs-run" ] && ok "编译产物里没有单独的 rfs-run 程序（只有测试用的符号链接）" || bad "还编出了单独的 rfs-run"
-[ "$(cd $ROOT/alice && $MOUNTER run sh -c 'echo ${RFS_EXEC:-none}')" = "1" ] && ok "rfs-mounter run <命令>：不用 setup 也能在本地执行" || bad "rfs-mounter run 没有走本地"
-[ "$(cd /tmp && $MOUNTER run sh -c 'echo ${RFS_EXEC:-none}')" = "none" ] && ok "rfs-mounter run 在挂载目录之外：在服务器上运行" || bad "rfs-mounter run 在挂载目录之外走了本地"
+# 用项目里的脚本测（sh -c 这类 shell 本身按设计留在服务器上）
+R=$(cd $ROOT/alice && HOME=/tmp/fakehome timeout 30 $MOUNTER run ./hello.sh 2>&1)
+[ "$R" = "script:1" ] && ok "rfs-mounter run <命令>：不用 setup 也能在本地执行" || bad "rfs-mounter run 没有走本地：$R"
+[ "$(cd /tmp/ea && HOME=/tmp/fakehome timeout 30 $MOUNTER run ./hello.sh 2>&1)" = "script:none" ] && ok "rfs-mounter run 在挂载目录之外：在服务器上运行" || bad "rfs-mounter run 在挂载目录之外走了本地"
 $MOUNTER run --help | grep -q "rfs-run setup" && ok "rfs-mounter run --help 显示命令代理的用法" || bad "rfs-mounter run --help 不对"
 $MOUNTER --help 2>&1 | grep -q "rfs-mounter pair" && ok "以 rfs-mounter 的名字调用还是服务器（--help 是服务器的用法）" || bad "rfs-mounter --help 不对"
 cmp -s /tmp/rfsbin2/rfs-run "$MOUNTER" && ok "setup 把 rfs-mounter 以 rfs-run 的名字放进了代理目录" || bad "代理目录里的 rfs-run 不是 rfs-mounter"

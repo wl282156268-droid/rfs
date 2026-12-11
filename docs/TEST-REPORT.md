@@ -72,3 +72,45 @@ for m in iroh quic; do for s in multiuser meta conflicts; do RFS_TEST_MODE=$m ba
 bash scripts/verify-exec.sh
 IROH_RELAY=$(command -v iroh-relay) bash scripts/verify-net.sh   # cargo install iroh-relay；没有就跳过中继那一节
 ```
+
+---
+
+# 2026-12-11：rfs-run 合并进 rfs-mounter（5b3b0df）
+
+服务器上现在只需要 `rfs-mounter` 一个程序。以 `rfs-run` 或被代理的命令名（`ls`、`cargo`……）调用它，就是原来的 rfs-run；
+`rfs-mounter run <参数>` 等于 `rfs-run <参数>`，没 setup 时也能用（例如 `rfs-mounter run doctor`）。
+setup 把它自己以 `rfs-run` 的名字放进代理目录；rfs-mounter 自动设置时运行的是自己（`rfs-mounter run setup --auto`），不再要求旁边有 rfs-run。
+
+测试机：Linux x86_64，root，用 `cargo build --release` 编出来的程序（glibc 动态链接版）。
+
+| 测试 | iroh（默认） | `-q` 直连 |
+|---|---|---|
+| `cargo test`（proto、net、provider、mounter，共 77 项，含 7 项新的调用名分流测试） | 全部通过 | — |
+| `test-hook.sh`（钩子 + shell 集成，新增“改名成 rfs-mounter-* 的程序不被拦截”） | 39/39 | — |
+| `verify-exec.sh`（新增第 12 节：单程序） | — | 49/49 |
+| `verify-multiuser.sh` | 24/24 | 24/24 |
+| `verify-meta.sh` | 26/26 | 26/26 |
+| `verify-conflicts.sh` | 正常结束，内容一致 | 正常结束，内容一致 |
+| `verify-net.sh`（自建 iroh-relay 1.7.0，含直连方式那一节） | 30/30，没有跳过 | （同一个脚本里） |
+
+`verify-exec.sh` 第 12 节测了：`rfs-mounter run ./hello.sh` 在挂载目录里走本地、在外面留在服务器上；`rfs-mounter run --help` 是代理的用法，
+`rfs-mounter --help` 还是服务器的用法；代理目录里的 `rfs-run` 和 rfs-mounter 内容相同；自动设置的日志是 `run setup --auto`，
+没有“找不到 rfs-run”的警告；`setup --auto` 第二次运行什么都不做；以别的名字调用时找不到真命令照常报 `command not found`，不会调用自己。
+
+**老用户升级**：先用旧版 rfs-run 在一个目录里 setup，再运行新版 `rfs-mounter run setup --auto` 指向同一个目录：
+目录里的 `rfs-run` 换成了新程序（和 rfs-mounter 内容相同），`~/.profile` 里的设置块没有重复，`rfs-run doctor` 正常。不需要手动做什么。
+
+**命令代理的启动开销**：在挂载目录外，经代理运行 `true` 2000 次取平均（同一台机器，glibc 动态链接的 release 版）：
+直接运行约 1.8 ms，旧 rfs-run 约 3.2–3.6 ms，新的合并版约 3.7–3.9 ms，也就是每条经代理的命令多 0.3–0.7 ms。
+差别来自程序变大（1.6 MB → 26 MB）后加载时要处理的重定位更多；分流在 main 的第一行，tokio、iroh 都不会初始化
+（strace 看两者的系统调用数一样，约 142–144 个）。只影响代理目录里那几个命令名，人感觉不到。
+
+调试中改了一处测试本身：第 12 节最初用 `rfs-mounter run sh -c …` 测本地执行，但 shell 本身按设计留在服务器上，所以改成用项目里的脚本 `./hello.sh`。程序本身没有因为测试再改。
+
+## 这次没能测的
+
+- **Windows、macOS 实际运行**：测试机只有 Linux。新的分流模块（`rfs-mounter/src/run/`）单独对 `x86_64-pc-windows-gnu` 和 `aarch64-apple-darwin` 做了 `cargo check`，能编译；
+  整个 rfs-mounter 没能交叉编译（winfsp-sys 只支持 MSVC 工具链，macOS 的 FUSE 需要 SDK）。
+- **Windows 代理副本的启动**：rfs-mounter.exe 对 WinFsp 是延迟加载，代理副本不该需要 winfsp-x64.dll，但没有在 Windows 上验证。
+- **macOS 代理的启动开销**：macOS 的 rfs-mounter 动态链接 FUSE-T 或 macFUSE，每条经代理的命令启动时会加载这个库，开销没有量过。
+- **发布用的 musl 静态版**：这次测的是 glibc 动态链接版，没有用 `scripts/build.sh` 打包后再跑一遍。
