@@ -82,7 +82,7 @@ fn self_exe() -> Option<PathBuf> {
 /// 第一个开启了命令执行的本地端连上来时调用：自动运行一次 `rfs-mounter run setup --auto`
 /// （把自己复制一份到代理目录、命名为 rfs-run；Linux 编译并启用钩子；三个平台都会写好 PATH / shell 集成脚本）。
 /// setup 可以重复运行，`--auto` 在内容没变时什么都不做。`RFS_AUTO_SETUP=0` 关掉，改为手动运行 `rfs-mounter run setup`。
-/// `mount_root`：Linux / macOS 的挂载根目录（钩子要拦截的目录）；Windows 为 None。
+/// `mount_root`：挂载根目录（Linux / macOS 的钩子、Windows PowerShell 的命令查找回调要拦截的目录）。
 pub async fn ensure_setup(mount_root: Option<PathBuf>) {
     SETUP
         .get_or_init(|| async move {
@@ -391,7 +391,7 @@ fn sync_dir(dir: &Path, me: &Path, wanted: &[String], old: &[String]) -> (usize,
 pub enum Target {
     /// Linux：多用户，`<挂载根目录>/<名字>`。
     Root(PathBuf),
-    /// Windows：固定单槽，挂载点是盘符（`X:`）或目录。
+    /// Windows：一个卷（盘符 `X:` 或目录），每个名字是卷上的一个目录 `X:\<名字>`。
     Mount(String),
 }
 
@@ -583,15 +583,21 @@ async fn plan(hub: &Hub, target: &Target, req: &ShimRequest, strict: bool) -> Pl
             (slot, rel, dir.to_string_lossy().into_owned(), false, inside)
         }
         Target::Mount(mp) => {
-            let Some(rel) = locate_windows(mp, &req.cwd) else {
+            let Some((name, rel)) = locate_windows(mp, &req.cwd)
+                .and_then(|r| crate::winutil::split_route(&r).map(|(n, inner)| (n.to_string(), inner)))
+            else {
                 return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
             };
-            let Some(slot) = hub.fixed_slot() else {
-                return unavailable(first, "还没有本地端连上来".into(), strict);
+            if check_mount_name(&name).is_err() {
+                return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
+            }
+            let Some(slot) = hub.existing(&name).await else {
+                return unavailable(first, format!("{name} 还没有本地端连上来"), strict);
             };
-            // rfs-run.exe 对带路径的程序发来的是绝对路径（X:\tools\app.exe）
-            let inside = first.contains(['/', '\\']) && locate_windows(mp, first).is_some();
-            (slot, rel, mp.trim_end_matches(['/', '\\']).to_string(), true, inside)
+            let dir = format!("{}\\{name}", mp.trim_end_matches(['/', '\\']));
+            // rfs-run.exe 对带路径的程序发来的是绝对路径（X:\alice\tools\app.exe）
+            let inside = first.contains(['/', '\\']) && locate_windows(&dir, first).is_some();
+            (slot, rel, dir, true, inside)
         }
     };
 

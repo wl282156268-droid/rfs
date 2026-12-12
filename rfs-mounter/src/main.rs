@@ -21,6 +21,8 @@ mod hub;
 mod net;
 mod run;
 #[cfg(windows)]
+mod winacl;
+#[cfg(windows)]
 mod winfs;
 mod winutil;
 
@@ -450,10 +452,28 @@ fn resolve_owner(spec: &str) -> Result<Owner> {
     Ok(Owner { uid: pwd.pw_uid, gid: pwd.pw_gid })
 }
 
+/// Windows：账号名（alice、DOMAIN\alice、alice@corp）或 SID → Owner（SID 记在 winacl 的表里）。
 #[cfg(windows)]
-fn resolve_owner(_spec: &str) -> Result<Owner> {
-    // Windows 的访问控制由 WinFsp 的安全描述符负责，这里用不到
-    Ok(Owner { uid: 0, gid: 0 })
+fn resolve_owner(spec: &str) -> Result<Owner> {
+    winacl::resolve(spec)
+}
+
+/// Windows 的默认主人：`--owner` / `RFS_OWNER`；否则是运行 rfs-mounter.exe 的账号。
+/// 以系统服务账号运行时（普通用户进不去），以及查不到当前账号时，不限制访问（和以前一样）。
+#[cfg(windows)]
+fn default_owner(spec: Option<&str>) -> Result<Owner> {
+    if let Some(s) = spec.map(str::to_string).or_else(|| std::env::var("RFS_OWNER").ok()).filter(|s| !s.trim().is_empty()) {
+        auth::check_owner(s.trim())?;
+        return resolve_owner(s.trim());
+    }
+    match winacl::process_sid() {
+        Ok(sid) if !winutil::is_service_sid(&sid) => Ok(winacl::owner_for_sid(&sid)),
+        Ok(_) => Ok(winacl::ANYONE),
+        Err(e) => {
+            warn!("查不到运行 rfs-mounter.exe 的账号（{e:#}），挂载的文件不限制访问");
+            Ok(winacl::ANYONE)
+        }
+    }
 }
 
 /// 默认的主人：`--owner` / `RFS_OWNER`；否则以 root 运行时是挂载根目录的主人，其他情况是运行 rfs-mounter 的用户。
@@ -492,7 +512,7 @@ fn cache_bytes() -> Result<usize> {
 }
 
 /// 名字数量上限，默认 16。环境变量 RFS_MAX_MOUNTS。
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn max_mounts() -> Result<usize> {
     let n = match std::env::var("RFS_MAX_MOUNTS") {
         Ok(v) => v.trim().parse::<usize>().map_err(|_| anyhow!("RFS_MAX_MOUNTS 必须是正整数"))?,
@@ -506,7 +526,7 @@ fn max_mounts() -> Result<usize> {
 
 /// 名字白名单：环境变量 RFS_ALLOW=alice,bob。不设置则允许任何合法的名字。
 /// 在加上身份认证之前，这是限制“谁能在服务器上创建挂载点”的唯一手段。
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn allow_list() -> Result<Option<std::collections::HashSet<String>>> {
     let Ok(v) = std::env::var("RFS_ALLOW") else {
         return Ok(None);
@@ -888,27 +908,35 @@ fn add_winfsp_to_path() {
 
 #[cfg(windows)]
 async fn serve_main() -> Result<()> {
-    use net::Net;
-
     init_logging();
-    // Windows 上同一时间只服务一个名字（第一个连上来的本地端），其他名字会被拒绝；挂载点默认 R:
+    // 一个 WinFsp 卷（默认 R:，也可以是一个还不存在的目录，如 C:\rfs），每个名字是卷上的一个目录：R:\<名字>
     let margs = match cli::parse_cmd(std::env::args().skip(1).collect(), "R:")? {
         cli::Cmd::Serve(m) => m,
         other => return run_admin(other),
     };
     let mountpoint = margs.root.clone();
+    let owner = default_owner(margs.owner.as_deref())?;
+    info!("default owner: {}", winacl::describe(owner));
 
     // 没装 WinFsp 时给出明确提示后退出
     add_winfsp_to_path();
     let _init = winfsp::winfsp_init_or_die();
 
-    let net = Arc::new(Net::new());
-    let core = Arc::new(Core::new(net.clone(), cache_bytes()?));
+    let root_sd = winacl::sd_from_sddl(winutil::ROOT_SDDL)?;
+    let router = winfs::Router::new(Some(root_sd));
+    let mounted = winfs::mount(router.clone(), tokio::runtime::Handle::current(), &mountpoint)?;
 
-    let mounted = winfs::mount(core.clone(), tokio::runtime::Handle::current(), &mountpoint)?;
-
-    // 固定单槽：挂载已经在上面做好，卸载由这里负责（Hub 不持有挂载句柄）
-    let hub = Arc::new(Hub::fixed(Arc::new(hub::Slot::new("windows", net, core, None))));
+    // 每个名字第一次连上来时登记到卷上（R:\<名字>），并按它的主人生成安全描述符
+    let mp = mountpoint.trim_end_matches(['/', '\\']).to_string();
+    let mounter: hub::Mounter = Arc::new(move |name: &str, core: Arc<Core>, owner: Owner| {
+        let sd = match winacl::owner_sid(owner) {
+            Some(sid) => Some(winacl::sd_from_sddl(&winutil::owner_sddl(&sid))?),
+            None => None,
+        };
+        info!("[{name}] available at {mp}\\{name}, access: {}", winacl::describe(owner));
+        Ok(Box::new(router.add(name, core, sd)) as hub::Guard)
+    });
+    let hub = Arc::new(Hub::multi(mounter, cache_bytes()?, max_mounts()?, allow_list()?));
 
     // 命令转发：失败只警告（文件挂载不受影响，只是没法把命令交给本地电脑）
     let exec_srv = match exec::start(hub.clone(), mountpoint.clone()) {
@@ -919,11 +947,12 @@ async fn serve_main() -> Result<()> {
         }
     };
 
-    let res = serve(hub.clone(), &margs, Owner { uid: 0, gid: 0 }, None).await;
+    let res = serve(hub.clone(), &margs, owner, Some(std::path::PathBuf::from(&mountpoint))).await;
     if let Some(s) = exec_srv {
         s.stop();
     }
-    hub.lock_all().await;
+    let slots = hub.lock_all().await;
+    hub::unmount_all(slots).await;
     tokio::task::block_in_place(|| mounted.unmount());
     info!("unmounted, cache wiped");
     res

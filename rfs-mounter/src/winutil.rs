@@ -1,5 +1,5 @@
 #![cfg_attr(not(windows), allow(dead_code))]
-//! Windows 后端用到的纯函数（路径、通配符、时间转换）。
+//! Windows 后端用到的纯函数（路径、通配符、时间转换、多用户路由、安全描述符的 SDDL 文本）。
 //! 与平台无关，所以在任何系统上都会编译、都能跑测试；只有 Windows 后端会真正调用它们。
 
 /// WinFsp 给的文件名形如 `\dir\file`，转成协议里用的 `/dir/file`；根目录是 `/`。
@@ -72,6 +72,55 @@ pub fn alloc_size(size: u64) -> u64 {
     (size + 4095) & !4095
 }
 
+
+/// 多用户路由：卷上的第一级目录就是名字。`/alice/src/a.rs` → `("alice", "/src/a.rs")`，
+/// `/alice` → `("alice", "/")`；卷根目录 `/` 返回 `None`。参数是 `to_rfs_path` 的结果。
+pub fn split_route(path: &str) -> Option<(&str, String)> {
+    let t = path.trim_start_matches('/');
+    if t.is_empty() {
+        return None;
+    }
+    match t.find('/') {
+        None => Some((t, "/".to_string())),
+        Some(i) => Some((&t[..i], t[i..].to_string())),
+    }
+}
+
+/// 不同名字的文件编号不能撞：高 16 位放名字的序号（从 1 开始），低 48 位放 Core 里的编号。
+/// 卷根目录固定是 1（名字的编号至少是 1<<48，不会和它撞）。
+pub const ROOT_INDEX: u64 = 1;
+pub fn slot_index(slot_id: u64, ino: u64) -> u64 {
+    (slot_id << 48) | (ino & 0xFFFF_FFFF_FFFF)
+}
+
+/// 形如 `S-1-5-21-…` 的 SID 文本（只检查格式，不查是否存在）。
+pub fn is_sid(s: &str) -> bool {
+    let mut it = s.split('-');
+    if it.next() != Some("S") || it.next() != Some("1") {
+        return false;
+    }
+    let rest: Vec<&str> = it.collect();
+    !rest.is_empty()
+        && rest.len() <= 16
+        && rest.iter().all(|p| !p.is_empty() && p.len() <= 10 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 系统服务账号（LocalSystem / LocalService / NetworkService）。以它们运行时，默认主人没有意义（普通用户会被挡在外面），
+/// 所以这种情况下不加访问限制，和以前一样谁都能访问。
+pub fn is_service_sid(s: &str) -> bool {
+    matches!(s, "S-1-5-18" | "S-1-5-19" | "S-1-5-20")
+}
+
+/// 某个名字下所有文件和目录的安全描述符：只有主人、SYSTEM 和（以管理员身份运行的）Administrators 能访问。
+/// 对应 Linux 上挂载目录的 0700 + 归主人所有。
+pub fn owner_sddl(sid: &str) -> String {
+    format!("O:{sid}G:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)")
+}
+
+/// 卷根目录：所有人都能列出有哪些名字、进入自己的目录（进不进得去由各名字自己的安全描述符决定），
+/// 但不能在根目录里新建、删除、改名。
+pub const ROOT_SDDL: &str = "O:BAG:BAD:P(A;;FRFX;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +162,32 @@ mod tests {
         assert_eq!(alloc_size(1), 4096);
         assert_eq!(alloc_size(4096), 4096);
         assert_eq!(alloc_size(4097), 8192);
+    }
+
+    #[test]
+    fn routes() {
+        assert_eq!(split_route("/"), None);
+        assert_eq!(split_route("/alice"), Some(("alice", "/".to_string())));
+        assert_eq!(split_route("/alice/src/a.rs"), Some(("alice", "/src/a.rs".to_string())));
+        assert_eq!(split_route(&to_rfs_path("\\bob\\x\\")), Some(("bob", "/x".to_string())));
+        assert_eq!(slot_index(1, 5), (1 << 48) | 5);
+        assert_ne!(slot_index(1, 1), ROOT_INDEX);
+        assert_ne!(slot_index(1, 7), slot_index(2, 7));
+    }
+
+    #[test]
+    fn sids() {
+        assert!(is_sid("S-1-5-18"));
+        assert!(is_sid("S-1-5-21-3623811015-3361044348-30300820-1013"));
+        assert!(!is_sid("S-1-"));
+        assert!(!is_sid("S-1-5-x"));
+        assert!(!is_sid("alice"));
+        assert!(!is_sid("S-1-5-21)(A;;FA;;;WD"));
+        assert!(is_service_sid("S-1-5-18"));
+        assert!(!is_service_sid("S-1-5-21-1-2-3-1000"));
+        let s = owner_sddl("S-1-5-21-1-2-3-1000");
+        assert!(s.starts_with("O:S-1-5-21-1-2-3-1000G:S-1-5-21-1-2-3-1000D:P"));
+        assert!(s.contains("(A;;FA;;;S-1-5-21-1-2-3-1000)"));
+        assert!(!s.contains(";WD)"));
     }
 }

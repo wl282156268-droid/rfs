@@ -4,9 +4,9 @@
 //! 之后同名的本地端重连会复用同一套状态（挂载点不变，正在读写的程序不会被打断）。
 //! 不同名字之间完全隔离：缓存、序号、锁定状态互不影响，一个人 Ctrl-C 只会锁住自己的目录。
 //!
-//! 平台差异：Linux 可以动态挂载任意多个目录（`<mount-root>/<名字>`）；
-//! Windows 的 WinFsp 挂载端目前只有一个盘符，所以用“固定单槽”：第一个连上的名字占用它，
-//! 其他名字会被拒绝。
+//! 平台：Linux / macOS 为每个名字挂载一个目录（`<mount-root>/<名字>`）；
+//! Windows 只有一个 WinFsp 卷，每个名字是卷上的一个目录（`R:\<名字>`，见 winfs.rs 的 Router）。
+//! 两者都走 `Hub::multi`，区别只在挂载函数。`Hub::fixed`（固定单槽）现在没有平台使用，留给测试和以后。
 #![allow(dead_code)]
 
 use crate::fscore::Core;
@@ -29,7 +29,7 @@ pub struct Owner {
     pub gid: u32,
 }
 
-/// 按名字创建挂载点的函数（Linux 使用）。会在阻塞线程里调用。
+/// 按名字创建挂载点的函数。会在阻塞线程里调用。
 pub type Mounter = Arc<dyn Fn(&str, Arc<Core>, Owner) -> Result<Guard> + Send + Sync>;
 
 /// 一个名字对应的全部状态。
@@ -89,9 +89,9 @@ impl fmt::Display for Refusal {
 
 pub struct Hub {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
-    /// Linux：动态挂载函数。
+    /// 按名字挂载的函数。
     mounter: Option<Mounter>,
-    /// Windows：固定单槽。
+    /// 固定单槽（目前没有平台使用）。
     fixed: Option<Arc<Slot>>,
     /// 固定单槽被哪个名字占用了。
     bound: std::sync::Mutex<Option<String>>,
@@ -105,7 +105,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// 动态多用户（Linux）。
+    /// 多用户（Linux / macOS / Windows）。
     pub fn multi(
         mounter: Mounter,
         cache_bytes: usize,
@@ -124,7 +124,7 @@ impl Hub {
         }
     }
 
-    /// 固定单槽（Windows）：挂载由调用方在外面做好。
+    /// 固定单槽：挂载由调用方在外面做好。
     pub fn fixed(slot: Arc<Slot>) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
@@ -192,7 +192,7 @@ impl Hub {
         Ok(slot)
     }
 
-    /// Windows 固定单槽：返回那个唯一的槽位（Linux 上没有，返回 None）。
+    /// 固定单槽：返回那个唯一的槽位（多用户时没有，返回 None）。
     pub fn fixed_slot(&self) -> Option<Arc<Slot>> {
         self.fixed.clone()
     }

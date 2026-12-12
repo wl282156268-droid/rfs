@@ -16,7 +16,9 @@
   - Windows 服务端（rfs-mounter.exe）编译需要 MSVC + LLVM(libclang)；**不需要**预装 WinFsp（winfsp-rs 默认自带导入库）。运行时要装 WinFsp，且 `winfsp-x64.dll` 在 exe 旁边（build.sh 会放进产物）。
   - `RFS_REQUIRE_WINDOWS_MOUNTER=1`：mounter 编译失败即报错（流水线默认）；`0`：只警告并继续产出 `rfs-provider.exe`。完整编译输出写进 `dist/windows-x86_64/rfs-mounter-build.log`。
   - `winfs.rs` 已按 winfsp 0.12.6 真实 trait 核对（`read/write` 返回 `u32`，`FILE_ACCESS_RIGHTS` 等是 `u32`，不依赖 `windows` crate）；仍未在真实 Windows 上验证，升级 winfsp 大版本要重新核对。
-  - Windows 服务端只有一个盘符，同一时间只服务一个名字。
+  - Windows 服务端多用户：一个 WinFsp 卷，卷上第一级目录是名字（`winfs.rs::Router`，Hub::multi 的挂载函数只是登记路由）；卷根目录虚拟只读；文件编号 `winutil::slot_index`（高 16 位是名字序号）。
+    每个名字一个安全描述符（`winutil::owner_sddl` + `winacl.rs`）：Owner 在 Windows 上 uid = winacl 里 SID 表的序号 + 1，0 = 不限制（不给安全描述符，和旧版一样）。
+    `get_security_by_name` 的缓冲区不够时返回拒绝访问，不能返回 STATUS_BUFFER_OVERFLOW（winfsp-rs 出错时不回写大小，WinFsp 会一直重试）。
 - 不能在 macOS 上交叉编译 Windows 产物，必须在 Windows 宿主（Git Bash / MSYS2）上运行。
 
 ## 流水线
@@ -44,7 +46,10 @@
 - **开启 `--exec-allow` 必须能确认服务器身份**（本地端启动时检查）：iroh 方式下连接码里的服务器公钥就是确认；直连方式（`rfs://` / `主机:端口`）必须有证书指纹（`--pin`、地址里的 `#指纹` 或 `RFS_PIN`）。
   不要放宽这条：没有它，冒充服务器的人就能在用户的电脑上执行命令。
 - `rfs-run` 在“不在挂载目录 / 没开启 / 不在白名单 / socket 不可用”时必须退回服务器上运行真正的命令（`Fallback`），保证没开这个功能时和以前完全一样。收到 `Accepted` 之前不要读 stdin。
-- Windows 服务端没有 LD_PRELOAD 的等价物：`rfs-mounter.exe` 按 `local_cmds` 在代理目录里动态生成同名 `rfs-run.exe` 硬链接（`exec.rs::sync_shims`），跳过 System32 里已有的名字；挂载盘里按路径启动的程序拦截不到（README 里写明了）。
+- macOS 钩子“接力”（`rfs_hook.c` 里 `RFS_HOOK_SHELL_MAP` 的部分，只在 `__APPLE__` 编译；Linux 发布版不含，`scripts/test-hook.sh` 用 `-DRFS_HOOK_SHELL_MAP` 在 Linux 上模拟测试）：
+  钩子按 `RFS_HOOK_SHELLS`（`/bin/sh=…:/usr/bin/env=…/rfs-env`）把 SIP 保护的程序换成 Homebrew 的；`#!` 脚本按 macOS 的规则拆参数。
+  `init.zsh` / `init.bash` 的 0b 段：钩子没加载（`RFS_HOOK_PID` 不是自己的 pid）时 exec Homebrew 的同一个 shell。`rfs-env` 是 rfs-mounter 以这个名字被调用时的身份（`run/unix.rs::env_main`）。
+- Windows 服务端没有 LD_PRELOAD 的等价物：`rfs-mounter.exe` 按 `local_cmds` 在代理目录里动态生成同名 `rfs-run.exe` 硬链接（`exec.rs::sync_shims`），跳过 System32 里已有的名字；挂载盘里按路径启动的程序只在加载了 profile 的 PowerShell 里转发（`shell/profile.ps1` 的 PostCommandLookupAction，setup 把 RFS_HOOK_ROOT / RFS_RUN_BIN 写在那段前面）；cmd、Git Bash、Claude Code 的 PowerShell 工具（不加载 profile）拦截不到（README 里写明了）。不用 DLL 注入（杀软 / EDR、MSYS 冲突、出错会让服务器上所有程序启动不了）。
 - Windows 服务端也支持：`rfs-run.exe` ↔ `rfs-mounter.exe` 用命名管道（`rfs_proto::exec_pipe_name`），代理是 rfs-run.exe 的同名副本（硬链接），程序按自己的文件名决定身份；
   `ExecSpec.server_win` 让本地端按 `X:\...` 的写法做路径替换（不区分大小写、反斜杠）。服务器的 PATH 里系统目录在用户目录之前，所以 setup 优先写系统 PATH。
 - `exec.rs`（mounter）里的转发逻辑是平台无关的泛型（`handle` / `run`），只有“监听”部分分 unix socket / 命名管道；`rfs-run`（`rfs-mounter/src/run/`）同理，会话逻辑在 `run/common.rs`。
@@ -63,7 +68,7 @@
   名字以 `rfs-mounter` 开头 = 服务器（`rfs-mounter run …` = `rfs-run …`），`rfs-run` = 命令行工具，其他名字 = 那条命令的代理。
   `setup` 把 rfs-mounter 以 `rfs-run` 的名字放进代理目录（Unix：自己的、别人改不了的文件用硬链接，否则复制；Windows 复制），钩子和代理都指向这一份。
   不要再拆出单独的 rfs-run 程序，也不要往包里放 rfs-run。
-- **每个平台的包里必须有两个程序**：rfs-provider、rfs-mounter（含命令代理）。新增功能时三个平台都要考虑；做不到的地方（Windows 没法拦截按路径启动的程序、macOS 的 SIP）要在 README 的平台表里写明，不能悄悄缺失。
+- **每个平台的包里必须有两个程序**：rfs-provider、rfs-mounter（含命令代理）。新增功能时三个平台都要考虑；做不到的地方（Windows 的 cmd / Git Bash 里拦截不到按路径启动的程序、macOS 上带强化运行时的程序）要在 README 的平台表里写明，不能悄悄缺失。
 - **能不用代理就不用代理**：Linux 靠 LD_PRELOAD 钩子，零代理。macOS / Windows 的代理是 rfs-mounter 按 `Hello.local_cmds` **自动生成**的（`exec.rs::sync_shims`），不是人维护的清单；新增“固定命令清单”的做法要三思。
 - **连接要尽量简单**：服务器启动后打印一行 `rfs-provider <连接码>`（`rfs-mounter/src/cli.rs::banner`），provider 粘贴即可，并且按目录记住（`rfs-provider/src/profile.rs`，不存一次性口令）。
   默认是 iroh 连接码 `rfs1…`（`rfs_proto::encode_code` / `decode_code`：base32 + 校验和，含服务器公钥、中继、直连地址、口令、名字）；`-q` 是原来的直连 `rfs://[名字@]主机[:端口]#指纹[.口令]`（`parse_rfs_url` / `format_rfs_url`）。

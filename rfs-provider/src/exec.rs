@@ -133,9 +133,11 @@ fn resolve_cwd(root: &Path, rel: &str) -> std::result::Result<PathBuf, String> {
 /// 服务器是 Windows 时（`server_win`），挂载路径形如 `X:`：不区分大小写，`/` 和 `\` 都算分隔符。
 fn map_one(s: &str, server_prefix: &str, root: &Path, server_win: bool) -> Option<String> {
     let rest = if server_win {
+        // Windows 路径：不区分大小写，`/` 和 `\` 算同一个分隔符（R:/alice/x 和 R:\alice\x 是同一个地方）
+        let same = |a: u8, b: u8| a.eq_ignore_ascii_case(&b) || (matches!(a, b'/' | b'\\') && matches!(b, b'/' | b'\\'));
         if s.len() < server_prefix.len()
             || !s.is_char_boundary(server_prefix.len())
-            || !s[..server_prefix.len()].eq_ignore_ascii_case(server_prefix)
+            || !s.bytes().zip(server_prefix.bytes()).all(|(a, b)| same(a, b))
         {
             return None;
         }
@@ -722,6 +724,12 @@ mod tests {
         assert_eq!(map_arg("X:other", "X:", root, true), "X:other");
         assert_eq!(map_arg(r"Y:\a", "X:", root, true), r"Y:\a");
         assert_eq!(map_arg(r"X:\a\..\b", "X:", root, true), r"X:\a\..\b");
+        // 多用户：每个名字是卷上的一个目录（R:\alice）
+        assert_eq!(map_arg(r"R:\alice\src\a.rs", r"R:\alice", root, true), "/Users/me/proj/src/a.rs");
+        assert_eq!(map_arg("r:/alice/src/a.rs", r"R:\alice", root, true), "/Users/me/proj/src/a.rs");
+        assert_eq!(map_arg(r"C:\rfs\alice", r"C:\rfs\alice", root, true), "/Users/me/proj");
+        assert_eq!(map_arg(r"R:\alice2\x", r"R:\alice", root, true), r"R:\alice2\x");
+        assert_eq!(map_arg(r"R:\bob\x", r"R:\alice", root, true), r"R:\bob\x");
     }
 
     #[test]

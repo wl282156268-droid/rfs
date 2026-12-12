@@ -38,11 +38,12 @@ fn now_secs() -> u64 {
 }
 
 /// 服务器上的用户名 / uid 只允许这些字符（它会写进一行一条的配对文件）。
+/// Windows 的账号还可以写成 `DOMAIN\alice`、`alice@corp.example`，所以也允许 `\` 和 `@`。
 pub fn check_owner(s: &str) -> Result<()> {
     let ok = !s.is_empty()
         && s.len() <= 64
         && s != "-"
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '\\' | '@'));
     if ok {
         Ok(())
     } else {

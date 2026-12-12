@@ -24,7 +24,7 @@ pub const USAGE: &str = concat!(
     "                      UDP 端口（公网 IP、端口映射或同一内网）\n",
     "  --relay 中继        iroh 用哪个中继：default（默认，n0 的公共中继）、none（不用中继，只能直连）、\n",
     "                      或自建 iroh-relay 的地址，如 https://relay.example.com\n",
-    "  --owner 用户        挂载点归谁（服务器上的用户名或 uid）：只有这个用户（和 root）能访问。\n",
+    "  --owner 用户        挂载点归谁（服务器上的用户名或 uid；Windows 是账号名、DOMAIN\\账号 或 SID）：只有这个用户（和 root / 管理员）能访问。\n",
     "                      默认：以 root 运行时是挂载根目录的主人，否则是运行 rfs-mounter 的用户\n",
     "  --port N            UDP 端口（默认 7000）\n",
     "  --bind IP[:端口]    监听的地址（默认 0.0.0.0）\n",

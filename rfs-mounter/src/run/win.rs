@@ -18,8 +18,21 @@ use std::path::{Path, PathBuf};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 
-/// PowerShell 集成脚本：把命令历史放进 PSReadLine 的历史，按 ↑ 找回并重新运行。
+/// PowerShell 集成脚本：把命令历史放进 PSReadLine 的历史，按 ↑ 找回并重新运行；
+/// 挂载目录里按路径启动的程序交给你的电脑运行（需要 `ps_block` 在前面写好 RFS_HOOK_ROOT / RFS_RUN_BIN）。
 const PS_PROFILE: &str = include_str!("../../shell/profile.ps1");
+
+/// 写进 PowerShell profile 的那一段：先是挂载目录和 rfs-run.exe 的位置（知道挂载目录时），再是 profile.ps1。
+fn ps_block(a: &SetupArgs) -> String {
+    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let mut b = String::new();
+    if let Some(root) = &a.mount_root {
+        b.push_str(&format!("$env:RFS_HOOK_ROOT = '{}'\n", q(root)));
+        b.push_str(&format!("$env:RFS_RUN_BIN = '{}'\n", q(&a.dir.join("rfs-run.exe"))));
+    }
+    b.push_str(PS_PROFILE);
+    b
+}
 
 /// 加了 `rfs-run setup --proxies` 才会预先建立的常用命令代理。其余命令的代理由 rfs-mounter 按你电脑上的命令清单自动生成。
 const DEFAULT_CMDS: &[&str] = &[
@@ -303,7 +316,8 @@ fn default_dir() -> Result<PathBuf> {
 }
 
 fn parse_setup(args: &[OsString]) -> Result<SetupArgs> {
-    // Windows 没有钩子这回事（hook_default = false）；--hook / --mount-root 等被接受但忽略
+    // Windows 没有 LD_PRELOAD 那样的钩子（hook_default = false，--hook 被接受但忽略）；
+    // --mount-root 用于 PowerShell 的命令查找回调（rfs-mounter.exe 自动 setup 时会传）
     common::parse_setup(args, DEFAULT_CMDS, default_dir, false, USAGE)
 }
 
@@ -438,7 +452,7 @@ fn setup_stamp(a: &SetupArgs) -> String {
         dir.as_bytes(),
         cmds.as_bytes(),
         &[a.rc as u8],
-        PS_PROFILE.as_bytes(),
+        ps_block(a).as_bytes(),
     ])
 }
 
@@ -506,13 +520,20 @@ fn setup_with(a: &SetupArgs) -> Result<()> {
     }
     if a.rc {
         // PowerShell：命令历史放进 PSReadLine，按 ↑ 就能找回
-        match update_ps_profiles(Some(PS_PROFILE)) {
+        match update_ps_profiles(Some(&ps_block(a))) {
             Ok(files) if !files.is_empty() => println!(
                 "已把命令历史接进 PowerShell（{}）：新开的 PowerShell 里按 ↑ 就能找回并重新运行 rfs-run 记下的命令。cmd.exe 没有这个能力，用 rfs-run history / again。",
                 files.join(", ")
             ),
             Ok(_) => {}
             Err(e) => println!("没能写入 PowerShell 的 profile：{e:#}（不影响其他功能；rfs-run history / again 照样能用）"),
+        }
+        match &a.mount_root {
+            Some(r) => println!(
+                "PowerShell 里在 {} 下按路径启动的程序（.\\app.exe）也会交给你的电脑运行；cmd.exe、Git Bash 里请用 rfs-run .\\app.exe。",
+                r.display()
+            ),
+            None => println!("没有给 --mount-root：PowerShell 里按路径启动的程序不会被转发（加 --mount-root R: 重新运行 setup 可以开启）。"),
         }
         let scope = ps_update_path(&a.dir, true)?;
         if scope.contains("machine") {
@@ -589,6 +610,10 @@ fn doctor() -> i32 {
     if let Ok(cwd) = std::env::current_dir() {
         println!("  当前目录：{}", cwd.display());
     }
+    match std::env::var("RFS_HOOK_ROOT") {
+        Ok(r) if !r.is_empty() => println!("  PowerShell 按路径启动的程序：{r} 下的会交给你的电脑运行（当前 shell 已加载 profile）"),
+        _ => println!("  PowerShell 按路径启动的程序：当前 shell 没有加载 rfs 的 profile（cmd、Git Bash、或 setup 时没有挂载目录），请用 rfs-run .\\app.exe"),
+    }
     let me = shim_dir();
     for name in ["cargo", "npm", "dotnet"] {
         let first = find_in_path(name, None);
@@ -632,6 +657,18 @@ mod tests {
         let a = parse_setup(&v(&["--dir", "C:\\x", "--proxies", "--add", "git"])).unwrap();
         assert!(a.cmds.contains(&"cargo".to_string()) && a.cmds.contains(&"git".to_string()));
         assert!(parse_setup(&v(&["--only", "a\\b", "--dir", "C:\\x"])).is_err());
+    }
+
+    #[test]
+    fn ps_block_has_root() {
+        let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let a = parse_setup(&v(&["--dir", "C:\\Users\\o'k\\.rfs\\bin", "--mount-root", "R:"])).unwrap();
+        let b = ps_block(&a);
+        assert!(b.starts_with("$env:RFS_HOOK_ROOT = 'R:'\n"));
+        assert!(b.contains("$env:RFS_RUN_BIN = 'C:\\Users\\o''k\\.rfs\\bin\\rfs-run.exe'"));
+        assert!(b.contains("PostCommandLookupAction"));
+        let a = parse_setup(&v(&["--dir", "C:\\x"])).unwrap();
+        assert!(ps_block(&a).starts_with("# rfs-run"));
     }
 
     #[test]

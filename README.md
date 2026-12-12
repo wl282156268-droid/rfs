@@ -25,7 +25,7 @@ rfs-provider  ── iroh：打洞直连，不通走中继 ──▶  rfs-mounte
 以及用编译出来的程序做的端到端测试（两种连接方式、本机自建中继、只走中继、断线重连、四个安全修复、`rfs-run` 在本地执行命令）。
 结果和没能跑的部分见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。
 
-**没有验证过的部分：** macOS 和 Windows 上的一切（rfs-mounter 的 macOS / Windows 版本、C 钩子的 macOS 分支、Windows 的命名管道和 PowerShell 集成）；musl。
+**没有验证过的部分：** macOS 和 Windows 上的一切（rfs-mounter 的 macOS / Windows 版本、C 钩子的 macOS 分支和“接力”、Windows 的多用户和权限、命名管道和 PowerShell 集成）；musl。
 Windows 请按 `BUILD-WINDOWS.md` 末尾的清单，macOS 请按 `BUILD-MACOS.md` 的清单。
 
 ## 三个平台，两个程序
@@ -41,9 +41,9 @@ Windows 请按 `BUILD-WINDOWS.md` 末尾的清单，macOS 请按 `BUILD-MACOS.md
 | `rfs-provider`（你的电脑） | ✓ | ✓ | ✓ |
 | `rfs-mounter`（服务器） | FUSE（`fuse3`） | macFUSE 或 FUSE-T（**未验证**） | WinFsp |
 | 命令入口 `rfs-run`（合并在 `rfs-mounter` 里） | ✓ | ✓ | ✓ |
-| 多个用户同时用 | ✓ | ✓ | 只有一个盘符，单用户 |
+| 多个用户同时用 | ✓ | ✓ | ✓ 一个卷，每人一个目录（`R:\alice`），按账号分权限 |
 | 在本地执行任何命令（按名字敲的） | LD_PRELOAD 钩子，**不用任何代理** | 自动生成的代理 + `command_not_found`；钩子可选 | 自动生成的代理 |
-| 在本地执行挂载目录里的程序（`./gradlew`、`target/debug/app`） | ✓ 钩子 | 开启钩子时（Homebrew 的 shell）；系统 shell 受 SIP 限制 | 拦截不到，需要显式写 `rfs-run.exe .\app.exe` |
+| 在本地执行挂载目录里的程序（`./gradlew`、`target/debug/app`） | ✓ 钩子 | ✓ 钩子（装了 Homebrew 的 zsh 或 bash 时，见“macOS 服务端”） | PowerShell 里 ✓（profile 里的命令查找回调）；cmd、Git Bash、Claude Code 的 PowerShell 工具里要写 `rfs-run .\app.exe` |
 | 本地端（`--exec`）连上后自动完成服务器设置 | ✓ 编译钩子 + shell 集成 | ✓ 代理目录 + shell 集成 | ✓ 代理目录 + PATH（写系统 PATH 要管理员身份） |
 | 代理随本地的命令清单自动增删 | 不需要代理 | ✓ | ✓ |
 | 严格模式 `RFS_EXEC_STRICT=1`（本地端不可用时报错，不退回服务器） | ✓ | ✓ | ✓ |
@@ -145,16 +145,23 @@ echo hi > ~/rfs/alice/new.txt        # 你电脑上应该立刻出现 new.txt
 - 安装：[macFUSE](https://macfuse.github.io)（需要在“系统设置”里批准内核扩展）或 FUSE-T（`brew install --cask fuse-t`，不需要内核扩展）；编译还需要 `brew install pkgconf`。`scripts/build.sh` 默认优先 FUSE-T，可用 `RFS_MACOS_FUSE=fuse-t|macfuse` 显式指定；它会生成 FUSE-T 所需的 pkg-config 兼容层，并清理可能复用错后端的 `fuser` 缓存（详见 `BUILD-MACOS.md`）。
 - 挂载选项和 Linux 不同：卷名显示为 `rfs-<名字>`；加了 `noappledouble`、`noapplexattr`，免得生成 `._` 文件污染你的项目目录；
   `allow_other` 默认不开（macFUSE 需要先在系统里放开），所以只有运行 `rfs-mounter` 的这个用户能访问挂载点；需要别的用户时设置 `RFS_ALLOW_OTHER=1`。
-- **命令转发**：macOS 的 SIP 会让系统自带的 shell（`/bin/zsh`、`/bin/bash`）丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认的做法是：
-  `rfs-mounter` 按你电脑上的命令清单自动生成同名符号链接（放在 `~/.rfs/bin`，自动设置时会把它加进 PATH），再加上 zsh 的 `command_not_found_handler`。
+- **命令转发（钩子“接力”）**：macOS 的 SIP 会让系统自带的程序（`/bin/zsh`、`/bin/bash`、`/bin/sh`、`/usr/bin/env`）丢掉 `DYLD_INSERT_LIBRARIES`，
+  钩子一碰到它们就断了。所以只要装了 Homebrew（或 MacPorts）的 zsh / bash（`brew install zsh bash`），`setup` 就默认打开钩子，并让钩子“接力”：
+  - 钩子要启动 `/bin/sh`、`/bin/bash`、`/bin/zsh` 时，改为启动 Homebrew 的同名 shell（`/bin/sh` 用 bash）；要启动 `/usr/bin/env` 时改为 rfs 自带的 `rfs-env`（和 env 用法一样）。
+    `#!/bin/sh`、`#!/usr/bin/env bash` 开头的脚本也照此处理。这样钩子一路传下去，挂载目录里的 `./gradlew`、`target/debug/app` 不论隔了几层 shell 都能拦截。
+  - 终端、Claude Code 启动的第一层 shell 是系统的 `/bin/zsh`（它不带钩子）：`~/.rfs/init.zsh` / `init.bash` 发现钩子没加载时，换成 Homebrew 的同一个 shell 重新执行一次
+    （交互式 shell 总是换；`zsh -c` / `bash -c` 只在当前目录在挂载目录里时才换），之后就和 Linux 一样了。
+  - 管不到的：带“强化运行时”签名、又不允许注入的程序（多数是苹果和部分商业软件自己的程序）启动的子进程。`rfs-run doctor` 会告诉你当前 shell 的钩子是否生效。
+  - 没装 Homebrew 的 shell 时，`setup` 不打开钩子，退回以前的做法（下面的代理），并提示可以 `brew install zsh bash`。`--no-hook` 可以强制关掉。
+  另外 `rfs-mounter` 照旧按你电脑上的命令清单自动生成同名符号链接（放在 `~/.rfs/bin`，自动设置时会把它加进 PATH），再加上 zsh 的 `command_not_found_handler`。
   你电脑上卸载了的命令，代理也会被删掉（只删它自己生成的，记在 `~/.rfs/bin/.rfs-auto-shims`；你用 `rfs-run setup --add` 建的、目录里别的文件不动）。
   位于系统目录（`/bin`、`/usr/bin`、`/sbin`、`/usr/sbin`）里的命令默认不生成代理，免得盖掉系统命令；想让其中某些也走本地：`RFS_SHIM_FORCE=git,python3`；`RFS_NO_PROXIES=1` 完全关掉。
-  用 Homebrew 的 bash / zsh 的话，可以 `rfs-run setup --hook` 打开钩子，这时挂载目录里的 `./gradlew` 之类也能拦截。钩子默认不开，是因为：架构对不上的进程会被 dyld 直接终止，风险比收益大（`setup` 会尽量编成 arm64 + x86_64 通用库）。
+  `setup` 会尽量把钩子编成 arm64 + x86_64 通用库（架构对不上的进程会被 dyld 直接终止），并先在一个临时目录里自测一次接力，失败就不打开。
 - 命令历史接进 zsh（`~/.rfs/init.zsh`）。
 
 ## 多用户
 
-服务端（Linux）支持多个用户同时使用，每个用户的“配置路径”由客户端指定：
+服务端（Linux、macOS、Windows）支持多个用户同时使用，每个用户的“配置路径”由客户端指定：
 
 ```
 # 服务器
@@ -182,7 +189,7 @@ cd ~/work/app && rfs-provider rfs1…（Alice 的）  cd ~/code/site && rfs-prov
 
 被服务器拒绝时（没有配对、名字不在白名单、数量超限、名字被另一台电脑占用、协议版本不一致、被同一台电脑的新连接顶掉），本地端会打印原因并**退出**，不会无限重连。
 
-Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上来的名字占用它，其他名字会被拒绝。Linux 和 macOS 服务端支持多用户。
+Windows 服务端也支持多用户：只有一个 WinFsp 卷（盘符 `R:` 或一个目录，见“Windows 服务器”），每个名字是卷上的一个目录 `R:\<名字>`，和 Linux 的 `~/rfs/<名字>` 一样。
 
 **多用户须知：**
 
@@ -205,8 +212,10 @@ Windows 服务端（WinFsp 只有一个盘符）是单用户：第一个连上�
 - **Linux：LD_PRELOAD 钩子，零代理。**（`rfs-mounter/hook/rfs_hook.c`，`rfs-run setup` 用服务器上的 cc 编译）：钩住 `execve`、`execvp`、`posix_spawn` 这一族。
   只要一个进程的**当前目录在挂载目录里**，它启动的任何程序——不论是按名字、绝对路径还是 `./x` 相对路径——都先交给 `rfs-run` 判断。覆盖 shell、Node、Python、Rust 等一切会启动子进程的程序。
   再加上 **command_not_found 处理**（bash 的 `command_not_found_handle`、zsh 的 `command_not_found_handler`）：服务器上根本没装、只有你的电脑上才有的命令（`zig`、`bazel`、公司内部工具）找不到时，转给 `rfs-run`。
-- **macOS：** 系统自带的 shell 受 SIP 保护，会丢掉 `DYLD_INSERT_LIBRARIES`，钩子管不到它们启动的命令。所以默认用 `command_not_found` 加**自动生成**的代理（见“macOS 服务端”）；用 Homebrew 的 shell 时可以打开钩子。
-- **Windows：** 没有任何和 LD_PRELOAD 等价的、不需要内核驱动的办法，用**自动生成**的代理（见“Windows 服务器”）。
+- **macOS：同一个钩子（DYLD_INSERT_LIBRARIES），加上“接力”。** 系统自带的 shell 受 SIP 保护会丢掉钩子，所以钩子把它们换成 Homebrew 的同名 shell 再启动（见“macOS 服务端”）。
+  没装 Homebrew 的 shell 时退回 `command_not_found` 加**自动生成**的代理。
+- **Windows：** 没有和 LD_PRELOAD 等价、又不需要往别的进程里注入代码的办法。按名字敲的命令用**自动生成**的代理；PowerShell 里按路径启动的程序用 PowerShell 自带的命令查找回调转发（见“Windows 服务器”）。
+  没有用“往进程里注入 DLL 钩住 CreateProcess”的办法：这正是杀毒软件和 EDR 重点拦截的行为，会和 Git Bash（MSYS）的进程模型冲突，而且一旦出错会让服务器上的所有程序都启动不了。
 
 “自动生成”的意思是：你不需要维护任何清单。`rfs-mounter` 从你的电脑收到它 PATH 里所有命令的清单（装了新工具 30 秒内就更新），自己生成和删除代理。Linux 上想要代理（比如某些进程拿不到 LD_PRELOAD 的环境）可以 `rfs-run setup --proxies`。
 
@@ -301,7 +310,15 @@ macOS / Windows 上没有这项检查，用 `rfs-run doctor` 自查。之后再�
 
 ```
 rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启动后打印一行连接地址。建议用管理员身份启动（自动设置要写系统 PATH）
+rfs-mounter.exe C:\rfs  # 也可以挂到一个还不存在的目录：服务器上多个 Windows 账号都要用时推荐这样
 ```
+
+**多用户**：每个名字是卷上的一个目录，`X:\alice`、`X:\bob`，第一次连上来时出现，`rfs-mounter.exe` 退出时消失；卷根目录只读，只列出名字。
+- 每个名字的目录只有它的**主人**、SYSTEM 和（以管理员身份运行的）Administrators 能访问。主人是配对时 `rfs-mounter.exe pair --owner alice`
+  （也可以写 `DOMAIN\alice`、`alice@corp.example` 或 SID）指定的 Windows 账号；没指定时是 `--owner` / `RFS_OWNER`，再没有就是运行 `rfs-mounter.exe` 的账号。
+  以 SYSTEM 等服务账号运行、又没有指定主人时不限制访问（和以前的版本一样）。
+- **盘符只在当前登录会话里可见**（Windows 的规定）：别的账号登录后看不到你挂的 `X:`。多个 Windows 账号都要用时，挂到目录（`C:\rfs`），大家都能看到 `C:\rfs\<自己的名字>`。
+- 名字之间不能移动文件（会提示“不在同一个设备上”，程序一般会自动改成复制）；`RFS_MAX_MOUNTS`、`RFS_ALLOW`、`RFS_CACHE_MB` 和 Linux 一样。
 
 你的电脑上的命令一样（粘贴连接地址，加 `--exec`）。Windows 没有 LD_PRELOAD 这样的机制，所以做法不同：
 
@@ -312,11 +329,14 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
   你电脑上卸载了的命令，代理也会被删掉；`rfs-mounter.exe` 升级后，自动设置会把代理目录里的 `rfs-run.exe` 和旧代理换成新版本（正在运行的那几个下次再换）。
 - **PATH**：Windows 的 PATH 是“系统在前、用户在后”。代理要排在 `C:\Program Files\dotnet`、`nodejs` 这些系统级安装之前，就必须写进**系统 PATH**，所以 `setup` 需要管理员身份；
   不是管理员时它会退而写用户 PATH，并明确提醒你（那种情况下系统级安装的命令仍会排在前面，代理不生效）。新开的终端、重新连接的 VS Code 才会看到新的 PATH。
-- **路径替换**：服务器路径是 `X:\...`。参数里的 `X:\src\a.rs`、`x:/src/a.rs`（不区分大小写）会换成本地路径；输出里的本地路径会换成 `X:\...`（反斜杠），所以报错点得开。
+- **路径替换**：服务器路径是 `X:\<名字>\...`。参数里的 `X:\alice\src\a.rs`、`x:/alice/src/a.rs`（不区分大小写）会换成本地路径；输出里的本地路径会换成 `X:\alice\...`（反斜杠），所以报错点得开。
 - **本机通道**：命名管道 `\\.\pipe\rfs-exec-<用户名>`，只接受本机连接，默认权限下只有同一用户、管理员和 SYSTEM 能写入。
 - **退回服务器**：不在挂载盘里、本地没有这个命令等情况，`rfs-run.exe` 会找到 PATH 里真正的命令（跳过代理目录）启动它，等它结束并带回退出码。
-- **做不到的**：Windows 上没法在“启动进程”这一步拦截，所以**挂载盘里按路径启动的程序**（`.\app.exe`、`.\build.bat`）仍在服务器上运行；按名字敲的命令都能覆盖。
-  需要时显式写 `rfs-run.exe .\app.exe`：它会把程序的绝对路径（`X:\...`）交给 rfs-mounter，在你的电脑上运行对应的那个文件。
+- **挂载盘里按路径启动的程序**（`.\app.exe`、`.\build.bat`、`X:\alice\tools\x.exe`）：
+  - **PowerShell 里**：自动设置往 PowerShell 的 profile 里写了一个“命令查找之后”的回调（`$ExecutionContext.InvokeCommand.PostCommandLookupAction`，PowerShell 自带的功能）。
+    PowerShell 找到的程序在挂载盘里时，改成 `rfs-run.exe -- <完整路径> 参数...`，在你的电脑上运行对应的那个文件；不在挂载盘里的、按名字找到的命令不受影响。`$env:RFS_HOOK_DISABLE='1'` 暂时关掉。
+  - **cmd.exe、Git Bash，以及不加载 profile 的 PowerShell**（包括 Claude Code 的 PowerShell 工具：它启动 PowerShell 时不加载 profile）：拦截不到，仍在服务器上运行。
+    需要时显式写 `rfs-run .\app.exe`：它会把程序的绝对路径交给 rfs-mounter，在你的电脑上运行对应的那个文件。按名字敲的命令（`cargo`、`npm`）在哪里都能覆盖。
 
 ### 限制
 
@@ -399,7 +419,6 @@ rfs-mounter.exe X:      # X: 是挂载出来的盘符（不给就是 R:）；启
 ## 还没做的事
 
 - 命令执行的伪终端（交互程序、REPL）。
-- Windows 服务端的多用户（需要每个用户一个盘符或挂载到目录）。
 - 本地文件变化主动推送缓存失效。
 - 写入合并与可选的异步回写。
 - 在真实的 macOS / Windows 上验证服务端（rfs-mounter 的 macOS、Windows 版本已写好，但都没在真机上跑过；本地端 provider 三个平台都能编译运行）。

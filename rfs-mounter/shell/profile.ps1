@@ -32,3 +32,29 @@ if (Get-Command Get-PSReadLineOption -ErrorAction SilentlyContinue) {
     if ($script:RfsOrigPrompt) { & $script:RfsOrigPrompt } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " }
   }
 }
+
+# 在挂载目录里按路径启动的程序（.\target\debug\app.exe、R:\alice\tools\x.exe）交给你的电脑运行，和 Linux 上的钩子一样。
+# 用的是 PowerShell 自带的“命令查找之后”回调，不注入任何东西：只在找到的程序（.exe/.bat/.cmd）位于挂载目录里时，
+# 改成 `rfs-run.exe -- <完整路径> 参数...`；按名字找到的命令照旧交给 PATH 里的代理。关掉：$env:RFS_HOOK_DISABLE = '1'。
+# RFS_HOOK_ROOT / RFS_RUN_BIN 由 rfs-run setup 写在这一段的前面。cmd.exe、Git Bash 里没有这个能力，请用 rfs-run .\app.exe。
+if ($env:RFS_HOOK_ROOT -and $env:RFS_RUN_BIN -and $ExecutionContext.InvokeCommand.PSObject.Properties['PostCommandLookupAction']) {
+  $global:RfsHookRoot = $env:RFS_HOOK_ROOT.TrimEnd('\', '/') + '\'
+  $global:RfsHookPrev = $ExecutionContext.InvokeCommand.PostCommandLookupAction
+  $ExecutionContext.InvokeCommand.PostCommandLookupAction = {
+    param($name, $e)
+    if ($global:RfsHookPrev) { try { & $global:RfsHookPrev $name $e } catch { } }
+    try {
+      if ($env:RFS_HOOK_DISABLE -or $env:RFS_RUN_BYPASS -or $e.StopSearch) { return }
+      $cmd = $e.Command
+      if ($cmd -isnot [System.Management.Automation.ApplicationInfo]) { return }
+      $p = $cmd.Path
+      if (-not $p -or -not $p.StartsWith($global:RfsHookRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+      $run = $env:RFS_RUN_BIN
+      if (-not (Test-Path -LiteralPath $run -PathType Leaf)) { return }
+      $e.CommandScriptBlock = {
+        if ($MyInvocation.ExpectingInput) { $input | & $run -- $p @args } else { & $run -- $p @args }
+      }.GetNewClosure()
+      $e.StopSearch = $true
+    } catch { }
+  }
+}
