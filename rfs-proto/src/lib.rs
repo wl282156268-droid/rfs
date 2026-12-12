@@ -252,6 +252,10 @@ pub struct Hello {
     pub local_win: bool,
     /// 本地端要求的挂载位置（`rfs-provider --mount-at`）。
     pub mount_at: MountAt,
+    /// 本地导出目录的设备号和 inode（Unix；Windows 是 0, 0）。服务器用它认出“同一路径就是源目录本身”
+    /// （两端在同一台机器、同一个挂载命名空间里），这时绝不能把 FUSE 挂在上面，否则本地端会读到自己的挂载。
+    pub local_dev: u64,
+    pub local_ino: u64,
 }
 
 /// 服务器把一个名字挂在哪里。两端各有一个设置（`--mount-at`），合起来的规则见 [`MountAt::combine`]。
@@ -1267,6 +1271,8 @@ mod tests {
             ignore: vec!["node_modules".into()],
             local_root: "/Users/coffee/proj".into(),
             local_win: false,
+            local_dev: 1,
+            local_ino: 2,
             mount_at: MountAt::Same,
         };
         let bytes = bincode::serialize(&h).unwrap();

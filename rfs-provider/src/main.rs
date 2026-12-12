@@ -1007,6 +1007,18 @@ async fn dial(d: &Dialer, target: &Target) -> Result<Conn> {
 struct MountPlace {
     local_root: String,
     mount_at: MountAt,
+    /// 导出目录的 (设备号, inode)，Windows 上是 (0, 0)。
+    local_id: (u64, u64),
+}
+
+#[cfg(unix)]
+fn root_id(root: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(root).map(|m| (m.dev(), m.ino())).unwrap_or((0, 0))
+}
+#[cfg(not(unix))]
+fn root_id(_root: &Path) -> (u64, u64) {
+    (0, 0)
 }
 
 /// 本地导出目录的绝对路径，按本地系统平常的写法（Windows 去掉 canonicalize 加的 `\\?\`）。
@@ -1075,6 +1087,8 @@ async fn session(
             local_root: place.local_root.clone(),
             local_win: cfg!(windows),
             mount_at: place.mount_at,
+            local_dev: place.local_id.0,
+            local_ino: place.local_id.1,
         },
     )
     .await?;
@@ -1763,9 +1777,9 @@ async fn main() -> Result<()> {
     if cli.watch {
         info!("忽略规则（不推送改动、不预读）：{}", if ignore.is_empty() { "无".to_string() } else { ignore.join(", ") });
     }
-    let place = MountPlace {
-        local_root: local_root_string(&provider.read().unwrap().root),
-        mount_at: cli.mount_at,
+    let place = {
+        let root = provider.read().unwrap().root.clone();
+        MountPlace { local_root: local_root_string(&root), mount_at: cli.mount_at, local_id: root_id(&root) }
     };
     match place.mount_at {
         MountAt::Name => info!("服务器上的位置：<挂载根目录>/{}（--mount-at name）", cli.name),

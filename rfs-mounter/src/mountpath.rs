@@ -37,6 +37,9 @@ pub struct Want<'a> {
     pub allowed: &'a [PathBuf],
     /// rfs-mounter 以 root 运行（新建的目录要交给主人）。
     pub am_root: bool,
+    /// 本地导出目录的 (设备号, inode)，(0, 0) = 不知道。已有的目标和它相同，说明两端在同一台机器上、
+    /// 目标就是源目录本身：挂上去本地端会读到自己的挂载（死锁），必须退回。
+    pub source_id: (u64, u64),
 }
 
 /// 默认允许新建目录的位置：macOS 的用户目录在 /Users，Linux 在 /home。
@@ -173,6 +176,9 @@ pub fn plan(w: &Want) -> Result<Plan, String> {
     if i == comps.len() {
         // 路径已经存在：只能挂在一个空目录上
         let md = std::fs::metadata(&full).map_err(|e| format!("{} 读不了：{e}", full.display()))?;
+        if w.source_id != (0, 0) && (md.dev(), md.ino()) == w.source_id {
+            return Err(format!("服务器上的 {} 就是你电脑上的源目录本身（两端在同一台机器上），不能挂在它上面", full.display()));
+        }
         if md.uid() != w.owner_uid && md.uid() != 0 {
             return Err(format!("服务器上 {} 已存在，属于别的用户", full.display()));
         }
@@ -293,7 +299,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let local = b.join("work/proj");
         let lr = local.to_string_lossy().into_owned();
-        let w = Want { local_root: &lr, local_win: false, owner_uid: me(), root: &root, taken: &[], allowed: &[], am_root: false };
+        let w = Want { local_root: &lr, local_win: false, owner_uid: me(), root: &root, taken: &[], allowed: &[], am_root: false, source_id: (0, 0) };
         let p = plan(&w).unwrap();
         assert_eq!(p.path, local);
         assert_eq!(p.create, vec![(b.join("work"), false), (local.clone(), false)]);
@@ -302,6 +308,10 @@ mod tests {
         assert!(local.is_dir());
         // 已存在的空目录可以直接用；不空就不行
         assert_eq!(plan(&w).unwrap().create, vec![]);
+        // 空目录但就是本地端的源目录（同一台机器）：不行
+        let md = std::fs::metadata(&local).unwrap();
+        let same = Want { source_id: (md.dev(), md.ino()), ..w };
+        assert!(plan(&same).unwrap_err().contains("源目录本身"));
         std::fs::write(local.join("f"), "x").unwrap();
         assert!(plan(&w).unwrap_err().contains("不是空目录"));
         let _ = std::fs::remove_dir_all(&b);
@@ -314,7 +324,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let lr = b.join("x/proj").to_string_lossy().into_owned();
         // 上级目录不属于主人，也不是允许的位置
-        let w = Want { local_root: &lr, local_win: false, owner_uid: me() + 1, root: &root, taken: &[], allowed: &[], am_root: false };
+        let w = Want { local_root: &lr, local_win: false, owner_uid: me() + 1, root: &root, taken: &[], allowed: &[], am_root: false, source_id: (0, 0) };
         assert!(plan(&w).unwrap_err().contains("不属于这个名字的主人"));
         // 是允许的位置就可以
         let allowed = vec![b.clone()];
@@ -342,7 +352,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink(b.join("real"), b.join("ln")).unwrap();
         let lr = b.join("ln/proj").to_string_lossy().into_owned();
-        let w = Want { local_root: &lr, local_win: false, owner_uid: me(), root: &root, taken: &[], allowed: &[], am_root: false };
+        let w = Want { local_root: &lr, local_win: false, owner_uid: me(), root: &root, taken: &[], allowed: &[], am_root: false, source_id: (0, 0) };
         let r = plan(&w);
         if me() == 0 {
             // root 建的符号链接：跟随，挂在真正的位置
@@ -366,6 +376,7 @@ mod tests {
             taken: &[],
             allowed: &allowed,
             am_root: true,
+            source_id: (0, 0),
         };
         let p = plan(&w).unwrap();
         assert_eq!(

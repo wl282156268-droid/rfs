@@ -36,6 +36,8 @@ pub struct Wish {
     pub local_win: bool,
     /// 两端的 `--mount-at` 合起来以后的结果。
     pub mode: rfs_proto::MountAt,
+    /// 本地导出目录的 (设备号, inode)；(0, 0) 表示不知道。
+    pub local_id: (u64, u64),
 }
 
 /// 挂载函数收到的请求。

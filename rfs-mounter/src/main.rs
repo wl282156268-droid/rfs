@@ -292,6 +292,7 @@ async fn handle_connection(
         local_root: hello.local_root.chars().take(4096).collect(),
         local_win: hello.local_win,
         mode: rfs_proto::MountAt::combine(server_mode, hello.mount_at),
+        local_id: (hello.local_dev, hello.local_ino),
     };
     let slot = match hub.slot_for(&name, owner, &wish).await {
         Ok(s) => s,
@@ -795,6 +796,7 @@ fn linux_mount(
                 taken: &req.taken,
                 allowed: &allowed,
                 am_root,
+                source_id: req.wish.local_id,
             };
             let attempt = mountpath::plan(&w).and_then(|plan| {
                 let made = mountpath::create_dirs(&plan, owner.uid, owner.gid, &owner_desc(owner))?;
