@@ -114,3 +114,40 @@ setup 把它自己以 `rfs-run` 的名字放进代理目录；rfs-mounter 自动
 - **Windows 代理副本的启动**：rfs-mounter.exe 对 WinFsp 是延迟加载，代理副本不该需要 winfsp-x64.dll，但没有在 Windows 上验证。
 - **macOS 代理的启动开销**：macOS 的 rfs-mounter 动态链接 FUSE-T 或 macFUSE，每条经代理的命令启动时会加载这个库，开销没有量过。
 - **发布用的 musl 静态版**：这次测的是 glibc 动态链接版，没有用 `scripts/build.sh` 打包后再跑一遍。
+
+---
+
+# 2026-12-12：macOS 钩子接力 + Windows 多用户和 PowerShell 转发（4d72d5b、4468a13）
+
+改了什么：
+- **macOS**：系统自带的 `/bin/sh`、`bash`、`zsh`、`/usr/bin/env` 受 SIP 保护，会丢掉 `DYLD_INSERT_LIBRARIES`，所以以前钩子在默认 shell 里不生效。
+  现在钩子把这些路径换成 Homebrew 的 shell（或 `rfs-env`）再启动，init 脚本在钩子没加载时也会换到 Homebrew 的 shell。没装 Homebrew 的 bash/zsh 时钩子不开，`rfs-run doctor` 会说明原因。
+- **Windows 多用户**：一个 WinFsp 卷，第一层目录就是名字，每个名字按所有者账号设权限（所有者、SYSTEM、管理员可访问，别人看不到内容）。
+  挂到盘符时是 `R:\alice`，挂到文件夹时是 `C:\rfs\alice`。`--owner` 和 `RFS_OWNER` 可以写 Windows 账号名或 SID。
+- **Windows 按路径启动的程序**：PowerShell profile 里用官方的 `PostCommandLookupAction`，把挂载目录里的程序改成经 `rfs-run.exe` 转发到本地。
+  没有用 DLL 注入：杀毒软件和 EDR 常会拦，和 Git Bash（MSYS）冲突，出错时会让所有程序都起不来，也没法在云端测。
+
+测试机：Linux x86_64，root，用 `cargo build --release` 编出来的程序（4468a13，glibc 动态链接版）。`scripts/build.sh` 需要 Docker，测试机没有，所以没有打包版。
+
+| 测试 | iroh（默认，`--relay none`） | `-q` 直连 |
+|---|---|---|
+| `cargo test`（mounter 33 项，provider 34 项，其余照常） | 全部通过 | — |
+| `test-hook.sh`（含在 Linux 上模拟 macOS 接力） | 61/61 | — |
+| `verify-exec.sh` | 49/49 | 49/49 |
+| `verify-multiuser.sh` | 24/24 | 24/24 |
+| `verify-meta.sh` | 26/26 | 26/26 |
+| `verify-conflicts.sh` | 正常结束，34 项一致 | 正常结束，34 项一致 |
+| `verify-net.sh` | 25/25，跳过 1 项（测试机没有 iroh-relay） | 25/25，跳过 1 项 |
+| `cargo check` 交叉编译到 `aarch64-apple-darwin`（mounter、provider，含测试） | 通过，没有警告 | — |
+| `cargo check` 交叉编译到 `x86_64-pc-windows-msvc`（mounter、provider，含测试） | 通过，没有警告 | — |
+
+Linux 的行为没有变：上面所有 Linux 脚本的结果和上一次一样。
+
+## 这次没能测的
+
+- **Windows、macOS 实际运行**：只能在你的电脑上测。步骤在 `BUILD-WINDOWS.md` 第 19–27 项和 `BUILD-MACOS.md` 第 9 项。
+- **PowerShell profile 那段转发逻辑没有运行过**：测试机上安装 PowerShell 没有被允许，只检查了生成 profile 的 Rust 代码（单元测试 `ps_block_has_root`）。
+- **转发覆盖不到的地方**：Claude Code 的 PowerShell 工具不加载 profile，Git Bash 和 cmd 也没有这个钩子，在这些地方要写 `rfs-run .\app.exe`。
+  以后可以考虑用 Claude Code 的 PreToolUse 钩子改写命令，这次没有做。
+- **Windows 整体交叉编译出可执行文件**：交叉检查用的是 clang-cl 和 mingw 头文件做 `cargo check`，没有链接出 .exe（链接要用微软的 SDK）。
+- **iroh 中继那一项**：测试机没有 iroh-relay，`verify-net.sh` 里跳过了，和这次改动无关。
