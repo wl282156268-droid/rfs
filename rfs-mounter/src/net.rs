@@ -195,14 +195,14 @@ impl Net {
         }
     }
 
-    /// 修改类请求：先取一个新序号，串行发送，重试时序号不变。
+    /// 修改类请求：先取一个新序号，串行发送，重试时序号不变。返回 (序号, 应答)。
     pub async fn mutate(
         &self,
         total: Duration,
         make: impl FnOnce(u64) -> Op,
-    ) -> Result<Reply, NetErr> {
+    ) -> Result<(u64, Reply), NetErr> {
         let _guard = self.write_lock.lock().await;
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.rpc(make(seq), total).await
+        self.rpc(make(seq), total).await.map(|r| (seq, r))
     }
 }

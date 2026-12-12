@@ -19,9 +19,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// v5：`ExecSpec` 增加 `server_win`（服务器是 Windows：挂载路径是 `X:` 这种盘符、用反斜杠、不区分大小写）。
 /// v7：连接改用 iroh（按公钥拨号，能打洞就直连，打不通走中继，两端都不需要公网 IP）。服务器认证本地端：
 ///     只接受配对过的公钥（`Hello.pair_token` 用于第一次配对）；`Op::SetLen` 增加 `base_mtime_ns`，截断也做冲突检测。
+/// v8：减少网络往返（见 docs/perf/write-read-report.md 第 11 节）。本地端监视导出目录，连上后先推送整棵目录树
+///     的名字和属性（`Notice::Dir`），之后有改动就推送（`Notice::Changed`），服务器据此把属性缓存从 1 秒拉长到分钟级；
+///     `Hello` 增加 `watch`、`ignore`；新增 `Op::StatMany`（多个 stat 合成一次往返）；`Reply::Conflict` 增加 `saved_as`；
+///     连接上的单向流先发一帧 [`UniHead`] 说明用途。
 /// v4：`Hello` 增加 `exec_allow`（本地端允许服务器在本地执行的命令白名单）；新增 `Op::Exec`（在本地电脑上执行命令，
 ///     输出实时回传）以及配套的 `ExecIn` / `ExecOut`；`rfs-run` 与 `rfs-mounter` 之间的 `ShimRequest`。
-pub const PROTO_VERSION: u32 = 7;
+pub const PROTO_VERSION: u32 = 8;
 /// 命令输出每一帧的最大字节数。
 pub const EXEC_CHUNK: usize = 32 * 1024;
 /// 本地端默认放行的环境变量（其余一律丢弃，PATH、LD_PRELOAD、NODE_OPTIONS 这类能改变程序行为的绝不在内）。
@@ -127,6 +131,9 @@ pub enum Op {
     ListDir { path: String },
     Read { path: String, offset: u64, len: u32 },
     Sync { path: String },
+    /// 一次查多个路径的属性（不跟随符号链接，和 `Stat` 一样）。应答是 `Reply::Stats`，顺序与 `paths` 一致。
+    /// 服务器把同时在等的多个 stat 合成一个请求，省掉多余的往返。最多 [`MAX_STAT_MANY`] 个。
+    StatMany { paths: Vec<String> },
     // ---- 修改 ----
     /// `base_mtime_ns`：服务器端认为文件当前所处的版本。
     /// 本地文件的修改时间与它不一致，说明你在本地改过这个文件，写入会被拒绝并报冲突。
@@ -172,7 +179,7 @@ impl Op {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Op::Stat { .. } | Op::ListDir { .. } | Op::Read { .. } | Op::Sync { .. }
+            Op::Stat { .. } | Op::ListDir { .. } | Op::Read { .. } | Op::Sync { .. } | Op::StatMany { .. }
         )
     }
 }
@@ -185,9 +192,16 @@ pub enum Reply {
     Data { data: Vec<u8>, mtime_ns: i64 },
     /// 修改类操作成功。`dup` 为 true 表示这个序号以前已经执行过，这次只是确认。
     Done { dup: bool, entry: Option<Entry> },
-    Conflict { current_mtime_ns: i64 },
+    /// 你在本地改过这个文件，修改被拒绝。`saved_as`：被拒绝的写入内容放在了原文件旁边的哪个文件里
+    /// （相对导出目录的路径，例如 `/src/a.rs.rfs-conflict-20261211-063000`），服务器端把它写进日志。
+    Conflict { current_mtime_ns: i64, saved_as: Option<String> },
     Failed { code: Code, msg: String },
+    /// `Op::StatMany` 的应答：每个路径一项，找不到等错误用 `Err(Code)` 表示。
+    Stats(Vec<std::result::Result<Entry, Code>>),
 }
+
+/// `Op::StatMany` 一次最多查多少个路径。
+pub const MAX_STAT_MANY: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -218,6 +232,127 @@ pub struct Hello {
     pub local_cmds: Vec<String>,
     /// 连接码里的一次性配对口令。服务器还不认识这台电脑的公钥时，凭它完成配对；认识之后会被忽略。
     pub pair_token: Option<[u8; TOKEN_LEN]>,
+    /// 本地端会监视导出目录并推送改动（另开一条单向流，见 [`Notice`]）。监视建不起来时为 false，
+    /// 服务器就照旧只信任 1 秒的属性缓存。
+    pub watch: bool,
+    /// 忽略规则（见 [`IgnoreRules`]）：匹配的目录不推送改动、不放进目录树镜像，服务器对它们照旧只信任 1 秒、不预读。
+    pub ignore: Vec<String>,
+}
+
+/// 连接上每条单向流（握手之后）的第一帧，说明这条流的用途。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum UniHead {
+    /// 本地 PATH 里的命令有变化。
+    Inventory(InventoryUpdate),
+    /// 本地端的改动推送流：之后是一串 [`Notice`] 帧，直到连接断开。每个连接只有一条。
+    Watch,
+}
+
+/// 改动推送流上的一帧。整条流按顺序处理：先是整棵目录树（若干 `Dir`，最后一个 `MirrorDone`），之后是 `Changed`。
+/// `seq` 是本地端读取这些属性时已处理的最大写序号：服务器上某个路径最近一次修改的序号比它大时，
+/// 这一项比服务器知道的旧，要跳过（否则会把刚写入的新属性换回旧的）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Notice {
+    /// 目录 `path` 的完整列表（含每项属性）。
+    Dir { path: String, entries: BTreeMap<String, Entry>, seq: u64 },
+    /// 整棵目录树发完了。之后服务器可以长时间信任缓存（有改动本地端会推送）。
+    MirrorDone { dirs: u64, entries: u64 },
+    /// 这些路径在本地变了：`Some` 是新属性，`None` 是已经不存在。
+    Changed { items: Vec<(String, Option<Entry>)>, seq: u64 },
+    /// 监视出了问题（事件丢失、监视数量超限……）：服务器清掉缓存，之后只信任 1 秒。
+    Lost { reason: String },
+}
+
+/// 超过这么多项的目录不放进镜像（单帧不能太大），服务器对它照旧按需列。
+pub const MIRROR_DIR_MAX: usize = 20_000;
+/// 整棵目录树镜像最多多少项。超过就放弃镜像和推送（`Lost`），服务器照旧按需查询、只信任 1 秒。
+pub const MIRROR_MAX_ENTRIES: u64 = 300_000;
+
+// ------------------------------------------------------------------ 忽略规则
+
+/// 默认忽略的目录：体积大、变化频繁、基本只由本机工具读写的构建产物和依赖。
+/// 忽略只影响性能（不推送改动、不镜像、不预读，服务器照旧只信任 1 秒），不影响能不能访问。
+pub const DEFAULT_IGNORE: &[&str] = &[
+    ".git/objects",
+    "node_modules",
+    "target",
+    ".venv",
+    "__pycache__",
+    ".gradle",
+    ".next",
+    ".cache",
+];
+
+/// 忽略 / 排除规则。一条规则是用 `/` 分隔的若干段，每段可以含 `*`（匹配任意多个字符，不跨 `/`）：
+/// - 以 `/` 开头：从导出目录的根开始匹配，例如 `/build` 只匹配根下的 build；
+/// - 否则可以出现在任何一层，例如 `node_modules`、`.git/objects`。
+/// 匹配到的路径及其下面的所有东西都算命中。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IgnoreRules {
+    rules: Vec<(bool, Vec<String>)>,
+}
+
+fn glob_match(pat: &str, s: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), s.as_bytes());
+    let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+impl IgnoreRules {
+    /// 解析规则；空的、含 `..`、`\\` 或控制字符的规则丢弃。
+    pub fn new<S: AsRef<str>>(pats: &[S]) -> Self {
+        let mut rules = Vec::new();
+        for p in pats.iter().take(256) {
+            let p = p.as_ref().trim();
+            if p.is_empty() || p.len() > 256 || p.chars().any(|c| c.is_control() || c == '\\') {
+                continue;
+            }
+            let anchored = p.starts_with('/');
+            let segs: Vec<String> = p.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+            if segs.is_empty() || segs.iter().any(|s| s == "..") {
+                continue;
+            }
+            rules.push((anchored, segs));
+        }
+        Self { rules }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// `path` 是相对导出目录的路径（`/a/b` 或 `a/b` 都行）。它本身或它的某一级上级目录命中规则就返回 true。
+    pub fn matches(&self, path: &str) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        self.rules.iter().any(|(anchored, segs)| {
+            let starts: Vec<usize> = if *anchored { vec![0] } else { (0..comps.len()).collect() };
+            starts.into_iter().any(|i| {
+                i + segs.len() <= comps.len() && segs.iter().zip(&comps[i..]).all(|(p, c)| glob_match(p, c))
+            })
+        })
+    }
 }
 
 /// 握手消息的大小上限：还没确认对方身份之前，不让它让我们分配大块内存。
@@ -436,7 +571,7 @@ pub fn history_now() -> u64 {
 pub const DEFAULT_PORT: u16 = 7000;
 
 /// iroh 连接的应用层协议名（ALPN）。协议版本变了就要换，避免新旧两端在握手之后才发现不兼容。
-pub const ALPN: &[u8] = b"rfs/7";
+pub const ALPN: &[u8] = b"rfs/8";
 
 /// 连接码的前缀。连接码 = 前缀 + base32（小写，无填充）编码的 [`ConnectCode`] + 4 字节校验。
 pub const CODE_PREFIX: &str = "rfs1";
@@ -1065,6 +1200,8 @@ mod tests {
             exec_deny: vec!["rm".into()],
             local_cmds: vec!["cargo".into(), "zig".into()],
             pair_token: Some([5u8; TOKEN_LEN]),
+            watch: true,
+            ignore: vec!["node_modules".into()],
         };
         let bytes = bincode::serialize(&h).unwrap();
         let back: Hello = bincode::deserialize(&bytes).unwrap();
@@ -1390,5 +1527,25 @@ mod tests {
             let b: ExecIn = bincode::deserialize(&bincode::serialize(&m).unwrap()).unwrap();
             assert_eq!(format!("{m:?}"), format!("{b:?}"));
         }
+    }
+
+    #[test]
+    fn ignore_rules_match_components_anchors_and_globs() {
+        let r = IgnoreRules::new(&["node_modules", ".git/objects", "/build", "*.tmp", "", "../x", "a\\b"]);
+        assert!(r.matches("/node_modules"));
+        assert!(r.matches("/web/node_modules/react/index.js"));
+        assert!(!r.matches("/node_modules_x"));
+        assert!(r.matches("/.git/objects/ab/cdef"));
+        assert!(r.matches("/sub/.git/objects"));
+        assert!(!r.matches("/.git/index"));
+        assert!(!r.matches("/objects"));
+        assert!(r.matches("/build/out"));
+        assert!(!r.matches("/src/build"));
+        assert!(r.matches("/a/b.tmp"));
+        assert!(!r.matches("/"));
+        assert_eq!(IgnoreRules::new(&["", "../x", "a\\b"]), IgnoreRules::default());
+        let d = IgnoreRules::new(DEFAULT_IGNORE);
+        assert!(d.matches("/target/debug/app") && d.matches("/x/__pycache__/m.pyc") && !d.matches("/src/main.rs"));
+        assert!(glob_match("a*c", "abbbc") && glob_match("*", "") && !glob_match("a*c", "abd"));
     }
 }

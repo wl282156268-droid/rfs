@@ -66,6 +66,9 @@ rfs-provider <主机:端口> <项目目录> --name 名字 [--pin 指纹] [状态
 | `--exec-deny a,b` | 拒绝这些命令，优先于一切 |
 | `--exec-env A,B` | 额外放行这些环境变量给本地命令（默认只放行 `CI`、`NO_COLOR`、`RUST_LOG`、`NODE_ENV` 等） |
 | `--exec-max N` | 同时执行的命令数上限，默认 4 |
+| `--ignore a,b` | 这些目录 / 文件不推送改动、不预读（默认已有 `.git/objects`、`node_modules`、`target` 等；`none` = 去掉默认规则） |
+| `--exclude a,b` | 这些路径在服务器上完全看不到（读写都不行），比如 `secrets` |
+| `--no-watch` | 不推送本地改动，服务器退回“属性只信任 1 秒” |
 | `--no-save` | 不记住这次的设置 |
 | `--forget` | 忘掉这个目录记住的设置，然后退出 |
 
@@ -178,5 +181,5 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | 命令还是在服务器上跑 | `rfs-run doctor`；确认本地端带了 `--exec`；在新终端里重启 Claude Code；Linux 上看日志里的“没有加载 rfs 钩子”提醒 |
 | 想确保一定在本地跑 | 服务器上 `RFS_EXEC_STRICT=1 rfs-mounter` |
 | `Transport endpoint is not connected` | 上次异常退出的残留挂载：`fusermount3 -u <挂载点>` |
-| 写入报 `ESTALE` | 你在本地改过这个文件；被拒的内容在 `~/.rfs/conflicts/` |
+| 写入报 `ESTALE` | 你在本地改过这个文件；被拒的内容在原文件旁边的 `文件名.rfs-conflict-时间`（`~/.rfs/conflicts/` 另有一份） |
 | 自动设置没生效 | 看 rfs-mounter 日志里的 `rfs-run setup:` 行；运行过 `rfs-run remove` 的话要手动 `rfs-mounter run setup` |

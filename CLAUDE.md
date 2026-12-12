@@ -68,6 +68,10 @@
 - **连接要尽量简单**：服务器启动后打印一行 `rfs-provider <连接码>`（`rfs-mounter/src/cli.rs::banner`），provider 粘贴即可，并且按目录记住（`rfs-provider/src/profile.rs`，不存一次性口令）。
   默认是 iroh 连接码 `rfs1…`（`rfs_proto::encode_code` / `decode_code`：base32 + 校验和，含服务器公钥、中继、直连地址、口令、名字）；`-q` 是原来的直连 `rfs://[名字@]主机[:端口]#指纹[.口令]`（`parse_rfs_url` / `format_rfs_url`）。
   这些都是两端共用的唯一实现，改格式要同时改测试和 `PROTO_VERSION`。
+- **改动推送（v8）**：provider 的 `watch.rs` 每次连接新开监视，先发整棵树（`Notice::Dir` … `MirrorDone`），再发 `Changed`；
+  帧里带 `applied_seq`，服务器用它跳过比自己修改旧的推送（`cache.rs` 的 `mut_seq`、`nseq`、`tick`），不要去掉这层判断，
+  否则推送和写入应答交错时缓存会退回旧属性并被信任 60 秒。推送只缩短往返，不能成为正确性的唯一来源：出问题发 `Lost`，服务器退回 1 秒有效期。
+  忽略规则（`rfs_proto::IgnoreRules`、`DEFAULT_IGNORE`）只影响推送和预读；`--exclude` 才是隐藏路径（provider 的 `join_checked`）。
 - **连接层**在 `rfs-net`：`Conn` / `SendS` / `RecvS` 把 iroh 和 quinn 包成一样的接口，上层（`net.rs`、`exec.rs`、provider）不直接用 quinn 或 iroh。
   iroh 的 `proxy_from_env` 不看 `NO_PROXY`：自建中继在 `NO_PROXY` 里时不要开代理（`relay_bypasses_proxy`）。连接、配对、四个安全修复的端到端测试是 `scripts/verify-net.sh`。
 - Linux 挂载点卸载时“设备忙”会留下 `Transport endpoint is not connected` 的残留挂载：`LinuxMount::drop` 之后再做一次延迟卸载（`lazy_unmount`），不要去掉。

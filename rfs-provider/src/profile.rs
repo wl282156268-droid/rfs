@@ -14,6 +14,8 @@ pub struct Profile {
     pub exec_deny: Option<String>,
     pub exec_env: Option<String>,
     pub exec_max: Option<String>,
+    pub ignore: Option<String>,
+    pub exclude: Option<String>,
 }
 
 /// FNV-1a 64 位。只用来给文件起名：和 Rust 版本无关，升级后仍然找得到。
@@ -46,6 +48,8 @@ impl Profile {
             ("--exec-deny", &self.exec_deny),
             ("--exec-env", &self.exec_env),
             ("--exec-max", &self.exec_max),
+            ("--ignore", &self.ignore),
+            ("--exclude", &self.exclude),
         ] {
             if let Some(x) = val {
                 v.push(flag.to_string());
@@ -63,6 +67,8 @@ impl Profile {
             ("exec_deny", &self.exec_deny),
             ("exec_env", &self.exec_env),
             ("exec_max", &self.exec_max),
+            ("ignore", &self.ignore),
+            ("exclude", &self.exclude),
         ] {
             if let Some(x) = v {
                 s.push_str(&format!("{k}={x}\n"));
@@ -80,6 +86,8 @@ impl Profile {
             exec_deny: None,
             exec_env: None,
             exec_max: None,
+            ignore: None,
+            exclude: None,
         };
         for line in text.lines() {
             let line = line.trim_end();
@@ -95,6 +103,8 @@ impl Profile {
                 "exec_deny" => p.exec_deny = Some(v),
                 "exec_env" => p.exec_env = Some(v),
                 "exec_max" => p.exec_max = Some(v),
+                "ignore" => p.ignore = Some(v),
+                "exclude" => p.exclude = Some(v),
                 _ => {} // 以后版本加的键，旧版本忽略
             }
         }
@@ -147,6 +157,8 @@ mod tests {
             exec_deny: Some("rm,git".into()),
             exec_env: None,
             exec_max: Some("8".into()),
+            ignore: None,
+            exclude: Some("secrets".into()),
         };
         assert!(load_in(&dir, root).is_none());
         save_in(&dir, root, &p).unwrap();
@@ -160,6 +172,7 @@ mod tests {
                 "--exec-allow".into(), "*".into(),
                 "--exec-deny".into(), "rm,git".into(),
                 "--exec-max".into(), "8".into(),
+                "--exclude".into(), "secrets".into(),
             ]
         );
         // 覆盖保存
@@ -176,7 +189,7 @@ mod tests {
     fn rejects_unreadable_and_newlines() {
         let dir = tmp("bad");
         let root = Path::new("/r");
-        let p = Profile { url: "rfs://h".into(), root: "/r\nx".into(), exec_allow: None, exec_deny: None, exec_env: None, exec_max: None };
+        let p = Profile { url: "rfs://h".into(), root: "/r\nx".into(), exec_allow: None, exec_deny: None, exec_env: None, exec_max: None, ignore: None, exclude: None };
         assert!(save_in(&dir, root, &p).is_err());
         // 缺少必需的键、格式错误：当作没有记录
         std::fs::create_dir_all(&dir).unwrap();

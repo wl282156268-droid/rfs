@@ -4,15 +4,16 @@
 
 mod exec;
 mod profile;
+mod watch;
 
 use anyhow::{anyhow, Result};
 use rfs_proto::{
-    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, InventoryUpdate, write_frame, Code, Entry, Hello, Op, Reply, Request, Response,
-    SetTime, BYE_CODE, MAX_READ, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
+    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, InventoryUpdate, write_frame, Code, Entry, Hello, IgnoreRules, Op, Reply,
+    Request, Response, SetTime, UniHead, BYE_CODE, MAX_READ, MAX_STAT_MANY, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
 use rfs_net::{Conn, Dialer};
 use rfs_proto::{ConnectCode, TOKEN_LEN};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
@@ -58,6 +59,23 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// `YYYYMMDD-HHMMSS`（UTC）。不引入日期库：按公历换算天数。
+fn utc_stamp(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // Howard Hinnant 的 civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 fn mtime_ns(md: &std::fs::Metadata) -> i64 {
@@ -300,6 +318,11 @@ struct Provider {
     /// 否则把 rfs 自己的挂载点导出就会递归。
     #[cfg(unix)]
     root_dev: u64,
+    /// `--exclude`：不导出的路径（服务器上看不到，也不能创建）。
+    exclude: IgnoreRules,
+    /// 冲突时放在原文件旁边的副本：(路径, 基准版本) → (副本的相对路径, 最近一次写入的时间)。
+    /// 同一次“整个文件写一遍”被拒绝的多个写入块拼进同一个副本，副本就是服务器想写的内容。
+    beside: HashMap<(String, i64), (String, std::time::Instant)>,
 }
 
 impl Provider {
@@ -339,7 +362,32 @@ impl Provider {
             applied_seq,
             #[cfg(unix)]
             root_dev,
+            exclude: IgnoreRules::default(),
+            beside: HashMap::new(),
         })
+    }
+
+    fn with_exclude(mut self, pats: &[String]) -> Self {
+        self.exclude = IgnoreRules::new(pats);
+        self
+    }
+
+    /// 目录 `rel` 的完整列表（含每项属性）：`ListDir` 和改动推送共用。
+    fn list_entries(&self, rel: &str) -> R<BTreeMap<String, Entry>> {
+        let dir = self.safe(rel)?;
+        let mut out = BTreeMap::new();
+        for ent in std::fs::read_dir(&dir)? {
+            let ent = ent?;
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !self.exclude.is_empty() && self.exclude.matches(&format!("{}/{name}", rel.trim_end_matches('/'))) {
+                continue;
+            }
+            // 符号链接按链接本身列出；目标越界的、读不出属性的直接隐藏
+            if let Ok(e) = self.entry_nofollow(&ent.path()) {
+                out.insert(name, e);
+            }
+        }
+        Ok(out)
     }
 
     /// 记录“这个序号已经处理过”。先写临时文件再原子替换，断电不会留下半截文件。
@@ -364,6 +412,9 @@ impl Provider {
 
     /// 拒绝 `..`、盘符、绝对路径，返回导出根目录下的拼接路径（尚未解析符号链接）。
     fn join_checked(&self, rel: &str) -> R<PathBuf> {
+        if !self.exclude.is_empty() && self.exclude.matches(rel) {
+            return Err(Fail::new(Code::NotFound, "no such file"));
+        }
         let rel = rel.trim_start_matches('/');
         for c in Path::new(rel).components() {
             match c {
@@ -612,17 +663,12 @@ impl Provider {
     fn read_inner(&self, op: Op) -> R<Reply> {
         match op {
             Op::Stat { path } => Ok(Reply::Stat(self.lstat_entry(&path)?)),
-            Op::ListDir { path } => {
-                let dir = self.safe(&path)?;
-                let mut out = BTreeMap::new();
-                for ent in std::fs::read_dir(&dir)? {
-                    let ent = ent?;
-                    // 符号链接按链接本身列出；目标越界的、读不出属性的直接隐藏
-                    if let Ok(e) = self.entry_nofollow(&ent.path()) {
-                        out.insert(ent.file_name().to_string_lossy().into_owned(), e);
-                    }
+            Op::ListDir { path } => Ok(Reply::Entries(self.list_entries(&path)?)),
+            Op::StatMany { paths } => {
+                if paths.len() > MAX_STAT_MANY {
+                    return Err(Fail::new(Code::Invalid, "too many paths"));
                 }
-                Ok(Reply::Entries(out))
+                Ok(Reply::Stats(paths.iter().map(|p| self.lstat_entry(p).map_err(|f| f.code)).collect()))
             }
             Op::Read { path, offset, len } => {
                 let p = self.safe(&path)?;
@@ -667,6 +713,55 @@ impl Provider {
     fn dup(&self, path: &str) -> R<Reply> {
         let entry = self.lstat_entry(path).ok();
         Ok(Reply::Done { dup: true, entry })
+    }
+
+    /// 把被拒绝的写入块放进原文件旁边的 `文件名.rfs-conflict-时间`（UTC），返回它的相对路径。
+    /// 同一个文件、同一个基准版本 10 分钟内的被拒写入都拼进同一个副本（按偏移写），
+    /// 服务器把整个文件写一遍时，副本就是它想写的完整内容。你在本地、Claude Code 在服务器上都能直接看到它。
+    fn save_conflict_beside(&mut self, path: &str, base: i64, offset: u64, data: &[u8]) -> Option<String> {
+        let key = (path.to_string(), base);
+        let now = std::time::Instant::now();
+        self.beside.retain(|_, v| now.duration_since(v.1) < Duration::from_secs(600));
+        let rel = match self.beside.get(&key) {
+            Some((r, _)) => r.clone(),
+            None => {
+                let (parent, name) = match path.rsplit_once('/') {
+                    Some((p, n)) if !n.is_empty() => (p.to_string(), n.to_string()),
+                    _ => return None,
+                };
+                let stamp = utc_stamp(SystemTime::now());
+                let mut chosen = None;
+                for i in 0..20 {
+                    let suffix = if i == 0 { String::new() } else { format!("-{i}") };
+                    let cand = format!("{parent}/{name}.rfs-conflict-{stamp}{suffix}");
+                    match self.safe(&cand) {
+                        Ok(p) if std::fs::symlink_metadata(&p).is_err() => {
+                            chosen = Some(cand);
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => return None,
+                    }
+                }
+                chosen?
+            }
+        };
+        let abs = self.safe(&rel).ok()?;
+        let res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new().create(true).write(true).open(&abs)?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(data)
+        })();
+        match res {
+            Ok(()) => {
+                self.beside.insert(key, (rel.clone(), now));
+                Some(rel)
+            }
+            Err(e) => {
+                warn!("could not write the conflict copy next to {path}: {e}");
+                None
+            }
+        }
     }
 
     fn save_conflict(&self, seq: u64, path: &str, offset: u64, data: &[u8]) {
@@ -773,7 +868,7 @@ impl Provider {
                         }
                         // 你在本地改过这个文件：不截断（截断会把你的修改清掉），留一个记录
                         self.save_conflict(seq, &path, len, b"");
-                        return Ok(Reply::Conflict { current_mtime_ns: cur });
+                        return Ok(Reply::Conflict { current_mtime_ns: cur, saved_as: None });
                     }
                 }
                 OpenOptions::new().write(true).open(&p)?.set_len(len)?;
@@ -793,9 +888,14 @@ impl Provider {
                             self.commit(seq);
                             return Ok(Reply::Done { dup: true, entry: Some(entry_of(&p)?) });
                         }
-                        // 否则就是你在本地改过这个文件：不覆盖，把被拒绝的数据另存一份
+                        // 否则就是你在本地改过这个文件：不覆盖，把被拒绝的数据另存一份，
+                        // 并放一份在原文件旁边（看得见的地方）
                         self.save_conflict(seq, &path, offset, &data);
-                        return Ok(Reply::Conflict { current_mtime_ns: cur });
+                        let saved_as = self.save_conflict_beside(&path, base, offset, &data);
+                        if let Some(s) = &saved_as {
+                            warn!("write conflict on {path}: the server's version is in {s}");
+                        }
+                        return Ok(Reply::Conflict { current_mtime_ns: cur, saved_as });
                     }
                 }
                 let mut f = OpenOptions::new().write(true).open(&p)?;
@@ -838,7 +938,7 @@ impl Provider {
                                 }
                             }
                             // 否则就是你在本地改过这个文件：不动它
-                            return Ok(Reply::Conflict { current_mtime_ns: cur });
+                            return Ok(Reply::Conflict { current_mtime_ns: cur, saved_as: None });
                         }
                     }
                 }
@@ -909,6 +1009,8 @@ async fn session(
     name: &str,
     p: Arc<RwLock<Provider>>,
     ex: Arc<exec::ExecCfg>,
+    ignore: &[String],
+    watch: bool,
     delay: &mut Duration,
 ) -> Result<bool> {
     let conn = tokio::select! {
@@ -946,10 +1048,29 @@ async fn session(
             exec_deny: ex.deny.clone(),
             local_cmds: last_inv.clone(),
             pair_token: target.token(),
+            watch,
+            ignore: ignore.to_vec(),
         },
     )
     .await?;
     hello_tx.finish()?;
+
+    // 改动推送：整棵目录树 + 之后的改动，按顺序走同一条单向流（见 watch.rs）
+    if watch {
+        let mut notices = watch::start(p.clone(), IgnoreRules::new(ignore));
+        let mut wtx = conn.open_uni().await?;
+        tokio::spawn(async move {
+            if write_frame(&mut wtx, &UniHead::Watch).await.is_err() {
+                return;
+            }
+            while let Some(n) = notices.recv().await {
+                if let Err(e) = write_frame(&mut wtx, &n).await {
+                    tracing::debug!("推送流结束：{e}");
+                    return;
+                }
+            }
+        });
+    }
 
     // 之后每 30 秒看一眼 PATH，装了新工具就告诉服务器（新装的工具不用重启 rfs-provider）
     let mut refresh = tokio::time::interval(Duration::from_secs(30));
@@ -1021,7 +1142,7 @@ async fn session(
                 if inv != last_inv {
                     last_inv = inv.clone();
                     if let Ok(mut utx) = conn.open_uni().await {
-                        let _ = write_frame(&mut utx, &InventoryUpdate { local_cmds: inv }).await;
+                        let _ = write_frame(&mut utx, &UniHead::Inventory(InventoryUpdate { local_cmds: inv })).await;
                         let _ = utx.finish();
                     }
                 }
@@ -1058,6 +1179,11 @@ const USAGE: &str = concat!(
     "  --exec-deny    不允许执行的命令，逗号分隔；优先于 --exec-allow（包括 '*'）\n",
     "  --exec-env     除默认清单外，额外放行的环境变量名，逗号分隔（默认只放行 CI、NO_COLOR、RUST_BACKTRACE 等）\n",
     "  --exec-max     同时执行的命令数上限，默认 4\n",
+    "  --ignore       再加几条忽略规则，逗号分隔（默认已忽略 node_modules、target、.git/objects 等，none = 不用默认规则）：\n",
+    "                 匹配的目录照常能访问，只是不推送改动、不预读，服务器对它们的缓存只信任 1 秒\n",
+    "  --exclude      不导出的路径，逗号分隔，例如 secrets,*.pem：服务器上看不到，也不能在那里创建\n",
+    "                 规则写法：一段段用 / 分隔，可以含 *；以 / 开头表示从项目目录的根开始，否则任何一层都算\n",
+    "  --no-watch     不监视项目目录、不推送改动（服务器照旧每秒重新确认一次文件属性）\n",
     "  --no-save      不记住这次的设置\n",
     "  --forget       忘掉这个目录记住的设置，然后退出\n",
     "\n",
@@ -1107,6 +1233,25 @@ struct Cli {
     exec_deny: Vec<String>,
     exec_env: Vec<String>,
     exec_max: usize,
+    /// `--ignore` 给的规则（不含默认规则；`none` 表示不要默认规则）。
+    ignore: Vec<String>,
+    /// `--exclude` 给的规则：这些路径不导出。
+    exclude: Vec<String>,
+    /// `--no-watch`：不监视、不推送改动（服务器照旧只信任 1 秒的缓存）。
+    watch: bool,
+}
+
+impl Cli {
+    /// 实际生效的忽略规则：默认规则 + `--ignore`；`--ignore none` 去掉默认规则。
+    fn ignore_rules(&self) -> Vec<String> {
+        let mut v: Vec<String> = if self.ignore.iter().any(|x| x == "none") {
+            Vec::new()
+        } else {
+            rfs_proto::DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect()
+        };
+        v.extend(self.ignore.iter().filter(|x| *x != "none").cloned());
+        v
+    }
 }
 
 /// 取选项的值：`--x v`、`-x v`、`--x=v` 三种写法。不是这个选项返回 `Ok(None)`。
@@ -1143,6 +1288,9 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     let mut exec_max: Option<String> = None;
     let mut exec_flag = false;
     let mut no_save = false;
+    let mut no_watch = false;
+    let mut ignore: Option<String> = None;
+    let mut exclude: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -1150,6 +1298,12 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
             exec_flag = true;
         } else if a == "--no-save" {
             no_save = true;
+        } else if a == "--no-watch" {
+            no_watch = true;
+        } else if let Some(v) = opt_value(&a, "--ignore", None, &mut it)? {
+            ignore = Some(v);
+        } else if let Some(v) = opt_value(&a, "--exclude", None, &mut it)? {
+            exclude = Some(v);
         } else if let Some(v) = opt_value(&a, "--name", Some("-n"), &mut it)? {
             name = Some(v);
         } else if let Some(v) = opt_value(&a, "--pin", None, &mut it)? {
@@ -1236,9 +1390,22 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
             .ok_or_else(|| anyhow!("--exec-max 必须是正整数"))?,
     };
 
+    let ignore = ignore.as_deref().map(split_list).unwrap_or_default();
+    let exclude = exclude.as_deref().map(split_list).unwrap_or_default();
+    for (flag, list) in [("--ignore", &ignore), ("--exclude", &exclude)] {
+        for x in list {
+            if *x != "none" && IgnoreRules::new(&[x]).is_empty() {
+                return Err(anyhow!("{flag} 里的 {x:?} 不是合法的规则（不能含 ..、反斜杠或控制字符）"));
+            }
+        }
+    }
+
     Ok(Cli {
         target,
         save: !no_save,
+        ignore,
+        exclude,
+        watch: !no_watch,
         root,
         state_dir,
         name,
@@ -1384,6 +1551,8 @@ impl Cli {
             exec_deny: join(&self.exec_deny),
             exec_env: join(&self.exec_env),
             exec_max: if self.exec_max == 4 { None } else { Some(self.exec_max.to_string()) },
+            ignore: join(&self.ignore),
+            exclude: join(&self.exclude),
         }
     }
 }
@@ -1458,7 +1627,7 @@ async fn main() -> Result<()> {
         Some(d) => d,
         None => default_state_dir()?,
     };
-    let provider = Arc::new(RwLock::new(Provider::new(&cli.root, &state_dir)?));
+    let provider = Arc::new(RwLock::new(Provider::new(&cli.root, &state_dir)?.with_exclude(&cli.exclude)));
     if from_profile {
         info!("沿用这个目录上次的连接设置（{}）；想换：直接给新的连接码；想忘掉：rfs-provider --forget", cli.target.describe());
     }
@@ -1542,9 +1711,13 @@ async fn main() -> Result<()> {
 
     // 指数退避加抖动：1 秒起步，每次翻倍，上限 60 秒；连上之后在 session 里复位
     let mut delay = Duration::from_secs(1);
+    let ignore = cli.ignore_rules();
+    if cli.watch {
+        info!("忽略规则（不推送改动、不预读）：{}", if ignore.is_empty() { "无".to_string() } else { ignore.join(", ") });
+    }
     loop {
         let attempt = async {
-            session(&dialer, &target, &cli.name, provider.clone(), ex.clone(), &mut delay).await
+            session(&dialer, &target, &cli.name, provider.clone(), ex.clone(), &ignore, cli.watch, &mut delay).await
         }
         .await;
         match attempt {
@@ -1826,6 +1999,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "original");
         let saved: Vec<_> = std::fs::read_dir(state.join("conflicts")).unwrap().collect();
         assert_eq!(saved.len(), 1);
+        // 被拒绝的内容同时放在原文件旁边，应答里带着它的路径
+        let Reply::Conflict { saved_as: Some(rel), .. } = r else { panic!("{r:?}") };
+        assert!(rel.starts_with("/b.txt.rfs-conflict-"), "{rel}");
+        assert_eq!(std::fs::read_to_string(root.join(rel.trim_start_matches('/'))).unwrap(), "server");
     }
 
     #[test]

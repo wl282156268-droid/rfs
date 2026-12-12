@@ -31,7 +31,7 @@ use fscore::Core;
 use hub::Hub;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use rfs_proto::{
-    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, read_frame_max, Hello, InventoryUpdate, BYE_CODE, MAX_HELLO_FRAME,
+    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, read_frame_max, Hello, Notice, UniHead, BYE_CODE, MAX_HELLO_FRAME,
     PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -355,16 +355,44 @@ async fn handle_connection(
         // 同一台电脑重连（旧连接还没超时）：新的取代旧的
         old.close(REPLACED_CODE, b"replaced by a new connection from the same computer");
     }
-    // 本地端装了新工具时会另开一条单向流发来更新；连接断开时这个循环自然结束
-    if !allow.is_empty() {
-        let (upd_conn, upd_net) = (conn.clone(), slot.net.clone());
+    // 连接上后来开的单向流：第一帧说明用途。
+    //  - Watch：本地端推送目录树和改动（v8），整条流按顺序应用到缓存；
+    //  - Inventory：本地端装了新工具，更新“本地有哪些命令”。
+    // 连接断开时这个循环自然结束。
+    core.set_ignore(&hello.ignore);
+    if hello.watch {
+        info!("[{name}] provider will push its directory tree and changes ({} ignore rules)", hello.ignore.len());
+    }
+    {
+        let (upd_conn, upd_net, core, name) = (conn.clone(), slot.net.clone(), core.clone(), name.clone());
         #[cfg(not(any(windows, target_os = "macos")))]
         drop(setup_root);
         tokio::spawn(async move {
             while let Ok(mut urx) = upd_conn.accept_uni().await {
-                let u: Result<InventoryUpdate> = read_frame(&mut urx).await;
-                if let Ok(u) = u {
-                    if upd_net.is_current(&upd_conn) {
+                let head: Result<UniHead> = read_frame(&mut urx).await;
+                match head {
+                    Ok(UniHead::Watch) => {
+                        let (c, n, core) = (upd_conn.clone(), upd_net.clone(), core.clone());
+                        let name = name.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                let f: Result<Notice> = read_frame(&mut urx).await;
+                                let Ok(f) = f else { break };
+                                if !n.is_current(&c) {
+                                    break;
+                                }
+                                core.apply_notice(&name, f);
+                            }
+                            // 推送流断了而连接还在（本地端的监视出了问题）：缓存回到每秒确认
+                            if n.is_current(&c) && c.close_reason().is_none() {
+                                core.apply_notice(&name, Notice::Lost { reason: "push stream ended".into() });
+                            }
+                        });
+                    }
+                    Ok(UniHead::Inventory(u)) => {
+                        if allow.is_empty() || !upd_net.is_current(&upd_conn) {
+                            continue;
+                        }
                         let cmds = sanitize_cmds(u.local_cmds);
                         upd_net.set_local_cmds(cmds.clone());
                         #[cfg(any(windows, target_os = "macos"))]
@@ -375,6 +403,7 @@ async fn handle_connection(
                         #[cfg(not(any(windows, target_os = "macos")))]
                         drop(cmds);
                     }
+                    Err(_) => {}
                 }
             }
         });

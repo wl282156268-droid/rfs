@@ -10,6 +10,8 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# 监视项目目录（Linux inotify、macOS FSEvents、Windows ReadDirectoryChangesW），把改动推送给服务器
+notify = "8"
 
 # 执行命令时，Unix 上用进程组发信号（SIGINT / SIGTERM / SIGKILL），把整棵进程树一起停掉
 [target.'cfg(unix)'.dependencies]
