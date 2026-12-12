@@ -65,6 +65,10 @@ if [ -n "$IROH_RELAY" ] && [ -x "$IROH_RELAY" ]; then
   [ "$(cat $PROJ/new.txt 2>/dev/null)" = "written-via-relay" ] && ok "只走中继：服务器写的文件出现在你的电脑上" || bad "经中继写入失败"
   grep -q "via relay" $W/p.log && ok "日志显示连接经过中继" || bad "日志里没有 via relay"
   dd if=/dev/urandom of=$W/big bs=1M count=8 2>/dev/null; cp $W/big $PROJ/big
+  # 你电脑上的改动靠推送（协议 v8）到达服务器：经中继要多等一会儿。最多等 5 秒看到完整大小
+  T0=$(date +%s%N)
+  for _ in $(seq 50); do [ "$(stat -c %s $MNT/big 2>/dev/null)" = 8388608 ] && break; sleep 0.1; done
+  echo "  （本地新文件在服务器上看到完整大小用了 $(( ($(date +%s%N)-T0)/1000000 )) ms）"
   T0=$(date +%s%N); cmp -s $MNT/big $W/big && ok "只走中继：8 MB 文件读回来内容一致（$(( ($(date +%s%N)-T0)/1000000 )) ms）" || bad "经中继读大文件内容不一致"
   stop_provider; stop_mounter; kill $RPID 2>/dev/null; RPID=
 else

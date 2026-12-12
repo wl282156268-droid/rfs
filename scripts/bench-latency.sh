@@ -12,6 +12,7 @@
 #     iroh 方式的连接码里是服务器的真实地址；CODEFIX 是一个把连接码里的地址换成代理地址的小工具
 #     （参数：<连接码> <地址>，输出新连接码；用 rfs_proto::decode_code / encode_code 几行就能写）。
 #   REPS=3（每项重复次数）  OUT=结果文件（追加 TSV：模式 延迟 项目 毫秒）
+#   ONLY=cold,scan,visible,write（只测其中几组，默认全测）
 set -u
 . "$(dirname "$0")/lib-rfs.sh"
 need_fuse
@@ -24,11 +25,12 @@ sleep 0.5; unmount_under $W/mnt 2>/dev/null
 rm -rf $W; mkdir -p $W/exp $W/mnt $W/state
 export RFS_IDENTITY_DIR=$W/id
 
+want(){ [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$1,"* ]]; }
 ms(){ echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 rec(){ printf '%s\t%s\t%s\t%s\n' "$RFS_TEST_MODE" "$DELAY" "$1" "$2" | tee -a "$OUT"; }
 
 # ---- 测试数据：大文件若干份（每份只冷读一次）、一个像代码仓库的目录树 ----
-for r in $(seq $REPS); do
+want cold && for r in $(seq $REPS); do
   for s in 1 8 100; do head -c ${s}M /dev/urandom > $W/exp/f${s}M.$r; done
 done
 mkdir -p $W/exp/repo && (
@@ -76,7 +78,7 @@ sleep 1
 M=$W/mnt/b
 
 # ---- 冷读 ----
-for r in $(seq $REPS); do
+want cold && for r in $(seq $REPS); do
   for s in 1 8 100; do
     t=$(date +%s%N); cat $M/f${s}M.$r > /dev/null; rec "cold-read-${s}M" "$(ms $t)"
     cmp -s $M/f${s}M.$r $W/exp/f${s}M.$r || rec "cold-read-${s}M-MISMATCH" 1
@@ -84,6 +86,7 @@ for r in $(seq $REPS); do
 done
 
 # ---- 目录扫描与 git status ----
+if want scan; then
 t=$(date +%s%N); n=$(find $M/repo -type f | wc -l); rec "find-first($n files)" "$(ms $t)"
 for r in $(seq $REPS); do
   sleep 2   # 超过旧版本的 1 秒属性有效期
@@ -95,9 +98,10 @@ for r in $(seq $REPS); do
   t=$(date +%s%N); git -C $M/repo status --porcelain > $W/gs.txt; rec "git-status-again" "$(ms $t)"
 done
 [ -s $W/gs.txt ] && rec "git-status-NOT-CLEAN" 1
+fi
 
 # ---- 本地修改多久能在服务器上看到 ----
-for r in $(seq $REPS); do
+want visible && for r in $(seq $REPS); do
   cat $M/repo/src/m1/f1.rs > /dev/null; sleep 2
   echo "changed $r" > $W/exp/repo/src/m1/f1.rs
   t=$(date +%s%N)
@@ -107,6 +111,7 @@ done
 git -C $W/exp/repo checkout -q -- src/m1/f1.rs
 
 # ---- 写入 ----
+if want write; then
 for r in $(seq $REPS); do
   t=$(date +%s%N); dd if=/dev/urandom of=$M/w5M.$r bs=128k count=40 status=none; rec "write-5M-bs128k" "$(ms $t)"
   cmp -s $M/w5M.$r $W/exp/w5M.$r || rec "write-5M-MISMATCH" 1
@@ -115,6 +120,7 @@ for r in $(seq $REPS); do
   t=$(date +%s%N); for i in $(seq 20); do echo "line $i" >> $M/app.$r; done; rec "append-20x" "$(ms $t)"
 done
 t=$(date +%s%N); for i in $(seq 100); do echo $i > $M/repo/new$i.txt; done; rec "create-100-small" "$(ms $t)"
+fi
 
 grep -ciE "lost|timed out" $W/m.log | sed 's/^/mounter lost|timed out: /'
 pkill -f "rfs-provider.*$W"; sleep 1; pkill -f "rfs-mounter.*$W"; pkill -f "udp-delay $PROXY"

@@ -14,3 +14,5 @@ rustls = { workspace = true }
 rcgen = { workspace = true }
 ring = { workspace = true }
 iroh = { workspace = true }
+# 只用来设置 iroh 连接的初始拥塞窗口（iroh 没有转出 CubicConfig）；版本跟 iroh 用的 noq-proto 一致。
+noq-proto = "1.7"

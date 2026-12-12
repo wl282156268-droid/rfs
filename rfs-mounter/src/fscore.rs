@@ -264,7 +264,7 @@ impl Drop for InflightGuard {
 
 impl Fetcher {
     /// 取 [from, to] 中缺的块。返回 true = 文件在这期间变了（缓存已作废，调用方要重新 stat）。
-    async fn fetch(&self, path: &str, from: u64, to: u64, mtime: i64) -> Result<bool, FsErr> {
+    async fn fetch(&self, path: &str, from: u64, to: u64, mtime: i64, size: u64) -> Result<bool, FsErr> {
         let mut set = tokio::task::JoinSet::new();
         let mut c = from / MAX_RPC_BLOCKS;
         while c * MAX_RPC_BLOCKS <= to {
@@ -272,7 +272,7 @@ impl Fetcher {
             let hi = ((c + 1) * MAX_RPC_BLOCKS - 1).min(to);
             if self.missing(path, lo, hi).is_some() {
                 let (f, p) = (self.clone(), path.to_string());
-                set.spawn(async move { f.fetch_chunk(&p, c, lo, hi, mtime).await });
+                set.spawn(async move { f.fetch_chunk(&p, c, lo, hi, mtime, size).await });
             }
             c += 1;
         }
@@ -301,7 +301,7 @@ impl Fetcher {
         Some((first, last))
     }
 
-    async fn fetch_chunk(&self, path: &str, chunk: u64, lo: u64, hi: u64, mtime: i64) -> Result<bool, FsErr> {
+    async fn fetch_chunk(&self, path: &str, chunk: u64, lo: u64, hi: u64, mtime: i64, size: u64) -> Result<bool, FsErr> {
         let key = (path.to_string(), chunk);
         for _ in 0..4 {
             if self.missing(path, lo, hi).is_none() {
@@ -334,10 +334,10 @@ impl Fetcher {
             let len = ((stop - start + 1) * BLOCK) as u32;
             let op = Op::Read { path: path.to_string(), offset: start * BLOCK, len };
             match rpc_query(&self.net, op).await? {
-                Reply::Data { data, mtime_ns } => {
+                Reply::Data { data, mtime_ns, size: now_size } => {
                     let mut c = self.cache.lock().unwrap();
-                    if mtime_ns != mtime {
-                        // 文件在我们上次 stat 之后变了：丢掉旧缓存，重新来
+                    if mtime_ns != mtime || now_size != size {
+                        // 文件在我们上次 stat 之后变了（修改时间或大小不同）：丢掉旧缓存，重新来
                         c.drop_attr(path);
                         return Ok(true);
                     }
@@ -400,14 +400,14 @@ impl Core {
     pub fn apply_notice(&self, name: &str, n: Notice) {
         let mut c = self.cache.lock().unwrap();
         match n {
-            Notice::Dir { path, entries, seq } => c.apply_dir_notice(&path, entries, seq),
+            Notice::Dir { path, entries, seq, now_ns } => c.apply_dir_notice(&path, entries, seq, now_ns),
             Notice::MirrorDone { dirs, entries } => {
                 c.set_watch_on(true);
                 info!("[{name}] provider pushed its directory tree ({dirs} folders, {entries} entries); changes are pushed from now on");
             }
-            Notice::Changed { items, seq } => {
+            Notice::Changed { items, seq, now_ns } => {
                 for (path, e) in items {
-                    c.apply_change(&path, e, seq);
+                    c.apply_change(&path, e, seq, now_ns);
                 }
                 c.note_notice_seq(seq);
             }
@@ -550,12 +550,12 @@ impl Core {
                 ((last / MAX_RPC_BLOCKS + 1) * MAX_RPC_BLOCKS - 1).min(want_end).max(last)
             };
             if want_end > need_end && self.fetcher.missing(path, need_end + 1, want_end).is_some() {
-                let (f, p, m) = (self.fetcher.clone(), path.to_string(), attr.mtime_ns);
+                let (f, p, m, sz) = (self.fetcher.clone(), path.to_string(), attr.mtime_ns, attr.size);
                 tokio::spawn(async move {
-                    let _ = f.fetch(&p, need_end + 1, want_end, m).await;
+                    let _ = f.fetch(&p, need_end + 1, want_end, m, sz).await;
                 });
             }
-            if self.fetcher.fetch(path, first, need_end, attr.mtime_ns).await? {
+            if self.fetcher.fetch(path, first, need_end, attr.mtime_ns, attr.size).await? {
                 continue; // 文件变了，重新 stat
             }
 

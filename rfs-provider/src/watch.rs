@@ -30,6 +30,14 @@ const CHANGED_CHUNK: usize = 2000;
 /// inotify 只能逐个目录监视；其他平台的监视本身覆盖整棵树。
 const PER_DIR: bool = cfg!(target_os = "linux");
 
+/// 本地时间（纳秒，和文件修改时间同一个时钟）。属性是在这之前读的，所以“修改时间离它不到 2 秒”判断得偏保守。
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
 fn join(parent: &str, name: &str) -> String {
     if parent == "/" {
         format!("/{name}")
@@ -209,7 +217,7 @@ impl W {
         }
         debug!("推送 {} 项改动", items.len());
         for chunk in items.chunks(CHANGED_CHUNK) {
-            self.send(Notice::Changed { items: chunk.to_vec(), seq })?;
+            self.send(Notice::Changed { items: chunk.to_vec(), seq, now_ns: now_ns() })?;
         }
         for d in new_dirs {
             self.walk(d)?;
@@ -257,7 +265,7 @@ impl W {
                 }
             }
             if list.len() <= MIRROR_DIR_MAX {
-                self.send(Notice::Dir { path: d, entries: list, seq })?;
+                self.send(Notice::Dir { path: d, entries: list, seq, now_ns: now_ns() })?;
             }
         }
         Ok(())

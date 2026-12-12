@@ -47,6 +47,11 @@ pub fn parent_of(path: &str) -> String {
     }
 }
 
+/// 推送时文件还在被写吗：修改时间离本地端当时的时间不到 2 秒（目录不算）。
+fn busy(e: &Entry, now_ns: i64) -> bool {
+    !e.is_dir && e.mtime_ns > now_ns.saturating_sub(rfs_proto::BUSY_NS)
+}
+
 fn name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or("")
 }
@@ -61,6 +66,8 @@ struct Slot<T> {
     tick: u64,
     /// 来自推送时，推送带的写序号：服务器自己序号更大的修改的应答比它新，可以盖掉它；否则不能。
     nseq: Option<u64>,
+    /// 推送时文件还在被写（`rfs_proto::BUSY_NS`）：只用来防止旧应答盖掉它，不拿来回答查询。
+    busy: bool,
     v: T,
 }
 
@@ -167,7 +174,7 @@ impl Cache {
 
     fn slot<T>(&mut self, v: T, trusted: bool, nseq: Option<u64>) -> Slot<T> {
         self.tick += 1;
-        Slot { at: Instant::now(), trusted, tick: self.tick, nseq, v }
+        Slot { at: Instant::now(), trusted, tick: self.tick, nseq, busy: false, v }
     }
 
     // ---- 属性 ----
@@ -175,6 +182,9 @@ impl Cache {
     /// 还新鲜的属性：`Some(Some(e))` 存在，`Some(None)` 已知不存在，`None` 要去问。
     pub fn attr_fresh(&self, path: &str) -> Option<Option<Entry>> {
         if let Some(s) = self.attrs.get(path) {
+            if s.busy {
+                return None; // 推送时还在被写：去问本地端
+            }
             if s.at.elapsed() < self.ttl_for(path, s.trusted) {
                 return Some(s.v.clone());
             }
@@ -227,7 +237,9 @@ impl Cache {
                 Some(e) => self.dir_set(&parent, name_of(path), Some(e), None),
                 None => self.dir_set(&parent, name_of(path), None, None),
             }
-            if !self.attrs.get(&parent).is_some_and(|s| s.nseq.is_some_and(|n| n >= seq)) {
+            // 上一级目录的修改时间变了。推送生效时本地端会把它的新属性推过来，不用为此再问一次
+            // （否则每新建一个文件都多一个往返）；没有推送时作废，下次重新问。
+            if !self.watch_on && !self.attrs.get(&parent).is_some_and(|s| s.nseq.is_some_and(|n| n >= seq)) {
                 self.attrs.remove(&parent);
             }
         }
@@ -239,6 +251,10 @@ impl Cache {
     }
 
     fn set_attr(&mut self, path: &str, e: Option<Entry>, trusted: bool, nseq: Option<u64>) {
+        self.set_attr_busy(path, e, trusted, nseq, false);
+    }
+
+    fn set_attr_busy(&mut self, path: &str, e: Option<Entry>, trusted: bool, nseq: Option<u64>, busy: bool) {
         let changed = match (self.attrs.get(path).map(|s| &s.v), &e) {
             (Some(Some(old)), Some(new)) => old.mtime_ns != new.mtime_ns || old.size != new.size,
             (Some(Some(_)), None) => true,
@@ -247,7 +263,8 @@ impl Cache {
         if changed {
             self.invalidate_blocks(path);
         }
-        let s = self.slot(e, trusted, nseq);
+        let mut s = self.slot(e, trusted, nseq);
+        s.busy = busy;
         self.attrs.insert(path.to_string(), s);
     }
 
@@ -281,6 +298,19 @@ impl Cache {
         nseq: Option<u64>,
         since: u64,
     ) -> Arc<BTreeMap<String, Entry>> {
+        self.put_dir_busy(path, entries, trusted, nseq, since, None)
+    }
+
+    /// `now_ns`：推送时本地端的时间，用来认出正在被写的文件（见 [`busy`]）。
+    fn put_dir_busy(
+        &mut self,
+        path: &str,
+        entries: BTreeMap<String, Entry>,
+        trusted: bool,
+        nseq: Option<u64>,
+        since: u64,
+        now_ns: Option<i64>,
+    ) -> Arc<BTreeMap<String, Entry>> {
         // 列表里没有了的子项：忘掉（它们在本地已经被删了或改名了）
         if let Some(old) = self.dirs.get(path) {
             let gone: Vec<String> = old.v.keys().filter(|k| !entries.contains_key(*k)).map(|k| join(path, k)).collect();
@@ -293,7 +323,8 @@ impl Cache {
             if self.attrs.get(&child).is_some_and(|s| s.tick > since) {
                 continue;
             }
-            self.set_attr(&child, Some(e.clone()), trusted, nseq);
+            let b = now_ns.is_some_and(|n| busy(e, n));
+            self.set_attr_busy(&child, Some(e.clone()), trusted, nseq, b);
         }
         let arc = Arc::new(entries);
         let s = self.slot(arc.clone(), trusted, nseq);
@@ -336,7 +367,7 @@ impl Cache {
     // ---- 推送来的改动 ----
 
     /// 推送来的整个目录列表（目录树镜像，或者本地新出现的目录）。
-    pub fn apply_dir_notice(&mut self, path: &str, entries: BTreeMap<String, Entry>, seq: u64) {
+    pub fn apply_dir_notice(&mut self, path: &str, entries: BTreeMap<String, Entry>, seq: u64, now_ns: i64) {
         if self.stale_notice(path, seq) {
             // 服务器在这之后改过这个目录（建了 / 删了里面的东西）：整个列表不用，下次要用时重新问
             self.dirs.remove(path);
@@ -356,12 +387,12 @@ impl Cache {
             }
         }
         let tick = self.tick;
-        self.put_dir_as(path, entries, true, Some(seq), tick);
+        self.put_dir_busy(path, entries, true, Some(seq), tick, Some(now_ns));
         self.prune_mutations(seq);
     }
 
     /// 推送来的单项改动：`Some` = 新属性，`None` = 已经不存在。
-    pub fn apply_change(&mut self, path: &str, e: Option<Entry>, seq: u64) {
+    pub fn apply_change(&mut self, path: &str, e: Option<Entry>, seq: u64, now_ns: i64) {
         if self.stale_notice(path, seq) {
             return;
         }
@@ -373,7 +404,8 @@ impl Cache {
         if path != "/" {
             self.dir_set(&parent_of(path), name_of(path), e.clone(), Some(seq));
         }
-        self.set_attr(path, e, true, Some(seq));
+        let b = e.as_ref().is_some_and(|e| busy(e, now_ns));
+        self.set_attr_busy(path, e, true, Some(seq), b);
     }
 
     pub fn note_notice_seq(&mut self, seq: u64) {
@@ -490,6 +522,9 @@ mod tests {
     fn d() -> Entry {
         Entry { size: 0, mtime_ns: 1, is_dir: true, mode: 0o755, link_target: None }
     }
+    /// 推送时刻：远在测试里的修改时间之后（文件都不算“正在被写”）。
+    const OLD: i64 = 1 << 40;
+
     fn age(c: &mut Cache, p: &str, secs: u64) {
         c.attrs.get_mut(p).unwrap().at -= Duration::from_secs(secs);
     }
@@ -501,7 +536,7 @@ mod tests {
         let mut root = BTreeMap::new();
         root.insert("a.rs".to_string(), f(1, 1));
         root.insert("target".to_string(), d());
-        c.apply_dir_notice("/", root, 0);
+        c.apply_dir_notice("/", root, 0, OLD);
         assert!(c.attr_fresh("/a.rs").is_some());
         // 还没收到 MirrorDone：只信任 1 秒。拿 at 往前拨来模拟时间流逝
         age(&mut c, "/a.rs", 2);
@@ -525,23 +560,23 @@ mod tests {
     fn older_notices_do_not_undo_the_servers_own_writes() {
         let mut c = Cache::with_capacity(1 << 20);
         c.set_watch_on(true);
-        c.apply_dir_notice("/", BTreeMap::new(), 0);
+        c.apply_dir_notice("/", BTreeMap::new(), 0, OLD);
         // 服务器写了 /x（序号 5）
         c.put_mut("/x", Some(f(10, 50)), 5);
         assert_eq!(c.dir_fresh("/").unwrap()["x"].size, 10);
         // 序号 4 时读的推送说 /x 还是旧的：跳过
-        c.apply_change("/x", Some(f(5, 40)), 4);
+        c.apply_change("/x", Some(f(5, 40)), 4, OLD);
         assert_eq!(c.attr_any("/x").unwrap().size, 10);
-        c.apply_dir_notice("/", BTreeMap::new(), 4);
+        c.apply_dir_notice("/", BTreeMap::new(), 4, OLD);
         assert!(c.dir_fresh("/").is_none(), "过时的整个列表不用");
         // 序号 5 之后的推送：照用（你在本地又改了它）
-        c.apply_change("/x", Some(f(7, 60)), 6);
+        c.apply_change("/x", Some(f(7, 60)), 6, OLD);
         assert_eq!(c.attr_any("/x").unwrap().size, 7);
         // 服务器的应答（序号 6）比推送（序号 6）晚到：推送已经是同时或更晚的状态，不盖掉
         c.put_mut("/x", Some(f(10, 50)), 6);
         assert_eq!(c.attr_any("/x").unwrap().size, 7);
         // 本地删掉：负缓存
-        c.apply_change("/x", None, 7);
+        c.apply_change("/x", None, 7, OLD);
         assert!(matches!(c.attr_fresh("/x"), Some(None)));
     }
 
@@ -550,13 +585,31 @@ mod tests {
         let mut c = Cache::with_capacity(1 << 20);
         c.set_watch_on(true);
         let t = c.tick(); // 发出 stat
-        c.apply_change("/y", Some(f(2, 2)), 1); // 请求在路上时推送来了
+        c.apply_change("/y", Some(f(2, 2)), 1, OLD); // 请求在路上时推送来了
         c.put_attr_rpc("/y", Some(f(1, 1)), t); // 旧的应答
         assert_eq!(c.attr_any("/y").unwrap().size, 2);
         let t = c.tick();
-        c.apply_change("/y", None, 2); // 本地删了
+        c.apply_change("/y", None, 2, OLD); // 本地删了
         c.put_attr_rpc("/y", Some(f(2, 2)), t);
         assert!(matches!(c.attr_fresh("/y"), Some(None)));
+    }
+
+    #[test]
+    fn files_still_being_written_are_not_served_from_pushed_attributes() {
+        let mut c = Cache::with_capacity(1 << 20);
+        c.set_watch_on(true);
+        c.apply_dir_notice("/", BTreeMap::new(), 0, OLD);
+        // 推送时刚改过（还在写）：列表里有它，但属性要去问本地端
+        c.apply_change("/big", Some(f(4096, OLD - 100)), 1, OLD);
+        assert!(c.dir_fresh("/").unwrap().contains_key("big"));
+        assert!(c.attr_fresh("/big").is_none());
+        // 问回来的结果照常缓存
+        let t = c.tick();
+        c.put_attr_rpc("/big", Some(f(8192, OLD)), t);
+        assert_eq!(c.attr_fresh("/big").unwrap().unwrap().size, 8192);
+        // 早就写完的文件：直接用推送来的属性
+        c.apply_change("/old", Some(f(1, 1)), 2, OLD);
+        assert!(c.attr_fresh("/old").is_some());
     }
 
     #[test]
@@ -566,9 +619,9 @@ mod tests {
         c.put_attr_rpc("/f", Some(f(3, 1)), t);
         c.put_block("/f", 0, vec![1, 2, 3]);
         let g = c.gen("/f");
-        c.apply_change("/f", Some(f(3, 1)), 0);
+        c.apply_change("/f", Some(f(3, 1)), 0, OLD);
         assert!(c.has_block("/f", 0), "属性没变（自己写入的回声），块保留");
-        c.apply_change("/f", Some(f(4, 2)), 0);
+        c.apply_change("/f", Some(f(4, 2)), 0, OLD);
         assert!(!c.has_block("/f", 0));
         assert!(!c.put_block_gen("/f", g, 0, vec![9]), "作废之前开始取的块不能再存进去");
     }

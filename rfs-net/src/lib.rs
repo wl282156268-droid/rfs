@@ -358,10 +358,15 @@ pub async fn iroh_endpoint(
     bind: Option<SocketAddr>,
     relay_only: bool,
 ) -> Result<iroh::Endpoint> {
-    let tc = iroh::endpoint::QuicTransportConfig::builder()
+    let mut tcb = iroh::endpoint::QuicTransportConfig::builder()
         .keep_alive_interval(KEEP_ALIVE)
-        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
-        .build();
+        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
+    if let Some(w) = initial_window() {
+        let mut cc = noq_proto::congestion::CubicConfig::default();
+        cc.initial_window(w);
+        tcb = tcb.congestion_controller_factory(Arc::new(cc));
+    }
+    let tc = tcb.build();
     let b = match relay {
         RelayChoice::Default => iroh::Endpoint::builder(iroh::endpoint::presets::N0),
         _ => iroh::Endpoint::builder(iroh::endpoint::presets::Minimal),
@@ -502,10 +507,29 @@ impl rustls::server::danger::ClientCertVerifier for AnyClientCert {
     }
 }
 
+/// QUIC 的初始拥塞窗口（字节）。默认 1 MiB；环境变量 `RFS_QUIC_IW` 可改，0 = 用 QUIC 库自己的默认值（约 12 KB）。
+///
+/// 为什么改：rfs 的写入是直写，一次 128 KB 写完要等应答，链路大部分时间空着，拥塞控制把这算作“应用不够快”，
+/// 窗口不再增长；而发送节奏（pacing）按“窗口 ÷ 往返时间”的速度发。窗口停在一两百 KB 时，128 KB 光是发出去就要半个往返，
+/// 延迟 50 毫秒（往返 100 毫秒）时每次写要 2 个往返（实测 190 毫秒）。初始窗口 1 MiB 后是 1.2 个往返（120 毫秒）。
+/// 发送节奏仍然把这 1 MiB 摊开在一个往返里发，不是一下子打出去；真的丢包了，拥塞控制照常把窗口降下来。
+fn initial_window() -> Option<u64> {
+    match std::env::var("RFS_QUIC_IW").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(w) => Some(w.max(12_000)),
+        None => Some(1024 * 1024),
+    }
+}
+
 fn quinn_transport() -> Result<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.keep_alive_interval(Some(KEEP_ALIVE));
     tc.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
+    if let Some(w) = initial_window() {
+        let mut cc = quinn::congestion::CubicConfig::default();
+        cc.initial_window(w);
+        tc.congestion_controller_factory(Arc::new(cc));
+    }
     Ok(tc)
 }
 

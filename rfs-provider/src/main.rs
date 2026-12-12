@@ -673,11 +673,12 @@ impl Provider {
             Op::Read { path, offset, len } => {
                 let p = self.safe(&path)?;
                 let mut f = File::open(&p)?;
-                let mtime = mtime_ns(&f.metadata()?);
+                let md = f.metadata()?;
+                let mtime = mtime_ns(&md);
                 f.seek(SeekFrom::Start(offset))?;
                 let mut data = Vec::new();
                 f.take(len.min(MAX_READ) as u64).read_to_end(&mut data)?;
-                Ok(Reply::Data { data, mtime_ns: mtime })
+                Ok(Reply::Data { data, mtime_ns: mtime, size: md.len() })
             }
             Op::Sync { path } => {
                 let p = self.safe(&path)?;

@@ -188,8 +188,9 @@ impl Op {
 pub enum Reply {
     Stat(Entry),
     Entries(BTreeMap<String, Entry>),
-    /// `mtime_ns` 是读取这一刻文件的版本，服务器端用它判断缓存是否过期。
-    Data { data: Vec<u8>, mtime_ns: i64 },
+    /// `mtime_ns`、`size` 是读取这一刻文件的版本和大小，服务器端用它们判断缓存是否过期
+    /// （修改时间的精度可能只有几毫秒，正在被写的文件两次的修改时间可能一样，所以大小也要比）。
+    Data { data: Vec<u8>, mtime_ns: i64, size: u64 },
     /// 修改类操作成功。`dup` 为 true 表示这个序号以前已经执行过，这次只是确认。
     Done { dup: bool, entry: Option<Entry> },
     /// 你在本地改过这个文件，修改被拒绝。`saved_as`：被拒绝的写入内容放在了原文件旁边的哪个文件里
@@ -254,14 +255,21 @@ pub enum UniHead {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Notice {
     /// 目录 `path` 的完整列表（含每项属性）。
-    Dir { path: String, entries: BTreeMap<String, Entry>, seq: u64 },
+    /// `now_ns` 是本地端读取这些属性时本地的时间（和 `mtime_ns` 同一个时钟）：修改时间离它不到 [`BUSY_NS`] 的文件
+    /// 可能还在被写，服务器不缓存它的属性，用到时再问（见 `Changed`）。
+    Dir { path: String, entries: BTreeMap<String, Entry>, seq: u64, now_ns: i64 },
     /// 整棵目录树发完了。之后服务器可以长时间信任缓存（有改动本地端会推送）。
     MirrorDone { dirs: u64, entries: u64 },
     /// 这些路径在本地变了：`Some` 是新属性，`None` 是已经不存在。
-    Changed { items: Vec<(String, Option<Entry>)>, seq: u64 },
+    /// 正在被写的文件（修改时间离 `now_ns` 不到 [`BUSY_NS`]）可能只写了一半，推送到达之前服务器就去读也许会读到半截，
+    /// 所以这种文件的属性服务器不缓存，用到时再问本地端；写完 2 秒后的下一次查询结果才长期缓存。
+    Changed { items: Vec<(String, Option<Entry>)>, seq: u64, now_ns: i64 },
     /// 监视出了问题（事件丢失、监视数量超限……）：服务器清掉缓存，之后只信任 1 秒。
     Lost { reason: String },
 }
+
+/// 修改时间离推送时刻不到这么久（2 秒）的文件算“正在被写”。
+pub const BUSY_NS: i64 = 2_000_000_000;
 
 /// 超过这么多项的目录不放进镜像（单帧不能太大），服务器对它照旧按需列。
 pub const MIRROR_DIR_MAX: usize = 20_000;
