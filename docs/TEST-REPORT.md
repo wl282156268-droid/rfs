@@ -273,3 +273,73 @@ iroh 方式新版本一样（写 4.9–5.0 s，冷读 8 MB 1.3–1.4 s）。这�
 - **macOS、Windows 上的改动推送**（FSEvents、ReadDirectoryChangesW）没有实际运行；`winfs.rs` 这台机器编不了，只确认了它用到的接口没变。
 - **大目录树**：超过 30 万项时自动退回 1 秒有效期，逻辑有，没有实测。
 - **打包版**：`scripts/build.sh` 需要 Docker，这台机器没有，测的是 `cargo build --release` 的程序。
+
+---
+
+# 2026-12-12：同路径挂载（协议 v9，`988a843`、`4a51c06`）
+
+改了什么：服务器默认把每个本地端挂在**和你电脑上相同的绝对路径**（`/Users/coffee/proj` → 服务器的 `/Users/coffee/proj`），
+做不到就退回 `<挂载根目录>/<名字>`，两端日志都写明原因。两端都有 `--mount-at auto|same|name`（或 `RFS_MOUNT_AT`）：
+`same` 做不到就拒绝连接，`name` 和以前一样。命令转发两种位置都能用：同路径时不用换算，退回时照旧替换路径。
+rfs-mounter 把所有挂载点写进 `<socket>.mounts`，钩子和 shell 集成据此认出散落各处的同路径挂载。
+
+测试机：Linux x86_64，root，`cargo build --release` 编出来的程序，两端在同一台机器上。
+
+## 结果
+
+| 测试 | 结果 |
+|---|---|
+| `cargo test`（全部，含新的同路径规则 6 项） | 全部通过 |
+| `scripts/test-hook.sh`（这次装了 zsh，zsh 部分也跑了） | 69/69 |
+| **`scripts/verify-samepath.sh`（新）** | **29/29** |
+| `verify-net.sh` | 25/25，跳过 1 项（没有 iroh-relay） |
+| `verify-exec.sh` | 49/49 |
+| `verify-multiuser.sh` | 24/24（修好下面的问题之前 22/24） |
+| `verify-meta.sh`、`verify-conflicts.sh` | 通过 |
+
+`verify-samepath.sh` 怎么测的：你电脑上的项目是 `/home/coffee/proj`（本仓库的一个副本）。
+
+- **同路径**：rfs-mounter 跑在单独的 mount 命名空间里（`unshare -m`，那里 `/home` 是空的 tmpfs），所以 `/home/coffee/proj` 能真的挂在同一个路径上。
+  在服务器上通过挂载改了 `rfs-proto` 的代码（加一个测试），本地文件立刻变了；在服务器上直接在挂载里 `cargo test -p rfs-proto` 通过（约 11–16 秒，编译产物也经挂载写到本地）；
+  钩子把挂载里的程序和 `cargo test` 转到本地执行，工作目录、参数路径原样，编译错误里的位置在服务器上直接能打开；挂载目录之外的程序留在服务器上。
+  第二个名字用同一个本地目录时自动退回 `/srv/rfs/bob`；`--mount-at name` 不去建同路径目录；`--mount-at same` 做不到时拒绝连接并说明原因；
+  服务器退出后删掉了自己为同路径建的 `/home/coffee`，本地文件一个没少。
+- **退回**：rfs-mounter 和本地端在同一个命名空间里，同一路径就是源目录本身，自动退回 `/srv/rfs/coffee`；
+  转发的命令里，参数的服务器路径换成本地路径，输出里的本地路径换回服务器路径；服务器上直接和转发两种方式跑 `cargo test` 都通过。
+
+## 测试中发现并修好的问题
+
+- **同一台机器、源目录是空的时，服务器会把 FUSE 挂在本地端自己的源目录上**（`988a843` 引入，`4a51c06` 修好）。
+  同一路径存在、为空、又归你，检查都过了，于是挂了上去，本地端读到自己的挂载就卡住（`verify-multiuser.sh` 两项失败就是这个）。
+  修法：本地端把源目录的设备号和 inode 告诉服务器，已存在的目标和它相同就退回，并写明“就是你电脑上的源目录本身”。新增 B4 一项专门测这个。
+
+## 云端环境能不能当服务器（挂载你的电脑）
+
+在这次用的云端环境里试了：
+
+- **FUSE 能用**：以 root 运行，有 `/dev/fuse`，上面的测试就是在这里挂载的。
+- **你的电脑连不进来**：
+  - UDP 出不去：只有发到 8.8.8.8:53 的 DNS 有回应，发往公共 STUN 服务器的 UDP 没有回应，所以打洞不可能；
+  - 中继被拦：rfs-mounter 用默认的 n0 公共中继启动，它确实经出站代理去连了 `*.relay.n0.iroh.link` 和 `dns.iroh.link`，但都被这个环境的网络设置拒绝（403），
+    启动横幅如实提示“还没连上中继”；
+  - 也没有公网地址可以直连。
+- 要让它能用，至少需要在环境的网络设置里放行中继的域名（或者在一个放行的域名上自建 iroh-relay，用 `--relay https://…` 指向它）。
+  另外这个代理会重新签发 TLS 证书，iroh 能不能接受这种证书没有验证过，放行后还要再试一次。
+
+## 和 NAS 搭配
+
+- **本地端放在一台挂着 NAS 的 Mac 上**（NAS 用 SMB / NFS 挂在 Mac 上，`rfs-provider` 导出那个目录）：不用在 NAS 上装任何东西；
+  但每次读写多走一段 Mac ↔ NAS 的网络，改动推送依赖 Mac 对网络盘的文件变化通知（SMB / NFS 上往往不完整，推送不全时 rfs 会退回“属性只信任 1 秒”），
+  转发到本地执行的命令跑在 Mac 上。Mac 要一直开着。
+- **本地端直接跑在 NAS 上**（大多数 NAS 是 Linux，用静态编译的 Linux 版 `rfs-provider`）：少一跳，inotify 推送完整，NAS 一般常开；
+  代价是转发到本地执行的命令会跑在 NAS 的 CPU 上，通常很弱，所以适合只共享文件、不加 `--exec`，或只放行轻量命令。
+- 同路径挂载两种都适用：服务器上会出现和 Mac（或 NAS）上一样的路径，例如 `/Volumes/nas/proj` 或 `/volume1/proj`；
+  `/Volumes`、`/volume1` 不在默认允许新建的位置里，需要 `RFS_SAME_PATH_ROOTS=/Users:/home:/Volumes` 或让管理员先建好目录，否则会退回 `~/rfs/<名字>`。
+- 这次没有做任何 NAS 专门的改动，也没有在 NAS 上测过（musl 静态版本仍是“没验证”）。
+
+## 这次没能测的
+
+- **macOS 服务器上的同路径**：代码和 Linux 共用，但 macOS 上没有跑过（`/Users` 下建目录、FUSE-T 挂在任意路径）。
+- **普通用户（非 root）运行 rfs-mounter 时的同路径**：权限规则有单元测试，端到端只在 root 下跑过。
+- **一台机器上“在挂载里继续开发 rfs”**：两端在同一台机器、同一个命名空间时同路径必然退回 `~/rfs/<名字>`；
+  想在一台机器上也用同路径，要把 rfs-mounter 放进单独的 mount 命名空间或容器，就像 `verify-samepath.sh` 那样。
