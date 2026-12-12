@@ -76,6 +76,8 @@
 - **改动推送（v8）**：provider 的 `watch.rs` 每次连接新开监视，先发整棵树（`Notice::Dir` … `MirrorDone`），再发 `Changed`；
   帧里带 `applied_seq`，服务器用它跳过比自己修改旧的推送（`cache.rs` 的 `mut_seq`、`nseq`、`tick`），不要去掉这层判断，
   否则推送和写入应答交错时缓存会退回旧属性并被信任 60 秒。推送只缩短往返，不能成为正确性的唯一来源：出问题发 `Lost`，服务器退回 1 秒有效期。
+  推送时修改时间离本地端当时不到 2 秒（`BUSY_NS`）的文件可能还在写：到修改时间满 2 秒前不拿推送的属性回答查询（`busy_until`），
+  之后照常信任；读到的 `Reply::Data` 带大小和修改时间，和缓存不符就重新查属性。
   忽略规则（`rfs_proto::IgnoreRules`、`DEFAULT_IGNORE`）只影响推送和预读；`--exclude` 才是隐藏路径（provider 的 `join_checked`）。
 - **连接层**在 `rfs-net`：`Conn` / `SendS` / `RecvS` 把 iroh 和 quinn 包成一样的接口，上层（`net.rs`、`exec.rs`、provider）不直接用 quinn 或 iroh。
   iroh 的 `proxy_from_env` 不看 `NO_PROXY`：自建中继在 `NO_PROXY` 里时不要开代理（`relay_bypasses_proxy`）。连接、配对、四个安全修复的端到端测试是 `scripts/verify-net.sh`。

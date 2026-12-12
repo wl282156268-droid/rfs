@@ -16,7 +16,7 @@
 set -u
 . "$(dirname "$0")/lib-rfs.sh"
 need_fuse
-DELAY=${DELAY:-0}
+DELAY=${DELAY:-0}   # 单向延迟毫秒；JITTER=毫秒：每个包的延迟在 DELAY±JITTER 之间随机（会乱序，类似 netem）
 REPS=${REPS:-3}
 OUT=${OUT:-/tmp/bench-latency.tsv}
 W=/tmp/bl; PORT=7311; PROXY=7312
@@ -42,6 +42,9 @@ mkdir -p $W/exp/repo && (
   done
   mkdir -p target/debug/deps && for f in $(seq 300); do echo o > target/debug/deps/o$f.o; done
   echo target/ > .gitignore
+  # 隔 2 秒再提交：否则文件和索引在同一时刻写成，git 认为它们“可能改过”（racy），第一次 status 要把每个文件都读一遍，
+  # 这和网络无关，真实仓库里很少见
+  sleep 2
   git add -A && git commit -qm init
 )
 git config --global --add safe.directory '*' 2>/dev/null
@@ -63,7 +66,7 @@ fi
 "$MOUNTER" $MFLAGS 127.0.0.1:$PORT $W/mnt > $W/m.log 2>&1 &
 code=$(pair_code --name b) || { cat $W/m.log; exit 1; }
 if [ "$DELAY" != 0 ]; then
-  /tmp/udp-delay $PROXY 127.0.0.1:$PORT "$DELAY" > /dev/null 2>&1 &
+  /tmp/udp-delay $PROXY 127.0.0.1:$PORT "$DELAY" 0 "${JITTER:-0}" > /dev/null 2>&1 &
   if [ "$RFS_TEST_MODE" = quic ]; then
     code=$(echo "$code" | sed "s#rfs://\([^@]*@\)\?[^/:\#]*:$PORT#rfs://\110.77.0.1:$PROXY#")
   else
@@ -91,6 +94,11 @@ t=$(date +%s%N); n=$(find $M/repo -type f | wc -l); rec "find-first($n files)" "
 for r in $(seq $REPS); do
   sleep 2   # 超过旧版本的 1 秒属性有效期
   t=$(date +%s%N); find $M/repo -type f > /dev/null; rec "find-again" "$(ms $t)"
+done
+# 只扫源代码目录（推送来的目录树能直接回答；上面的 find 还包括默认不推送的 .git/objects 和 target）
+for r in $(seq $REPS); do
+  sleep 2
+  t=$(date +%s%N); find $M/repo/src -type f > /dev/null; rec "find-src-again" "$(ms $t)"
 done
 t=$(date +%s%N); git -C $M/repo status --porcelain > $W/gs.txt; rec "git-status-first" "$(ms $t)"
 for r in $(seq $REPS); do

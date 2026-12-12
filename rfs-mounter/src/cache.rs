@@ -47,9 +47,11 @@ pub fn parent_of(path: &str) -> String {
     }
 }
 
-/// 推送时文件还在被写吗：修改时间离本地端当时的时间不到 2 秒（目录不算）。
-fn busy(e: &Entry, now_ns: i64) -> bool {
-    !e.is_dir && e.mtime_ns > now_ns.saturating_sub(rfs_proto::BUSY_NS)
+/// 推送时文件可能还在被写：修改时间离本地端当时的时间不到 2 秒（目录不算）。
+/// 返回到什么时候为止不拿推送来的属性回答查询：修改时间满 2 秒以后。之后文件再被写，本地端会再推送。
+fn busy_until(e: &Entry, now_ns: i64) -> Option<Instant> {
+    let left = e.mtime_ns.saturating_add(rfs_proto::BUSY_NS).saturating_sub(now_ns);
+    (!e.is_dir && left > 0).then(|| Instant::now() + std::time::Duration::from_nanos(left as u64))
 }
 
 fn name_of(path: &str) -> &str {
@@ -66,8 +68,8 @@ struct Slot<T> {
     tick: u64,
     /// 来自推送时，推送带的写序号：服务器自己序号更大的修改的应答比它新，可以盖掉它；否则不能。
     nseq: Option<u64>,
-    /// 推送时文件还在被写（`rfs_proto::BUSY_NS`）：只用来防止旧应答盖掉它，不拿来回答查询。
-    busy: bool,
+    /// 推送时文件可能还在被写（`rfs_proto::BUSY_NS`）：到这个时间之前只用来防止旧应答盖掉它，不拿来回答查询。
+    busy: Option<Instant>,
     v: T,
 }
 
@@ -174,7 +176,7 @@ impl Cache {
 
     fn slot<T>(&mut self, v: T, trusted: bool, nseq: Option<u64>) -> Slot<T> {
         self.tick += 1;
-        Slot { at: Instant::now(), trusted, tick: self.tick, nseq, busy: false, v }
+        Slot { at: Instant::now(), trusted, tick: self.tick, nseq, busy: None, v }
     }
 
     // ---- 属性 ----
@@ -182,8 +184,8 @@ impl Cache {
     /// 还新鲜的属性：`Some(Some(e))` 存在，`Some(None)` 已知不存在，`None` 要去问。
     pub fn attr_fresh(&self, path: &str) -> Option<Option<Entry>> {
         if let Some(s) = self.attrs.get(path) {
-            if s.busy {
-                return None; // 推送时还在被写：去问本地端
+            if s.busy.is_some_and(|t| Instant::now() < t) {
+                return None; // 推送时可能还在被写：去问本地端
             }
             if s.at.elapsed() < self.ttl_for(path, s.trusted) {
                 return Some(s.v.clone());
@@ -251,10 +253,10 @@ impl Cache {
     }
 
     fn set_attr(&mut self, path: &str, e: Option<Entry>, trusted: bool, nseq: Option<u64>) {
-        self.set_attr_busy(path, e, trusted, nseq, false);
+        self.set_attr_busy(path, e, trusted, nseq, None);
     }
 
-    fn set_attr_busy(&mut self, path: &str, e: Option<Entry>, trusted: bool, nseq: Option<u64>, busy: bool) {
+    fn set_attr_busy(&mut self, path: &str, e: Option<Entry>, trusted: bool, nseq: Option<u64>, busy: Option<Instant>) {
         let changed = match (self.attrs.get(path).map(|s| &s.v), &e) {
             (Some(Some(old)), Some(new)) => old.mtime_ns != new.mtime_ns || old.size != new.size,
             (Some(Some(_)), None) => true,
@@ -301,7 +303,7 @@ impl Cache {
         self.put_dir_busy(path, entries, trusted, nseq, since, None)
     }
 
-    /// `now_ns`：推送时本地端的时间，用来认出正在被写的文件（见 [`busy`]）。
+    /// `now_ns`：推送时本地端的时间，用来认出可能正在被写的文件（见 [`busy_until`]）。
     fn put_dir_busy(
         &mut self,
         path: &str,
@@ -323,7 +325,7 @@ impl Cache {
             if self.attrs.get(&child).is_some_and(|s| s.tick > since) {
                 continue;
             }
-            let b = now_ns.is_some_and(|n| busy(e, n));
+            let b = now_ns.and_then(|n| busy_until(e, n));
             self.set_attr_busy(&child, Some(e.clone()), trusted, nseq, b);
         }
         let arc = Arc::new(entries);
@@ -404,7 +406,7 @@ impl Cache {
         if path != "/" {
             self.dir_set(&parent_of(path), name_of(path), e.clone(), Some(seq));
         }
-        let b = e.as_ref().is_some_and(|e| busy(e, now_ns));
+        let b = e.as_ref().and_then(|e| busy_until(e, now_ns));
         self.set_attr_busy(path, e, true, Some(seq), b);
     }
 
@@ -610,6 +612,11 @@ mod tests {
         // 早就写完的文件：直接用推送来的属性
         c.apply_change("/old", Some(f(1, 1)), 2, OLD);
         assert!(c.attr_fresh("/old").is_some());
+        // 修改时间满 2 秒以后（本地端没再推送新的属性）：推送来的属性又可以用了
+        c.apply_change("/soon", Some(f(7, OLD - rfs_proto::BUSY_NS + 30_000_000)), 3, OLD);
+        assert!(c.attr_fresh("/soon").is_none());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(c.attr_fresh("/soon").unwrap().unwrap().size, 7);
     }
 
     #[test]
