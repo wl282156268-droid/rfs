@@ -12,11 +12,11 @@
 #     iroh 方式的连接码里是服务器的真实地址；CODEFIX 是一个把连接码里的地址换成代理地址的小工具
 #     （参数：<连接码> <地址>，输出新连接码；用 rfs_proto::decode_code / encode_code 几行就能写）。
 #   REPS=3（每项重复次数）  OUT=结果文件（追加 TSV：模式 延迟 项目 毫秒）
-#   ONLY=cold,scan,visible,write（只测其中几组，默认全测）
+#   ONLY=cold,scan,visible,write（只测其中几组，默认全测）  COLD_SIZES="1 8"（冷读哪几种大小，MB）
 set -u
 . "$(dirname "$0")/lib-rfs.sh"
 need_fuse
-DELAY=${DELAY:-0}   # 单向延迟毫秒；JITTER=毫秒：每个包的延迟在 DELAY±JITTER 之间随机（会乱序，类似 netem）
+DELAY=${DELAY:-0}   # 单向延迟毫秒；JITTER=毫秒：每个包的延迟在 DELAY±JITTER 之间随机（会乱序，类似 netem）；LOSS=丢包百分比
 REPS=${REPS:-3}
 OUT=${OUT:-/tmp/bench-latency.tsv}
 W=/tmp/bl; PORT=7311; PROXY=7312
@@ -31,7 +31,7 @@ rec(){ printf '%s\t%s\t%s\t%s\n' "$RFS_TEST_MODE" "$DELAY" "$1" "$2" | tee -a "$
 
 # ---- 测试数据：大文件若干份（每份只冷读一次）、一个像代码仓库的目录树 ----
 want cold && for r in $(seq $REPS); do
-  for s in 1 8 100; do head -c ${s}M /dev/urandom > $W/exp/f${s}M.$r; done
+  for s in ${COLD_SIZES:-1 8 100}; do head -c ${s}M /dev/urandom > $W/exp/f${s}M.$r; done
 done
 mkdir -p $W/exp/repo && (
   cd $W/exp/repo && git init -q && git config user.email t@t && git config user.name t
@@ -66,7 +66,7 @@ fi
 "$MOUNTER" $MFLAGS 127.0.0.1:$PORT $W/mnt > $W/m.log 2>&1 &
 code=$(pair_code --name b) || { cat $W/m.log; exit 1; }
 if [ "$DELAY" != 0 ]; then
-  /tmp/udp-delay $PROXY 127.0.0.1:$PORT "$DELAY" 0 "${JITTER:-0}" > /dev/null 2>&1 &
+  /tmp/udp-delay $PROXY 127.0.0.1:$PORT "$DELAY" "${LOSS:-0}" "${JITTER:-0}" > /dev/null 2>&1 &
   if [ "$RFS_TEST_MODE" = quic ]; then
     code=$(echo "$code" | sed "s#rfs://\([^@]*@\)\?[^/:\#]*:$PORT#rfs://\110.77.0.1:$PROXY#")
   else
@@ -82,7 +82,7 @@ M=$W/mnt/b
 
 # ---- 冷读 ----
 want cold && for r in $(seq $REPS); do
-  for s in 1 8 100; do
+  for s in ${COLD_SIZES:-1 8 100}; do
     t=$(date +%s%N); cat $M/f${s}M.$r > /dev/null; rec "cold-read-${s}M" "$(ms $t)"
     cmp -s $M/f${s}M.$r $W/exp/f${s}M.$r || rec "cold-read-${s}M-MISMATCH" 1
   done

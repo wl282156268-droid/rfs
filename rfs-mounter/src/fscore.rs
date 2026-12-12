@@ -13,8 +13,9 @@ use lru::LruCache;
 use rfs_proto::{Code, Entry, IgnoreRules, Notice, Op, Reply, SetTime, MAX_STAT_MANY};
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, Semaphore};
 use tracing::{debug, info, warn};
 
@@ -34,6 +35,11 @@ const RA_MAX: u64 = 64;
 const MAX_RPC_BLOCKS: u64 = 8;
 /// 同时在途的读 RPC 上限（全部文件合计）。8 个 1MB 的请求同时在途，延迟 50 毫秒时也能把带宽用满。
 const MAX_READS_IN_FLIGHT: usize = 16;
+/// 预读最多领先要读的位置几段（每段 MAX_RPC_BLOCKS 块）。网络很差时会自动减少，见 [`Fetcher::adjust_ahead`]。
+const AHEAD_MAX: u64 = RA_MAX / MAX_RPC_BLOCKS;
+/// 一个读请求超过这个时间才回来：带宽不够分，预读段数减半；不到 FAST_READ：加一段。
+const SLOW_READ: Duration = Duration::from_secs(4);
+const FAST_READ: Duration = Duration::from_secs(1);
 /// 同时在途的批量 stat 请求上限。
 const MAX_STAT_BATCHES: usize = 4;
 
@@ -246,6 +252,9 @@ struct Fetcher {
     cache: Arc<Mutex<Cache>>,
     inflight: Arc<Mutex<HashMap<(String, u64), watch::Receiver<bool>>>>,
     slots: Arc<Semaphore>,
+    /// 预读最多领先几段。丢包严重、带宽只有每秒几百 KB 时，同时取 8 段会让每段都慢到超过 READ_DEADLINE（应用看到 EIO），
+    /// 所以按读请求的耗时增减：慢了减半，快了加一（类似拥塞控制的加性增、乘性减）。
+    ahead: Arc<AtomicU64>,
 }
 
 /// 正在取的段：结束时（成功、失败或被取消）从表里去掉，并叫醒在等它的读请求。
@@ -263,6 +272,17 @@ impl Drop for InflightGuard {
 }
 
 impl Fetcher {
+    fn adjust_ahead(&self, took: Option<Duration>) {
+        let _ = self.ahead.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |a| {
+            Some(match took {
+                None => 0,
+                Some(t) if t > SLOW_READ => a / 2,
+                Some(t) if t < FAST_READ => (a + 1).min(AHEAD_MAX),
+                Some(_) => a,
+            })
+        });
+    }
+
     /// 取 [from, to] 中缺的块。返回 true = 文件在这期间变了（缓存已作废，调用方要重新 stat）。
     async fn fetch(&self, path: &str, from: u64, to: u64, mtime: i64, size: u64) -> Result<bool, FsErr> {
         let mut set = tokio::task::JoinSet::new();
@@ -333,7 +353,10 @@ impl Fetcher {
             let gen = self.cache.lock().unwrap().gen(path);
             let len = ((stop - start + 1) * BLOCK) as u32;
             let op = Op::Read { path: path.to_string(), offset: start * BLOCK, len };
-            match rpc_query(&self.net, op).await? {
+            let t0 = Instant::now();
+            let reply = rpc_query(&self.net, op).await;
+            self.adjust_ahead(reply.is_ok().then(|| t0.elapsed()));
+            match reply? {
                 Reply::Data { data, mtime_ns, size: now_size } => {
                     let mut c = self.cache.lock().unwrap();
                     if mtime_ns != mtime || now_size != size {
@@ -376,6 +399,7 @@ impl Core {
                 cache: cache.clone(),
                 inflight: Arc::new(Mutex::new(HashMap::new())),
                 slots: Arc::new(Semaphore::new(MAX_READS_IN_FLIGHT)),
+                ahead: Arc::new(AtomicU64::new(AHEAD_MAX)),
             },
             stats: Arc::new(StatBatch { net: net.clone(), q: Mutex::new((Vec::new(), 0)) }),
             net,
@@ -549,6 +573,8 @@ impl Core {
             } else {
                 ((last / MAX_RPC_BLOCKS + 1) * MAX_RPC_BLOCKS - 1).min(want_end).max(last)
             };
+            // 预读不超过当前允许的段数（网络很差时为 0：只取要读的这段）
+            let want_end = want_end.min(need_end + self.fetcher.ahead.load(Ordering::Relaxed) * MAX_RPC_BLOCKS);
             if want_end > need_end && self.fetcher.missing(path, need_end + 1, want_end).is_some() {
                 let (f, p, m, sz) = (self.fetcher.clone(), path.to_string(), attr.mtime_ns, attr.size);
                 tokio::spawn(async move {

@@ -139,6 +139,7 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | `RFS_CACHE_MB` | 256 | 每个名字的块缓存上限（MB） |
 | `RFS_ATTR_TTL` | 60 | 本地端推送开着时，属性和目录列表可信任的秒数（推送没开时固定 1 秒） |
 | `RFS_QUIC_IW` | 1048576 | QUIC 初始拥塞窗口（字节，两端都读）；`0` 用库默认值（约 12 KB），高延迟下每次写入会多等一个往返 |
+| `RFS_QUIC_REORDER_T` | 1.5 | QUIC 判丢包的时间阈值（往返的倍数，两端都读）；按包数判丢包的阈值 `RFS_QUIC_REORDER` 默认 1000，最小 3 |
 | `RFS_ALLOW_OTHER` | 不开 | macOS：允许其他用户访问挂载点 |
 | `RFS_MOUNT_OPTS` | — | macOS：额外的挂载选项（逗号分隔，试验用） |
 | `RFS_EXEC_SOCK` / `RFS_EXEC_SOCK_MODE` | `/tmp/rfs-exec-<uid>.sock` / `600` | 命令转发 socket 的路径和权限（root 运行、别的用户用时设 `666`） |
@@ -151,7 +152,7 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | `RFS_SHIM_FORCE` | — | macOS：给系统目录里的这些命令也生成代理（如 `git,python3`） |
 | `RFS_NO_PROXIES` | — | macOS / Windows：不生成代理 |
 
-**rfs-provider**：`RFS_LOG`（日志级别）、`RFS_NAME`（同 `--name`）、`RFS_PIN`（同 `--pin`，直连方式）、`RFS_QUIC_IW`（同上）。
+**rfs-provider**：`RFS_LOG`（日志级别）、`RFS_NAME`（同 `--name`）、`RFS_PIN`（同 `--pin`，直连方式）、`RFS_QUIC_IW`、`RFS_QUIC_REORDER_T`（同上）。
 `RFS_TEST_RELAY_ONLY=1` 只用于测试：强制只走中继，不打洞。
 
 **服务器上的 rfs-run 和 shell**

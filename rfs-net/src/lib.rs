@@ -366,6 +366,12 @@ pub async fn iroh_endpoint(
         cc.initial_window(w);
         tcb = tcb.congestion_controller_factory(Arc::new(cc));
     }
+    if let Some(n) = packet_threshold() {
+        tcb = tcb.packet_threshold(n);
+    }
+    if let Some(t) = time_threshold() {
+        tcb = tcb.time_threshold(t);
+    }
     let tc = tcb.build();
     let b = match relay {
         RelayChoice::Default => iroh::Endpoint::builder(iroh::endpoint::presets::N0),
@@ -530,7 +536,30 @@ fn quinn_transport() -> Result<quinn::TransportConfig> {
         cc.initial_window(w);
         tc.congestion_controller_factory(Arc::new(cc));
     }
+    if let Some(n) = packet_threshold() {
+        tc.packet_threshold(n);
+    }
+    if let Some(t) = time_threshold() {
+        tc.time_threshold(t);
+    }
     Ok(tc)
+}
+
+/// QUIC 判定丢包的规则：主要按时间——一个包发出 1.5 个往返还没被确认、而它后面发的包已经确认了，才算丢了
+/// （QUIC 默认 1.125 个往返，或者后面已经有 3 个包被确认）。环境变量 `RFS_QUIC_REORDER_T` 可改倍数。
+///
+/// 为什么改：网络让包乱序时（比如 `tc netem delay 50ms 10ms` 的抖动，或者多条路径的移动网络），默认规则把乱序当成丢包，
+/// 每次都重传、把拥塞窗口减半。延迟 50±10 毫秒时写 5 MB 要 57–115 秒、还会超时出错（文档里“每次写约 1 秒”就是它）；
+/// 改了以后 4.9 秒，和不乱序时一样。真丢包 1% 时两种规则测出来差不多（见 docs/perf/write-read-report.md 第 11 节）。
+fn time_threshold() -> Option<f32> {
+    let t = std::env::var("RFS_QUIC_REORDER_T").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.5);
+    Some(t.max(1.125))
+}
+
+/// 按包数判丢包的阈值：设得很大，等于只按时间判（见 [`time_threshold`]）。环境变量 `RFS_QUIC_REORDER` 可改，最小 3（QUIC 默认）。
+fn packet_threshold() -> Option<u32> {
+    let n = std::env::var("RFS_QUIC_REORDER").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1000);
+    Some(n.max(3))
 }
 
 /// 直连 QUIC 服务器端点。返回端点和服务器证书指纹（十六进制）。
