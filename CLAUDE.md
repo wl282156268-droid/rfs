@@ -86,6 +86,11 @@
 - **认证**（`rfs-mounter/src/auth.rs`）：服务器只接受配对过的电脑。身份 = iroh 公钥（直连方式是客户端证书 DER 的 SHA-256）。
   `<RFS_IDENTITY_DIR>/authorized` 一行一台：`<身份hex> <名字> <主人|->`，每次连接都重新读；一次性口令在 `pair/`，文件名是口令哈希，用 rename 占用保证只用一次。
   名字归属：另一台电脑不能用已配对给别人的名字（拒绝新连接，不挤掉旧的）；同一台电脑可以加新名字（主人沿用）。不要退回“名字即身份”。
+- **挂载位置（v9，`--mount-at`）**：默认把每个名字挂在和本地相同的绝对路径（`Hello.local_root`），做不到退回 `<mount-root>/<名字>`。
+  这个路径是**对端说了算**的，所有检查都在 `rfs-mounter/src/mountpath.rs::plan`：绝对路径、不含 `.`/`..`/以 `.` 开头的段、深度≥2、只跟随 root 的符号链接、
+  已有目标必须是主人或 root 的空目录且不是挂载点、只在主人自己的目录或 `RFS_SAME_PATH_ROOTS`（默认 `/Users:/home`）下新建、不与根目录和别的挂载点重叠。放宽这些检查前要三思。
+  钩子靠 `<RFS_EXEC_SOCK>.mounts`（`exec.rs::write_mounts`，hub 的挂载点一变就重写）认出散落各处的同路径挂载；`rfs_hook.c` 和 `shell/init.*` 的 `__rfs_in_mount` 读同一份清单，只信主人或 root 的普通文件。
+  Windows 服务端不支持同路径（`same` 会被拒绝），已写进 README 平台表。
 - **挂载点只给主人访问**（`fusefs.rs::may_access`）：除了 init/destroy/forget，每个 FUSE 操作开头都要检查 `req.uid()` 是主人或 root；属性里的 uid/gid 用主人的，不用请求者的。新增 FUSE 操作时别漏了这个检查。
 - **修改类操作带基准版本**：写入、截断（`SetLen`）、改时间都带 `base_mtime_ns`，本地改过就返回 Conflict（服务器上是 ESTALE），不能覆盖用户的本地修改。
 - **重命名检查符号链接**（provider `check_links_after_move`）：挪动后会指到导出目录外的相对链接（含目录里的），这次重命名拒绝。

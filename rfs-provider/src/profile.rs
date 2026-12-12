@@ -16,6 +16,8 @@ pub struct Profile {
     pub exec_max: Option<String>,
     pub ignore: Option<String>,
     pub exclude: Option<String>,
+    /// `--mount-at`（只记 auto 以外的值）。
+    pub mount_at: Option<String>,
 }
 
 /// FNV-1a 64 位。只用来给文件起名：和 Rust 版本无关，升级后仍然找得到。
@@ -50,6 +52,7 @@ impl Profile {
             ("--exec-max", &self.exec_max),
             ("--ignore", &self.ignore),
             ("--exclude", &self.exclude),
+            ("--mount-at", &self.mount_at),
         ] {
             if let Some(x) = val {
                 v.push(flag.to_string());
@@ -69,6 +72,7 @@ impl Profile {
             ("exec_max", &self.exec_max),
             ("ignore", &self.ignore),
             ("exclude", &self.exclude),
+            ("mount_at", &self.mount_at),
         ] {
             if let Some(x) = v {
                 s.push_str(&format!("{k}={x}\n"));
@@ -88,6 +92,7 @@ impl Profile {
             exec_max: None,
             ignore: None,
             exclude: None,
+            mount_at: None,
         };
         for line in text.lines() {
             let line = line.trim_end();
@@ -105,6 +110,7 @@ impl Profile {
                 "exec_max" => p.exec_max = Some(v),
                 "ignore" => p.ignore = Some(v),
                 "exclude" => p.exclude = Some(v),
+                "mount_at" => p.mount_at = Some(v),
                 _ => {} // 以后版本加的键，旧版本忽略
             }
         }
@@ -159,6 +165,7 @@ mod tests {
             exec_max: Some("8".into()),
             ignore: None,
             exclude: Some("secrets".into()),
+            mount_at: Some("name".into()),
         };
         assert!(load_in(&dir, root).is_none());
         save_in(&dir, root, &p).unwrap();
@@ -173,6 +180,7 @@ mod tests {
                 "--exec-deny".into(), "rm,git".into(),
                 "--exec-max".into(), "8".into(),
                 "--exclude".into(), "secrets".into(),
+                "--mount-at".into(), "name".into(),
             ]
         );
         // 覆盖保存
@@ -189,7 +197,7 @@ mod tests {
     fn rejects_unreadable_and_newlines() {
         let dir = tmp("bad");
         let root = Path::new("/r");
-        let p = Profile { url: "rfs://h".into(), root: "/r\nx".into(), exec_allow: None, exec_deny: None, exec_env: None, exec_max: None, ignore: None, exclude: None };
+        let p = Profile { url: "rfs://h".into(), root: "/r\nx".into(), exec_allow: None, exec_deny: None, exec_env: None, exec_max: None, ignore: None, exclude: None, mount_at: None };
         assert!(save_in(&dir, root, &p).is_err());
         // 缺少必需的键、格式错误：当作没有记录
         std::fs::create_dir_all(&dir).unwrap();

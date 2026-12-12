@@ -19,6 +19,9 @@
  *          对照表由 `rfs-run setup` 找好写进 RFS_HOOK_SHELLS；没有对照表时什么都不换。
  * 环境变量：
  *   RFS_HOOK_ROOT     rfs 挂载根目录；没有设置就什么都不拦截
+ *   RFS_HOOK_MOUNTS   挂载清单文件（rfs-mounter 写的，一行一个挂载点，同路径挂载的目录散在各处，靠它认）；
+ *                     没设置时依次找 $RFS_EXEC_SOCK.mounts、/tmp/rfs-exec-<自己的 uid>.sock.mounts、/tmp/rfs-exec-0.sock.mounts。
+ *                     只认属于自己或 root 的文件
  *   RFS_RUN_BIN       rfs-run 的路径（代理目录里那份以 rfs-run 命名的 rfs-mounter）
  *   RFS_HOOK_SKIP     追加：这些命令名永远不拦截（逗号分隔）
  *   RFS_HOOK_DISABLE  设置了就整个关闭
@@ -37,6 +40,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -160,7 +164,40 @@ static int is_skipped(const char *base) {
     return in_skip_env(base);
 }
 
-/* 当前工作目录是否严格位于挂载根目录之内（挂载根目录本身不算：那里面没有“名字”） */
+/* cwd 是不是 dir 本身或在它里面（dir 不带结尾的 /） */
+static int path_under(const char *cwd, const char *dir, size_t dl) {
+    while (dl > 1 && dir[dl - 1] == '/') dl--;
+    if (dl == 0 || dir[0] != '/') return 0;
+    if (strncmp(cwd, dir, dl) != 0) return 0;
+    return cwd[dl] == '/' || cwd[dl] == 0;
+}
+
+/* 在挂载清单文件里找包含 cwd 的挂载点。文件不存在、不属于自己或 root、太大，都当作没有 */
+static int in_mounts_file(const char *file, const char *cwd) {
+    int fd = open(file, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    char buf[16384];
+    ssize_t n = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (st.st_uid == geteuid() || st.st_uid == 0) &&
+        st.st_size < (off_t)sizeof buf)
+        n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *line = buf;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        if (len > 1 && path_under(cwd, line, len)) return 1;
+        if (!nl) break;
+        line = nl + 1;
+    }
+    return 0;
+}
+
+/* 当前工作目录是否在 rfs 挂载里：严格位于挂载根目录之内（挂载根目录本身不算：那里面没有“名字”），
+ * 或者在挂载清单里的某个挂载点里（挂载点本身也算：同路径挂载时它就是项目目录） */
 static int cwd_in_mount(void) {
     const char *root = getenv("RFS_HOOK_ROOT");
     if (!root || !*root) return 0;
@@ -168,8 +205,19 @@ static int cwd_in_mount(void) {
     if (!getcwd(cwd, sizeof cwd)) return 0;
     size_t rl = strlen(root);
     while (rl > 1 && root[rl - 1] == '/') rl--;
-    if (strncmp(cwd, root, rl) != 0) return 0;
-    return cwd[rl] == '/';
+    if (strncmp(cwd, root, rl) == 0 && cwd[rl] == '/') return 1;
+
+    const char *mf = getenv("RFS_HOOK_MOUNTS");
+    if (mf && *mf) return in_mounts_file(mf, cwd);
+    char f[PATH_MAX];
+    const char *sock = getenv("RFS_EXEC_SOCK");
+    if (sock && *sock) {
+        snprintf(f, sizeof f, "%s.mounts", sock);
+        return in_mounts_file(f, cwd);
+    }
+    snprintf(f, sizeof f, "/tmp/rfs-exec-%ld.sock.mounts", (long)geteuid());
+    if (in_mounts_file(f, cwd)) return 1;
+    return geteuid() != 0 && in_mounts_file("/tmp/rfs-exec-0.sock.mounts", cwd);
 }
 
 /* 要拦截就返回 rfs-run 的路径，否则返回 NULL */

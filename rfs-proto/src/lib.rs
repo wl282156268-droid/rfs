@@ -25,7 +25,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 ///     连接上的单向流先发一帧 [`UniHead`] 说明用途。
 /// v4：`Hello` 增加 `exec_allow`（本地端允许服务器在本地执行的命令白名单）；新增 `Op::Exec`（在本地电脑上执行命令，
 ///     输出实时回传）以及配套的 `ExecIn` / `ExecOut`；`rfs-run` 与 `rfs-mounter` 之间的 `ShimRequest`。
-pub const PROTO_VERSION: u32 = 8;
+/// v9：同路径挂载。`Hello` 增加 `local_root`（本地导出目录的绝对路径）、`local_win`、`mount_at`（挂载位置的选择），
+///     服务器默认把目录挂在和本地相同的路径上，做不到时退回 `<挂载根目录>/<名字>`；新增 `Op::Note`（服务器告诉本地端一句话，
+///     比如实际挂载在哪里）。
+pub const PROTO_VERSION: u32 = 9;
 /// 命令输出每一帧的最大字节数。
 pub const EXEC_CHUNK: usize = 32 * 1024;
 /// 本地端默认放行的环境变量（其余一律丢弃，PATH、LD_PRELOAD、NODE_OPTIONS 这类能改变程序行为的绝不在内）。
@@ -173,13 +176,17 @@ pub enum Op {
     /// 本地端持续回 `ExecOut`，服务器端持续发 `ExecIn`，直到 `ExecOut::Exit` 或 `ExecOut::Error`。
     /// 服务器端这条流断了（含 reset），本地端立刻终止命令。
     Exec(ExecSpec),
+    // ---- 通知（服务器 → 本地端）----
+    /// 服务器告诉本地端一句话（比如“挂载在服务器的 /Users/coffee/proj，和本地同路径”），本地端打印出来，回 `Done`。
+    /// 不碰任何文件。
+    Note { text: String },
 }
 
 impl Op {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Op::Stat { .. } | Op::ListDir { .. } | Op::Read { .. } | Op::Sync { .. } | Op::StatMany { .. }
+            Op::Stat { .. } | Op::ListDir { .. } | Op::Read { .. } | Op::Sync { .. } | Op::StatMany { .. } | Op::Note { .. }
         )
     }
 }
@@ -238,6 +245,54 @@ pub struct Hello {
     pub watch: bool,
     /// 忽略规则（见 [`IgnoreRules`]）：匹配的目录不推送改动、不放进目录树镜像，服务器对它们照旧只信任 1 秒、不预读。
     pub ignore: Vec<String>,
+    /// 本地导出目录的绝对路径（本地系统的写法，例如 `/Users/coffee/proj` 或 `C:\Users\coffee\proj`）。
+    /// 服务器默认把目录挂在同一个路径上（见 [`MountAt`]）。来自对端，服务器要自己检查能不能用。
+    pub local_root: String,
+    /// 本地是 Windows（`local_root` 是盘符写法）。
+    pub local_win: bool,
+    /// 本地端要求的挂载位置（`rfs-provider --mount-at`）。
+    pub mount_at: MountAt,
+}
+
+/// 服务器把一个名字挂在哪里。两端各有一个设置（`--mount-at`），合起来的规则见 [`MountAt::combine`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MountAt {
+    /// 默认：尽量和本地同路径，做不到就退回 `<挂载根目录>/<名字>`（日志里写明原因）。
+    #[default]
+    Auto,
+    /// 只用同路径；做不到就拒绝连接（告诉本地端原因），不退回。
+    Same,
+    /// 总是 `<挂载根目录>/<名字>`（v8 及以前的做法）。
+    Name,
+}
+
+impl MountAt {
+    pub fn parse(s: &str) -> std::result::Result<MountAt, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(MountAt::Auto),
+            "same" | "same-path" => Ok(MountAt::Same),
+            "name" | "root" | "fallback" => Ok(MountAt::Name),
+            _ => Err(format!("{s:?} 不是合法的挂载位置：只能是 auto（默认，同路径，做不到就退回）、same（只用同路径）或 name（<挂载根目录>/<名字>）")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MountAt::Auto => "auto",
+            MountAt::Same => "same",
+            MountAt::Name => "name",
+        }
+    }
+
+    /// 两端的设置合起来：任何一端要 `name` 就是 `name`（保守的一方说了算）；否则任何一端要 `same` 就是 `same`；都没说是 `auto`。
+    pub fn combine(server: MountAt, provider: MountAt) -> MountAt {
+        use MountAt::*;
+        match (server, provider) {
+            (Name, _) | (_, Name) => Name,
+            (Same, _) | (_, Same) => Same,
+            _ => Auto,
+        }
+    }
 }
 
 /// 连接上每条单向流（握手之后）的第一帧，说明这条流的用途。
@@ -1210,6 +1265,9 @@ mod tests {
             pair_token: Some([5u8; TOKEN_LEN]),
             watch: true,
             ignore: vec!["node_modules".into()],
+            local_root: "/Users/coffee/proj".into(),
+            local_win: false,
+            mount_at: MountAt::Same,
         };
         let bytes = bincode::serialize(&h).unwrap();
         let back: Hello = bincode::deserialize(&bytes).unwrap();
@@ -1218,6 +1276,22 @@ mod tests {
         assert_eq!(back.exec_deny, vec!["rm".to_string()]);
         assert_eq!(back.local_cmds.len(), 2);
         assert_eq!(back.pair_token, Some([5u8; TOKEN_LEN]));
+        assert_eq!((back.local_root.as_str(), back.local_win, back.mount_at), ("/Users/coffee/proj", false, MountAt::Same));
+    }
+
+    #[test]
+    fn mount_at_rules() {
+        use MountAt::*;
+        assert_eq!(MountAt::parse("auto"), Ok(Auto));
+        assert_eq!(MountAt::parse(" SAME "), Ok(Same));
+        assert_eq!(MountAt::parse("name"), Ok(Name));
+        assert!(MountAt::parse("x").is_err());
+        assert_eq!(MountAt::combine(Auto, Auto), Auto);
+        assert_eq!(MountAt::combine(Same, Auto), Same);
+        assert_eq!(MountAt::combine(Auto, Same), Same);
+        assert_eq!(MountAt::combine(Name, Same), Name);
+        assert_eq!(MountAt::combine(Same, Name), Name);
+        assert_eq!(MountAt::default(), Auto);
     }
 
     #[test]

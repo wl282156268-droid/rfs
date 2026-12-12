@@ -16,8 +16,22 @@ if [[ $- == *i* && -z ${RFS_SHELL_REEXEC:-} && -n ${RFS_HOOK_ROOT:-} && :${LD_PR
   unset __rfs_argv
 fi
 
+# 当前目录在不在 rfs 挂载里：挂载根目录下的名字，或者 rfs-mounter 写的挂载清单里的某个挂载点（同路径挂载，挂载点本身也算）。
+# 和钩子（rfs_hook.c）认的是同一份清单：$RFS_HOOK_MOUNTS，或 socket 旁边的 .mounts 文件。只用内建命令。
+__rfs_in_mount() {
+  [[ -n ${RFS_HOOK_ROOT:-} && $PWD == "$RFS_HOOK_ROOT"/?* ]] && return 0
+  local __f __l
+  for __f in "${RFS_HOOK_MOUNTS:-}" "${RFS_EXEC_SOCK:+$RFS_EXEC_SOCK.mounts}" "/tmp/rfs-exec-$EUID.sock.mounts" /tmp/rfs-exec-0.sock.mounts; do
+    [[ -n $__f && -r $__f ]] || continue
+    while IFS= read -r __l; do
+      [[ $__l == /?* && ( $PWD == "$__l" || $PWD == "$__l"/* ) ]] && return 0
+    done < "$__f"
+  done
+  return 1
+}
+
 # 0b. macOS：系统自带的 /bin/bash 受 SIP 保护，加载不了钩子。换成不受保护的 bash（rfs-run setup 找到的 Homebrew 版，$RFS_BASH）
-#     重新启动一次：交互式 shell 一开始就换；`bash -c 命令`（通过 BASH_ENV 读到这里）只在当前目录位于挂载目录里时才换。
+#     重新启动一次：交互式 shell 一开始就换；`bash -c 命令`（通过 BASH_ENV 读到这里）只在当前目录位于挂载目录里（含同路径挂载的目录）时才换。
 #     RFS_HOOK_PID 等于 $$ 说明已经加载了钩子；__RFS_REEXEC_PID 保证同一个进程最多换一次。注意 macOS 自带的是 bash 3.2。
 if [[ $OSTYPE == darwin* && -n ${RFS_HOOK_ROOT:-} && -x ${RFS_BASH:-} && -r ${RFS_HOOK_LIB:-} && ${RFS_HOOK_PID:-} != $$ \
       && ${__RFS_REEXEC_PID:-} != $$ && -z ${RFS_HOOK_DISABLE:-} ]]; then
@@ -25,7 +39,7 @@ if [[ $OSTYPE == darwin* && -n ${RFS_HOOK_ROOT:-} && -x ${RFS_BASH:-} && -r ${RF
   shopt -q login_shell && __rfs_o[${#__rfs_o[@]}]=-l
   if [[ $- == *i* && -z ${BASH_EXECUTION_STRING:-} ]]; then
     __rfs_go=1
-  elif [[ -n ${BASH_EXECUTION_STRING:-} && $PWD == "$RFS_HOOK_ROOT"/?* ]]; then
+  elif [[ -n ${BASH_EXECUTION_STRING:-} ]] && __rfs_in_mount; then
     __rfs_go=2
     [[ $- == *e* ]] && __rfs_o[${#__rfs_o[@]}]=-e
   fi

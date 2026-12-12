@@ -28,13 +28,20 @@ pub const USAGE: &str = concat!(
     "                      默认：以 root 运行时是挂载根目录的主人，否则是运行 rfs-mounter 的用户\n",
     "  --port N            UDP 端口（默认 7000）\n",
     "  --bind IP[:端口]    监听的地址（默认 0.0.0.0）\n",
+    "  --mount-at 位置     每个名字挂在哪里：auto（默认）= 和本地电脑上的路径相同（如 /Users/coffee/proj），做不到\n",
+    "                      （本地是 Windows、路径已被占用、建不了目录……）就退回 <挂载根目录>/<名字>，原因写进日志；\n",
+    "                      same = 只用相同路径，做不到就拒绝连接；name = 总是 <挂载根目录>/<名字>（以前的做法）。\n",
+    "                      本地端也有 --mount-at：任一端是 name 就用 name，否则任一端是 same 就用 same\n",
     "  --public-host 主机  服务器的公网地址或域名（也可以用环境变量 RFS_PUBLIC_HOST）：直连方式写进连接地址；\n",
     "                      iroh 方式作为额外的直连地址写进连接码\n",
     "\n",
     "服务器上只需要 rfs-mounter 这一个程序：以 rfs-run 的名字调用它（setup 会把它以这个名字放进 PATH），\n",
     "或者以 cargo、npm 这些命令的名字调用（setup 建的符号链接），它就是命令代理。改名时请保留 rfs-mounter 开头。\n",
     "旧写法仍然可用：rfs-mounter <监听地址:端口> <挂载根目录>\n",
-    "每个本地端连上来后，会被挂载到 <挂载根目录>/<名字>\n",
+    "每个本地端连上来后，默认挂载到和它本地目录相同的路径，做不到时挂载到 <挂载根目录>/<名字>\n",
+    "同路径的限制：新建目录只能在名字主人自己的目录里，或在 /Users、/home 下（RFS_SAME_PATH_ROOTS=/a:/b 可改；\n",
+    "          Linux 上第一次建 /Users 需要 root，否则请管理员执行一次 sudo mkdir -p /Users/名字 && sudo chown 名字 /Users/名字）；\n",
+    "          已存在的路径必须是空目录；以 . 开头的目录、和别的挂载点重叠的路径都不用同路径。Windows 服务器暂不支持同路径\n",
     "环境变量：RFS_ALLOW=a,b 只允许这些名字；RFS_MAX_MOUNTS=16 名字数量上限；\n",
     "          RFS_CACHE_MB=256 每个名字的块缓存上限；RFS_IDENTITY_DIR 身份和配对记录目录（默认 ~/.rfs-mounter）；\n",
     "          RFS_OWNER 同 --owner；RFS_EXEC_SOCK / RFS_EXEC_SOCK_MODE 命令转发的本机 socket 路径和权限；\n",
@@ -50,6 +57,8 @@ pub struct MounterArgs {
     pub quic: bool,
     pub relay: RelayChoice,
     pub owner: Option<String>,
+    /// 挂载位置（`--mount-at`，也可以用环境变量 RFS_MOUNT_AT）：默认 auto = 和本地同路径，做不到就退回 `<挂载根目录>/<名字>`。
+    pub mount_at: rfs_proto::MountAt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +151,7 @@ pub fn parse_args(args: Vec<String>, default_root: &str) -> Result<MounterArgs> 
     let mut quic = false;
     let mut relay: Option<RelayChoice> = None;
     let mut owner: Option<String> = None;
+    let mut mount_at: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -161,6 +171,8 @@ pub fn parse_args(args: Vec<String>, default_root: &str) -> Result<MounterArgs> 
             relay = Some(parse_relay(&v)?);
         } else if let Some(v) = value("--owner", &a, &mut it)? {
             owner = Some(v);
+        } else if let Some(v) = value("--mount-at", &a, &mut it)? {
+            mount_at = Some(v);
         } else if a == "-q" || a == "--quic" {
             quic = true;
         } else if a == "-h" || a == "--help" {
@@ -210,7 +222,12 @@ pub fn parse_args(args: Vec<String>, default_root: &str) -> Result<MounterArgs> 
     if let Some(p) = port {
         bind.set_port(p);
     }
+    let mount_at = match mount_at.or_else(|| std::env::var("RFS_MOUNT_AT").ok().filter(|v| !v.trim().is_empty())) {
+        None => rfs_proto::MountAt::Auto,
+        Some(v) => rfs_proto::MountAt::parse(&v).map_err(|e| anyhow!("--mount-at：{e}"))?,
+    };
     Ok(MounterArgs {
+        mount_at,
         bind,
         root: root.unwrap_or_else(|| default_root.to_string()),
         public_host,
@@ -348,6 +365,10 @@ mod tests {
         assert_eq!((a.bind.port(), a.root.as_str()), (7000, "/srv/rfs"));
         // Windows 盘符
         assert_eq!(parse_args(v(&["X:"]), "R:").unwrap().root, "X:");
+        assert_eq!(parse_args(v(&[]), "/d").unwrap().mount_at, rfs_proto::MountAt::Auto);
+        assert_eq!(parse_args(v(&["--mount-at", "same"]), "/d").unwrap().mount_at, rfs_proto::MountAt::Same);
+        assert_eq!(parse_args(v(&["--mount-at=name", "/srv/rfs"]), "/d").unwrap().mount_at, rfs_proto::MountAt::Name);
+        assert!(parse_args(v(&["--mount-at", "elsewhere"]), "/d").is_err());
         // 旧写法：地址:端口 目录
         let a = parse_args(v(&["0.0.0.0:7001", "/srv/rfs"]), "/d").unwrap();
         assert_eq!((a.bind, a.root.as_str()), ("0.0.0.0:7001".parse().unwrap(), "/srv/rfs"));

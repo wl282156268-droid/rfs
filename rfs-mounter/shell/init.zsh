@@ -14,8 +14,22 @@ if [[ -o interactive && -z ${RFS_SHELL_REEXEC:-} && -n ${RFS_HOOK_ROOT:-} && :${
   unset __rfs_argv
 fi
 
+# 当前目录在不在 rfs 挂载里：挂载根目录下的名字，或者 rfs-mounter 写的挂载清单里的某个挂载点（同路径挂载，挂载点本身也算）。
+# 和钩子（rfs_hook.c）认的是同一份清单：$RFS_HOOK_MOUNTS，或 socket 旁边的 .mounts 文件。只用内建命令。
+__rfs_in_mount() {
+  [[ -n ${RFS_HOOK_ROOT:-} && $PWD == "$RFS_HOOK_ROOT"/?* ]] && return 0
+  local __f __l
+  for __f in "${RFS_HOOK_MOUNTS:-}" "${RFS_EXEC_SOCK:+$RFS_EXEC_SOCK.mounts}" "/tmp/rfs-exec-$EUID.sock.mounts" /tmp/rfs-exec-0.sock.mounts; do
+    [[ -n $__f && -r $__f ]] || continue
+    while IFS= read -r __l; do
+      [[ $__l == /?* && ( $PWD == "$__l" || $PWD == "$__l"/* ) ]] && return 0
+    done < "$__f"
+  done
+  return 1
+}
+
 # 0b. macOS：系统自带的 /bin/zsh 受 SIP 保护，加载不了钩子。换成不受保护的 zsh（rfs-run setup 找到的 Homebrew 版，$RFS_ZSH）
-#     重新启动一次：交互式 shell 一开始就换；`zsh -c 命令`（Claude Code 等工具这样运行命令）只在当前目录位于挂载目录里时才换。
+#     重新启动一次：交互式 shell 一开始就换；`zsh -c 命令`（Claude Code 等工具这样运行命令）只在当前目录位于挂载目录里（含同路径挂载的目录）时才换。
 #     RFS_HOOK_PID 是钩子写下的“加载了钩子的进程号”，等于 $$ 就说明已经加载，不用换；__RFS_REEXEC_PID 保证同一个进程最多换一次。
 if [[ $OSTYPE == darwin* && -n ${RFS_HOOK_ROOT:-} && -x ${RFS_ZSH:-} && -r ${RFS_HOOK_LIB:-} && ${RFS_HOOK_PID:-} != $$ \
       && ${__RFS_REEXEC_PID:-} != $$ && -z ${RFS_HOOK_DISABLE:-} ]]; then
@@ -23,7 +37,7 @@ if [[ $OSTYPE == darwin* && -n ${RFS_HOOK_ROOT:-} && -x ${RFS_ZSH:-} && -r ${RFS
   [[ -o login ]] && __rfs_o+=(-l)
   if [[ -o interactive && -o shinstdin && -z ${ZSH_EXECUTION_STRING:-} ]]; then
     __rfs_go=1
-  elif [[ -n ${ZSH_EXECUTION_STRING:-} && $PWD == "$RFS_HOOK_ROOT"/?* ]]; then
+  elif [[ -n ${ZSH_EXECUTION_STRING:-} ]] && __rfs_in_mount; then
     __rfs_go=2
     [[ -o errexit ]] && __rfs_o+=(-e)
   fi

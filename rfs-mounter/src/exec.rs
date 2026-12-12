@@ -42,6 +42,15 @@ impl ExecServer {
     }
 }
 
+/// 当前所有挂载点（Linux / macOS），`listen::start` 时从 Hub 取来；hook_watch 用它。
+#[cfg(unix)]
+static MOUNT_PATHS: std::sync::OnceLock<tokio::sync::watch::Receiver<Vec<String>>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn mount_paths() -> Vec<PathBuf> {
+    MOUNT_PATHS.get().map(|r| r.borrow().iter().map(PathBuf::from).collect()).unwrap_or_default()
+}
+
 /// 只在服务器上运行的命令的追加清单（`RFS_SERVER_ONLY=a,b`），在默认清单之外。
 pub fn server_only_extra() -> Vec<String> {
     env_list("RFS_SERVER_ONLY")
@@ -145,7 +154,7 @@ mod hook_watch {
         tokio::task::spawn_blocking(move || {
             let mut told: HashSet<u32> = HashSet::new();
             loop {
-                let found = scan(Path::new("/proc"), &root, unsafe { libc::geteuid() }, std::process::id());
+                let found = scan(Path::new("/proc"), &root, &mount_paths(), unsafe { libc::geteuid() }, std::process::id());
                 // 进程退出后 pid 可能被复用：只记着还活着的
                 told.retain(|p| Path::new(&format!("/proc/{p}")).exists());
                 for p in found.into_iter().filter(|p| !p.hooked) {
@@ -173,8 +182,9 @@ mod hook_watch {
         pub hooked: bool,
     }
 
-    /// 扫描 `proc`（测试时可以换成假的目录），返回工作目录在 `root/<名字>/...` 里、属于 `uid` 的动态链接进程。
-    pub fn scan(proc: &Path, root: &Path, uid: u32, me: u32) -> Vec<Proc> {
+    /// 扫描 `proc`（测试时可以换成假的目录），返回工作目录在 `root/<名字>/...` 或某个挂载点（`mounts`，含挂载点本身）里、
+    /// 属于 `uid` 的动态链接进程。
+    pub fn scan(proc: &Path, root: &Path, mounts: &[PathBuf], uid: u32, me: u32) -> Vec<Proc> {
         let mut out = Vec::new();
         let Ok(rd) = std::fs::read_dir(proc) else { return out };
         for e in rd.flatten() {
@@ -188,9 +198,9 @@ mod hook_watch {
                 _ => continue,
             }
             let Ok(cwd) = std::fs::read_link(dir.join("cwd")) else { continue };
-            match cwd.strip_prefix(root) {
-                Ok(rest) if rest.components().next().is_some() => {}
-                _ => continue,
+            let under_root = matches!(cwd.strip_prefix(root), Ok(rest) if rest.components().next().is_some());
+            if !under_root && !mounts.iter().any(|m| cwd.starts_with(m)) {
+                continue;
             }
             let Ok(maps) = std::fs::read_to_string(dir.join("maps")) else { continue };
             // 没有动态加载器（ld-linux*.so、ld-musl*.so）= 静态链接，本来就加载不了钩子
@@ -447,6 +457,19 @@ mod listen {
         let root_file = PathBuf::from(format!("{}.root", path.display()));
         let _ = std::fs::write(&root_file, root.to_string_lossy().as_bytes());
         info!("exec socket: {} (mode {:o})；服务器上的 rfs-run 通过它把命令交给本地电脑", path.display(), mode);
+        // 挂载清单：同路径挂载的目录散在各处，钩子（rfs_hook.c）和 shell 集成脚本读这个文件判断“当前目录在不在挂载里”。
+        // 一行一个挂载点；有新名字挂上时整份重写（先写临时文件再改名，读的一方不会读到半份）。
+        let mounts_file = PathBuf::from(format!("{}.mounts", path.display()));
+        write_mounts(&mounts_file, &[]);
+        let mut paths_rx = hub.watch_paths();
+        let _ = MOUNT_PATHS.set(paths_rx.clone());
+        let mf = mounts_file.clone();
+        let mounts_task = tokio::spawn(async move {
+            while paths_rx.changed().await.is_ok() {
+                let v = paths_rx.borrow_and_update().clone();
+                write_mounts(&mf, &v);
+            }
+        });
 
         let target = Target::Root(root);
         let task = tokio::spawn(async move {
@@ -467,7 +490,27 @@ mod listen {
                 }
             }
         });
-        Ok(ExecServer { task, cleanup: vec![path, root_file] })
+        let task = tokio::spawn(async move {
+            let _ = task.await;
+            mounts_task.abort();
+        });
+        Ok(ExecServer { task, cleanup: vec![path, root_file, mounts_file] })
+    }
+
+    /// 写挂载清单（权限 644：别的用户的钩子也要读；内容只是路径）。
+    fn write_mounts(file: &Path, paths: &[String]) {
+        let mut text = String::new();
+        for p in paths.iter().filter(|p| p.starts_with('/') && !p.contains('\n')) {
+            text.push_str(p);
+            text.push('\n');
+        }
+        let tmp = PathBuf::from(format!("{}.tmp", file.display()));
+        let res = std::fs::write(&tmp, text)
+            .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)))
+            .and_then(|_| std::fs::rename(&tmp, file));
+        if let Err(e) = res {
+            warn!("没能写挂载清单 {}：{e}（同路径挂载的目录里，命令可能不会转到你的电脑）", file.display());
+        }
     }
 }
 
@@ -566,21 +609,34 @@ fn unavailable(arg0: &str, why: String, strict: bool) -> Plan {
     }
 }
 
+fn slot_path_string(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
 async fn plan(hub: &Hub, target: &Target, req: &ShimRequest, strict: bool) -> Plan {
     let Some(first) = req.argv.first() else {
         return Plan::Fallback("空命令".into());
     };
     let (slot, rel, server_prefix, server_win, inside_mount) = match target {
         Target::Root(root) => {
-            let Some((name, rel)) = locate(root, &req.cwd) else {
-                return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
+            // 先按实际挂载点找（同路径挂载的目录不在挂载根目录下），找不到再按 <挂载根目录>/<名字> 的写法认名字
+            let (slot, rel) = match hub.locate_path(&req.cwd).await {
+                Some(x) => x,
+                None => {
+                    let Some((name, _)) = locate(root, &req.cwd) else {
+                        return Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into());
+                    };
+                    return match hub.existing(&name).await {
+                        // 这个名字挂在了别处（同路径）：<挂载根目录>/<名字> 只是个普通目录
+                        Some(_) => Plan::Fallback(rfs_proto::FALLBACK_OUTSIDE.into()),
+                        None => unavailable(first, format!("{name} 还没有本地端连上来"), strict),
+                    };
+                }
             };
-            let Some(slot) = hub.existing(&name).await else {
-                return unavailable(first, format!("{name} 还没有本地端连上来"), strict);
-            };
-            let dir = root.join(&name);
+            // 本地端把参数里的这个前缀换成本地路径（同路径时两边一样，替换不改变任何东西）
+            let dir = PathBuf::from(&slot.path);
             let inside = first.contains('/') && Path::new(first).starts_with(&dir);
-            (slot, rel, dir.to_string_lossy().into_owned(), false, inside)
+            (slot, rel, slot_path_string(&dir), false, inside)
         }
         Target::Mount(mp) => {
             let Some((name, rel)) = locate_windows(mp, &req.cwd)
@@ -764,12 +820,19 @@ mod tests {
         mk(15, &root.join("alice"), dynamic, "self"); // 自己
         std::fs::create_dir_all(proc.join("self")).unwrap(); // 不是数字
         let uid = unsafe { libc::geteuid() };
-        let mut got = hook_watch::scan(&proc, &root, uid, 15);
+        let mut got = hook_watch::scan(&proc, &root, &[], uid, 15);
         got.sort_by_key(|p| p.pid);
         let v: Vec<(u32, &str, bool)> = got.iter().map(|p| (p.pid, p.comm.as_str(), p.hooked)).collect();
         assert_eq!(v, vec![(10, "claude", false), (11, "bash", true)]);
         // 别的用户的进程不看
-        assert!(hook_watch::scan(&proc, &root, uid + 1, 0).is_empty());
+        assert!(hook_watch::scan(&proc, &root, &[], uid + 1, 0).is_empty());
+        // 同路径挂载：挂载点本身也算
+        let same = base.join("same");
+        std::fs::create_dir_all(&same).unwrap();
+        mk(16, &same, dynamic, "make");
+        let got = hook_watch::scan(&proc, &root, &[same.clone()], uid, 15);
+        assert!(got.iter().any(|p| p.pid == 16));
+        assert!(!hook_watch::scan(&proc, &root, &[], uid, 15).iter().any(|p| p.pid == 16));
         let _ = std::fs::remove_dir_all(&base);
     }
 

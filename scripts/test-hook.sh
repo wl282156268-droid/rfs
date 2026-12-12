@@ -75,6 +75,24 @@ cd "$T/mnt/alice"
 [ "$(RFS_HOOK_SKIP=echo LD_PRELOAD=$PL "$T/t" execv)" = "hello" ] && ok "RFS_HOOK_SKIP 跳过指定命令" || bad "RFS_HOOK_SKIP 无效"
 [ "$(env -u RFS_HOOK_ROOT LD_PRELOAD=$PL "$T/t" execv)" = "hello" ] && ok "没有 RFS_HOOK_ROOT 时什么都不拦截" || bad "没有 RFS_HOOK_ROOT 也拦截了"
 [ "$(env -u RFS_RUN_BIN LD_PRELOAD=$PL "$T/t" execv)" = "hello" ] && ok "没有 RFS_RUN_BIN 时什么都不拦截" || bad "没有 RFS_RUN_BIN 也拦截了"
+
+echo "===== 同路径挂载：按 rfs-mounter 写的挂载清单认（挂载点本身也算）====="
+mkdir -p "$T/same/proj/src" "$T/same/proj2" "$T/same/x"
+printf '%s\n' "$T/same/x/../nothing" "$T/same/proj" > "$T/mounts"
+cd "$T/same/proj/src"
+LD_PRELOAD=$PL RFS_HOOK_MOUNTS="$T/mounts" "$T/t" execv | grep -q '^HOOKED:' && ok "挂载点里的子目录被拦截" || bad "挂载点里的子目录没被拦截"
+cd "$T/same/proj"
+LD_PRELOAD=$PL RFS_HOOK_MOUNTS="$T/mounts" "$T/t" execvp | grep -q '^HOOKED:' && ok "挂载点本身被拦截" || bad "挂载点本身没被拦截"
+cd "$T/same/proj2"
+[ "$(LD_PRELOAD=$PL RFS_HOOK_MOUNTS="$T/mounts" "$T/t" execv)" = "hello" ] && ok "只是前缀相同的目录不拦截" || bad "前缀相同的目录被拦截了"
+cd "$T/same"
+[ "$(LD_PRELOAD=$PL RFS_HOOK_MOUNTS="$T/mounts" "$T/t" execv)" = "hello" ] && ok "挂载点的上级不拦截" || bad "挂载点的上级被拦截了"
+cd "$T/same/proj"
+[ "$(LD_PRELOAD=$PL RFS_HOOK_MOUNTS="$T/nonexistent" "$T/t" execv)" = "hello" ] && ok "清单文件不存在时不拦截" || bad "清单文件不存在也拦截了"
+cp "$T/mounts" "$T/sock.mounts"
+LD_PRELOAD=$PL RFS_EXEC_SOCK="$T/sock" "$T/t" execv | grep -q '^HOOKED:' && ok "没设 RFS_HOOK_MOUNTS 时按 \$RFS_EXEC_SOCK.mounts 找" || bad "没按 RFS_EXEC_SOCK 找清单"
+[ "$(env -u RFS_HOOK_ROOT LD_PRELOAD=$PL RFS_HOOK_MOUNTS="$T/mounts" "$T/t" execv)" = "hello" ] && ok "没有 RFS_HOOK_ROOT 时清单也不起作用（钩子整体关闭）" || bad "没有 RFS_HOOK_ROOT 时按清单拦截了"
+cd "$T/mnt/alice"
 cp "$T/t" "$T/rfs-mounter-t"
 [ "$(LD_PRELOAD=$PL "$T/rfs-mounter-t" execv)" = "hello" ] && ok "rfs-mounter 自己（rfs-mounter run …）启动的程序不拦截" || bad "rfs-mounter 启动的程序被拦截了"
 
@@ -217,6 +235,11 @@ cd "$T/mnt/alice"
 out=$(clean bash -c ". $MH/rc.sh; env -u LD_PRELOAD bash -c '$chk' A 'b c'; true" 2>&1)
 echo "$out" | grep -q '^pid=hooked args=\[A\]\[b c\]$' && echo "$out" | grep -q 'HOOKED: \[__hook\] \[x\] \[.*cat\]' \
   && ok "bash -c（通过 BASH_ENV）在挂载目录里：换成加载了钩子的 bash，参数不变" || bad "bash -c 没有换：$out"
+cd "$T/same/proj/src"
+out=$(clean RFS_HOOK_MOUNTS="$T/mounts" bash -c ". $MH/rc.sh; env -u LD_PRELOAD bash -c '$chk' A; true" 2>&1)
+echo "$out" | grep -q '^pid=hooked args=\[A\]' && echo "$out" | grep -q 'HOOKED: \[__hook\] \[x\] \[.*cat\]' \
+  && ok "bash -c 在同路径挂载的目录里（按挂载清单认）：同样换成加载了钩子的 bash" || bad "同路径挂载里的 bash -c 没有换：$out"
+cd "$T/mnt/alice"
 out=$(clean RFS_HOOK_DISABLE=1 bash -c ". $MH/rc.sh; env -u LD_PRELOAD bash -c '$chk' A" 2>&1)
 echo "$out" | grep -q '^pid=plain' && ok "RFS_HOOK_DISABLE 时 bash -c 不换" || bad "RFS_HOOK_DISABLE 时也换了：$out"
 cd /tmp

@@ -22,7 +22,7 @@ rfs-provider                                  # 以后在这个目录直接运�
 ## 2. rfs-mounter（服务器）
 
 ```
-rfs-mounter [挂载根目录] [-q] [--relay default|none|URL] [--owner 用户] [--port N] [--bind IP[:端口]] [--public-host 主机]
+rfs-mounter [挂载根目录] [-q] [--mount-at auto|same|name] [--relay default|none|URL] [--owner 用户] [--port N] [--bind IP[:端口]] [--public-host 主机]
 rfs-mounter pair [--name 名字] [--owner 用户] [--ttl 分钟]    # 再配对一台电脑，打印新的连接码（服务器要在运行）
 rfs-mounter paired                                           # 列出配对过的电脑
 rfs-mounter unpair <名字>                                    # 取消用过这个名字的电脑的配对
@@ -31,7 +31,8 @@ rfs-mounter <地址:端口> <挂载根目录>                           # 旧写
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `挂载根目录` | `~/rfs`；Windows `R:` | 每个本地端挂在 `<根目录>/<名字>`。Windows 是盘符（只服务一个名字） |
+| `挂载根目录` | `~/rfs`；Windows `R:` | 退回时每个本地端挂在 `<根目录>/<名字>`。Windows 是盘符或目录，每个名字一个子目录 |
+| `--mount-at` | `auto` | 挂在哪里（同 `RFS_MOUNT_AT`）：`auto` 先试和本地电脑相同的路径，不行退回 `<根目录>/<名字>`；`same` 只用同路径，做不到拒绝连接；`name` 总是 `<根目录>/<名字>`。Windows 服务器只有 `<根目录>\<名字>` |
 | `-q`, `--quic` | 关 | 用原来的直连方式：打印 `rfs://主机:端口#指纹.口令`，本地电脑要能访问服务器的 UDP 端口 |
 | `--relay` | `default` | iroh 的中继：`default`（n0 的公共中继）、`none`（只直连）、自建 iroh-relay 的地址 `https://…`。不能和 `-q` 一起用 |
 | `--owner 用户` | 见说明 | 挂载点归谁（用户名或 uid），只有他和 root 能访问。默认：`RFS_OWNER`；以 root 运行时是挂载根目录的主人；否则是运行 rfs-mounter 的用户。`pair --owner` 可以给每台电脑单独指定 |
@@ -59,7 +60,8 @@ rfs-provider <主机:端口> <项目目录> --name 名字 [--pin 指纹] [状态
 | 选项 | 说明 |
 | --- | --- |
 | `项目目录` | 要共享的目录，省略 = 当前目录 |
-| `-n`, `--name 名字` | 服务器上的目录名（或用 `RFS_NAME`）；默认是连接码里的名字或你的系统用户名 |
+| `-n`, `--name 名字` | 你在服务器上的名字（或用 `RFS_NAME`），退回时也是目录名；默认是连接码里的名字或你的系统用户名 |
+| `--mount-at auto\|same\|name` | 服务器挂在哪里（或用 `RFS_MOUNT_AT`），默认 `auto` = 和这台电脑相同的路径，做不到退回 `~/rfs/<名字>`。会被记住。两端不一样时 `name` 优先，其次 `same` |
 | `--pin 指纹` | 直连方式的服务器证书指纹（地址里已带就不用给；也可用 `RFS_PIN`）。直连方式开启命令执行时必须有 |
 | `--exec` | 允许执行**任何**命令，等同 `--exec-allow '*'` |
 | `--exec-allow a,b` | 只允许这些命令（只能按名字启动，`./x` 这种带路径的不行） |
@@ -134,6 +136,8 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | `HTTPS_PROXY` / `NO_PROXY` | — | 有代理时 iroh 经代理连中继（两端都一样）；自建中继的地址在 `NO_PROXY` 里（如内网地址、`127.0.0.1`）就不经代理 |
 | `RFS_IDENTITY_DIR` | `~/.rfs-mounter` | 身份（`endpoint.key`、`cert.der` / `key.der`）和配对记录的目录。删掉身份文件重启会换身份，之前的连接码作废 |
 | `RFS_OWNER` | 见 `--owner` | 挂载点默认的主人 |
+| `RFS_MOUNT_AT` | `auto` | 同 `--mount-at` |
+| `RFS_SAME_PATH_ROOTS` | `/Users:/home` | 同路径时允许新建目录的根（冒号分隔）；主人自己的目录里总是可以 |
 | `RFS_ALLOW` | 不限制 | 名字白名单，例如 `alice,bob` |
 | `RFS_MAX_MOUNTS` | 16 | 名字数量上限 |
 | `RFS_CACHE_MB` | 256 | 每个名字的块缓存上限（MB） |
@@ -142,7 +146,7 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | `RFS_QUIC_REORDER_T` | 1.5 | QUIC 判丢包的时间阈值（往返的倍数，两端都读）；按包数判丢包的阈值 `RFS_QUIC_REORDER` 默认 1000，最小 3 |
 | `RFS_ALLOW_OTHER` | 不开 | macOS：允许其他用户访问挂载点 |
 | `RFS_MOUNT_OPTS` | — | macOS：额外的挂载选项（逗号分隔，试验用） |
-| `RFS_EXEC_SOCK` / `RFS_EXEC_SOCK_MODE` | `/tmp/rfs-exec-<uid>.sock` / `600` | 命令转发 socket 的路径和权限（root 运行、别的用户用时设 `666`） |
+| `RFS_EXEC_SOCK` / `RFS_EXEC_SOCK_MODE` | `/tmp/rfs-exec-<uid>.sock` / `600` | 命令转发 socket 的路径和权限（root 运行、别的用户用时设 `666`）。旁边的 `<socket>.mounts` 是当前所有挂载点的清单，钩子用它认出同路径的挂载 |
 | `RFS_EXEC_PIPE` | `\\.\pipe\rfs-exec-<用户名>` | Windows：命令转发的命名管道 |
 | `RFS_EXEC_STRICT` | 关 | `1`：挂载目录里本该在本地执行的命令，本地端不可用时报错，不退回服务器 |
 | `RFS_SERVER_ONLY` | — | 追加“只在服务器上运行”的命令 |
@@ -152,7 +156,7 @@ RFS_LOG=debug rfs-provider 2>&1 | tee provider.log
 | `RFS_SHIM_FORCE` | — | macOS：给系统目录里的这些命令也生成代理（如 `git,python3`） |
 | `RFS_NO_PROXIES` | — | macOS / Windows：不生成代理 |
 
-**rfs-provider**：`RFS_LOG`（日志级别）、`RFS_NAME`（同 `--name`）、`RFS_PIN`（同 `--pin`，直连方式）、`RFS_QUIC_IW`、`RFS_QUIC_REORDER_T`（同上）。
+**rfs-provider**：`RFS_LOG`（日志级别）、`RFS_NAME`（同 `--name`）、`RFS_MOUNT_AT`（同 `--mount-at`）、`RFS_PIN`（同 `--pin`，直连方式）、`RFS_QUIC_IW`、`RFS_QUIC_REORDER_T`（同上）。
 `RFS_TEST_RELAY_ONLY=1` 只用于测试：强制只走中继，不打洞。
 
 **服务器上的 rfs-run 和 shell**

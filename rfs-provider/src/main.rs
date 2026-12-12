@@ -8,7 +8,7 @@ mod watch;
 
 use anyhow::{anyhow, Result};
 use rfs_proto::{
-    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, InventoryUpdate, write_frame, Code, Entry, Hello, IgnoreRules, Op, Reply,
+    check_exec_cmd, check_exec_entry, check_mount_name, read_frame, InventoryUpdate, write_frame, Code, Entry, Hello, IgnoreRules, MountAt, Op, Reply,
     Request, Response, SetTime, UniHead, BYE_CODE, MAX_READ, MAX_STAT_MANY, PROTO_VERSION, REFUSED_CODE, REPLACED_CODE, VERSION_CODE,
 };
 use rfs_net::{Conn, Dialer};
@@ -1003,6 +1003,26 @@ async fn dial(d: &Dialer, target: &Target) -> Result<Conn> {
     }
 }
 
+/// 服务器该把目录挂在哪里：本地导出目录的绝对路径 + `--mount-at`。
+struct MountPlace {
+    local_root: String,
+    mount_at: MountAt,
+}
+
+/// 本地导出目录的绝对路径，按本地系统平常的写法（Windows 去掉 canonicalize 加的 `\\?\`）。
+fn local_root_string(root: &Path) -> String {
+    let s = root.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s
+}
+
 /// 单次连接。返回 Ok(true) 表示用户按了 Ctrl-C，应该退出。
 async fn session(
     d: &Dialer,
@@ -1012,6 +1032,7 @@ async fn session(
     ex: Arc<exec::ExecCfg>,
     ignore: &[String],
     watch: bool,
+    place: &MountPlace,
     delay: &mut Duration,
 ) -> Result<bool> {
     let conn = tokio::select! {
@@ -1051,6 +1072,9 @@ async fn session(
             pair_token: target.token(),
             watch,
             ignore: ignore.to_vec(),
+            local_root: place.local_root.clone(),
+            local_win: cfg!(windows),
+            mount_at: place.mount_at,
         },
     )
     .await?;
@@ -1105,6 +1129,13 @@ async fn session(
                         let op = match req.op {
                             Op::Exec(spec) => {
                                 return exec::run(ex, spec, tx, rx).await;
+                            }
+                            // 服务器的通知（比如实际挂载在哪里）：打印出来就行，不碰文件
+                            Op::Note { text } => {
+                                info!("服务器：{}", text.chars().filter(|c| !c.is_control()).take(500).collect::<String>());
+                                write_frame(&mut tx, &Response { id, reply: Reply::Done { dup: false, entry: None } }).await?;
+                                tx.finish()?;
+                                return Ok(());
                             }
                             other => other,
                         };
@@ -1172,7 +1203,7 @@ const USAGE: &str = concat!(
     "旧写法仍然可用：rfs-provider <主机:端口> <项目目录> --name <名字> [--pin 指纹]（只能用于已经配对过的电脑）\n",
     "\n",
     "选项：\n",
-    "  -n, --name     你的目录在服务器上的名字，会出现在 <mount-root>/<名字>；也可以用环境变量 RFS_NAME。\n",
+    "  -n, --name     你的目录在服务器上的名字（没法同路径挂载时出现在 <mount-root>/<名字>）；也可以用环境变量 RFS_NAME。\n",
     "                 都不给就用连接码里的名字或你的系统用户名。只允许字母、数字、-、_、.，且以字母或数字开头\n",
     "  --pin          （直连方式）服务器证书的 SHA-256 指纹；连接地址里已经带了就不用再给。也可以用环境变量 RFS_PIN\n",
     "  --exec         允许服务器在你的电脑上执行【任何命令】（等同于 --exec-allow '*'）\n",
@@ -1185,6 +1216,9 @@ const USAGE: &str = concat!(
     "  --exclude      不导出的路径，逗号分隔，例如 secrets,*.pem：服务器上看不到，也不能在那里创建\n",
     "                 规则写法：一段段用 / 分隔，可以含 *；以 / 开头表示从项目目录的根开始，否则任何一层都算\n",
     "  --no-watch     不监视项目目录、不推送改动（服务器照旧每秒重新确认一次文件属性）\n",
+    "  --mount-at     服务器上把目录挂在哪里：auto（默认）= 和你电脑上的路径相同，做不到（比如你是 Windows、服务器上\n",
+    "                 那个路径已被占用或建不了）就退回 <mount-root>/<名字>；same = 只用相同路径，做不到就不连；\n",
+    "                 name = 总是 <mount-root>/<名字>。也可以用环境变量 RFS_MOUNT_AT。服务器也可以用自己的 --mount-at 限制\n",
     "  --no-save      不记住这次的设置\n",
     "  --forget       忘掉这个目录记住的设置，然后退出\n",
     "\n",
@@ -1240,6 +1274,8 @@ struct Cli {
     exclude: Vec<String>,
     /// `--no-watch`：不监视、不推送改动（服务器照旧只信任 1 秒的缓存）。
     watch: bool,
+    /// `--mount-at`：服务器上挂在哪里（默认 auto：同路径，做不到就退回 `<挂载根目录>/<名字>`）。
+    mount_at: MountAt,
 }
 
 impl Cli {
@@ -1292,6 +1328,7 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
     let mut no_watch = false;
     let mut ignore: Option<String> = None;
     let mut exclude: Option<String> = None;
+    let mut mount_at: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -1305,6 +1342,8 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
             ignore = Some(v);
         } else if let Some(v) = opt_value(&a, "--exclude", None, &mut it)? {
             exclude = Some(v);
+        } else if let Some(v) = opt_value(&a, "--mount-at", None, &mut it)? {
+            mount_at = Some(v);
         } else if let Some(v) = opt_value(&a, "--name", Some("-n"), &mut it)? {
             name = Some(v);
         } else if let Some(v) = opt_value(&a, "--pin", None, &mut it)? {
@@ -1401,8 +1440,15 @@ fn parse_cli(args: Vec<String>, env_name: Option<String>) -> Result<Cli> {
         }
     }
 
+    let mount_at = mount_at.or_else(|| std::env::var("RFS_MOUNT_AT").ok().filter(|v| !v.trim().is_empty()));
+    let mount_at = match mount_at {
+        None => MountAt::Auto,
+        Some(v) => MountAt::parse(&v).map_err(|e| anyhow!("--mount-at：{e}"))?,
+    };
+
     Ok(Cli {
         target,
+        mount_at,
         save: !no_save,
         ignore,
         exclude,
@@ -1554,6 +1600,7 @@ impl Cli {
             exec_max: if self.exec_max == 4 { None } else { Some(self.exec_max.to_string()) },
             ignore: join(&self.ignore),
             exclude: join(&self.exclude),
+            mount_at: if self.mount_at == MountAt::Auto { None } else { Some(self.mount_at.as_str().to_string()) },
         }
     }
 }
@@ -1716,9 +1763,18 @@ async fn main() -> Result<()> {
     if cli.watch {
         info!("忽略规则（不推送改动、不预读）：{}", if ignore.is_empty() { "无".to_string() } else { ignore.join(", ") });
     }
+    let place = MountPlace {
+        local_root: local_root_string(&provider.read().unwrap().root),
+        mount_at: cli.mount_at,
+    };
+    match place.mount_at {
+        MountAt::Name => info!("服务器上的位置：<挂载根目录>/{}（--mount-at name）", cli.name),
+        MountAt::Same => info!("服务器上的位置：和本地相同的 {}，做不到就不连（--mount-at same）", place.local_root),
+        MountAt::Auto => info!("服务器上的位置：尽量和本地相同（{}），做不到时退回 <挂载根目录>/{}；连上后服务器会告诉你实际位置", place.local_root, cli.name),
+    }
     loop {
         let attempt = async {
-            session(&dialer, &target, &cli.name, provider.clone(), ex.clone(), &ignore, cli.watch, &mut delay).await
+            session(&dialer, &target, &cli.name, provider.clone(), ex.clone(), &ignore, cli.watch, &place, &mut delay).await
         }
         .await;
         match attempt {
@@ -2103,6 +2159,11 @@ mod tests {
         let c = parse_cli(v(&["-n", "bob", "1.2.3.4:7000", "/proj", "/st"]), None).unwrap();
         assert_eq!(c.name, "bob");
         assert_eq!(c.state_dir, Some(PathBuf::from("/st")));
+        let c0 = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name=x"]), None).unwrap();
+        assert_eq!(c0.mount_at, MountAt::Auto);
+        let c0 = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name=x", "--mount-at", "name"]), None).unwrap();
+        assert_eq!(c0.mount_at, MountAt::Name);
+        assert!(parse_cli(v(&["1.2.3.4:7000", "/proj", "--name=x", "--mount-at=nowhere"]), None).is_err());
         let c = parse_cli(v(&["1.2.3.4:7000", "/proj", "--name=carol"]), None).unwrap();
         assert_eq!(c.name, "carol");
         // 命令行优先于环境变量；没有命令行时用环境变量

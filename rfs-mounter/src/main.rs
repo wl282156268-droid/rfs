@@ -2,7 +2,8 @@
 //! 等本地端连进来（默认用 iroh：两端都不需要公网 IP；`-q` 用原来的直连 QUIC）；同时把文件系统挂载出来，
 //! 让 Claude Code 之类的程序像读写本地磁盘一样使用你的文件。只接受配对过的电脑（见 auth.rs）。
 //!
-//! 多用户（Linux）：每个本地端连上时用 `--name` 指定自己的名字，服务器把它挂载到 `<mount-root>/<名字>`。
+//! 多用户（Linux）：每个本地端连上时用 `--name` 指定自己的名字。服务器默认把它挂载到和本地导出目录相同的路径
+//! （见 mountpath.rs），做不到时挂载到 `<mount-root>/<名字>`（`--mount-at` 可选）。
 //! 不同名字各自拥有独立的连接、缓存和锁定状态，互不影响。名字在第一次连接时才创建挂载点。
 //! Windows 上只有一个盘符，因此同一时间只服务第一个连上的名字。
 //!
@@ -18,6 +19,8 @@ mod fscore;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fusefs;
 mod hub;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mountpath;
 mod net;
 mod run;
 #[cfg(windows)]
@@ -46,6 +49,10 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use tracing::{info, warn};
+
+/// 服务器这一端的 `--mount-at`（启动时设置一次）。
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+static SERVER_MOUNT_AT: std::sync::OnceLock<rfs_proto::MountAt> = std::sync::OnceLock::new();
 
 /// 服务器身份（iroh 私钥、直连用的自签证书）和配对记录存放的目录：环境变量 RFS_IDENTITY_DIR，默认 `~/.rfs-mounter`。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -280,7 +287,13 @@ async fn handle_connection(
         None => default_owner,
     };
 
-    let slot = match hub.slot_for(&name, owner).await {
+    let server_mode = SERVER_MOUNT_AT.get().copied().unwrap_or_default();
+    let wish = hub::Wish {
+        local_root: hello.local_root.chars().take(4096).collect(),
+        local_win: hello.local_win,
+        mode: rfs_proto::MountAt::combine(server_mode, hello.mount_at),
+    };
+    let slot = match hub.slot_for(&name, owner, &wish).await {
         Ok(s) => s,
         Err(r) => {
             conn.close(REFUSED_CODE, r.to_string().as_bytes());
@@ -356,6 +369,20 @@ async fn handle_connection(
     if let Some(old) = net.replace_conn(Some(conn.clone())) {
         // 同一台电脑重连（旧连接还没超时）：新的取代旧的
         old.close(REPLACED_CODE, b"replaced by a new connection from the same computer");
+    }
+    // 告诉本地端实际挂在哪里（每次连上都说一次）。同名重连换了目录不会搬家：挂载点在第一次连上时就定了
+    {
+        let mut note = slot.note.clone();
+        if !slot.local_root.is_empty() && slot.local_root != wish.local_root {
+            warn!("[{name}] 本地目录从 {} 换成了 {}；挂载点不变（{}），要换位置请重启 rfs-mounter", slot.local_root, wish.local_root, slot.path);
+            note.push_str(&format!("。注意：这个名字第一次连上时的本地目录是 {}，挂载点按那时定下，没有跟着换", slot.local_root));
+        }
+        if !note.is_empty() {
+            let n = slot.net.clone();
+            tokio::spawn(async move {
+                let _ = n.rpc(rfs_proto::Op::Note { text: note }, Duration::from_secs(10)).await;
+            });
+        }
     }
     // 连接上后来开的单向流：第一帧说明用途。
     //  - Watch：本地端推送目录树和改动（v8），整条流按顺序应用到缓存；
@@ -688,6 +715,8 @@ fn run_admin(cmd: cli::Cmd) -> Result<()> {
 struct LinuxMount {
     session: Option<fuser::BackgroundSession>,
     path: std::path::PathBuf,
+    /// 为了挂载而新建的目录（按新建顺序）；卸载后从深到浅删掉（只删空的）。
+    created: Vec<std::path::PathBuf>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -699,7 +728,9 @@ impl Drop for LinuxMount {
         // 挂载点马上从目录树里摘掉，等占用它的进程离开后内核再真正释放。没有残留时这一步什么也不做。
         #[cfg(target_os = "linux")]
         lazy_unmount(&self.path);
-        let _ = std::fs::remove_dir(&self.path); // 只会删掉空目录；失败就留着
+        for d in self.created.iter().rev() {
+            let _ = std::fs::remove_dir(d); // 只会删掉空目录；失败就留着
+        }
     }
 }
 
@@ -733,22 +764,78 @@ fn lazy_unmount(path: &std::path::Path) {
     }
 }
 
-/// 在 `<root>/<name>` 上挂载一个 FUSE 文件系统。`name` 已经通过 `check_mount_name`，所以只是单层的安全目录名。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn default_root() -> String {
     std::env::var("HOME").map(|h| format!("{h}/rfs")).unwrap_or_else(|_| "./rfs".to_string())
 }
 
-/// 在 `<root>/<n>` 上挂载一个 FUSE 文件系统（Linux 用 fusermount3，macOS 用 macFUSE 或 FUSE-T）。
+/// 给一个名字挂载 FUSE 文件系统（Linux 用 fusermount3，macOS 用 macFUSE 或 FUSE-T）。
+/// 位置：按 `req.wish.mode`，默认先试和本地相同的路径（mountpath.rs 检查能不能用），做不到退回 `<root>/<名字>`。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn linux_mount(
     root: &std::path::Path,
-    name: &str,
+    req: &hub::MountReq,
     core: Arc<Core>,
-    owner: Owner,
     rt: tokio::runtime::Handle,
-) -> Result<hub::Guard> {
+) -> Result<hub::Mounted> {
+    use rfs_proto::MountAt;
+    let name = req.name;
+    let owner = req.owner;
+    let mut why_not = match req.wish.mode {
+        MountAt::Name => "按设置使用 <挂载根目录>/<名字>（--mount-at name）".to_string(),
+        _ if req.wish.local_root.is_empty() => "本地端没有报告目录路径".to_string(),
+        _ => {
+            let allowed = mountpath::allowed_roots();
+            let am_root = unsafe { libc::geteuid() } == 0;
+            let w = mountpath::Want {
+                local_root: &req.wish.local_root,
+                local_win: req.wish.local_win,
+                owner_uid: owner.uid,
+                root,
+                taken: &req.taken,
+                allowed: &allowed,
+                am_root,
+            };
+            let attempt = mountpath::plan(&w).and_then(|plan| {
+                let made = mountpath::create_dirs(&plan, owner.uid, owner.gid, &owner_desc(owner))?;
+                match fuse_mount(&plan.path, name, core.clone(), owner, rt.clone()) {
+                    Ok(session) => Ok((plan.path, session, made)),
+                    Err(e) => {
+                        for d in made.iter().rev() {
+                            let _ = std::fs::remove_dir(d);
+                        }
+                        Err(format!("挂载失败：{e:#}"))
+                    }
+                }
+            });
+            match attempt {
+                Ok((path, session, created)) => {
+                    info!("[{name}] mounted at {}（和本地同路径）", path.display());
+                    let note = format!("已挂载在服务器的 {}，和你电脑上的路径相同", path.display());
+                    return Ok(hub::Mounted {
+                        path: path.to_string_lossy().into_owned(),
+                        guard: Box::new(LinuxMount { session: Some(session), path, created }),
+                        same: true,
+                        note,
+                    });
+                }
+                Err(why) => {
+                    if req.wish.mode == MountAt::Same {
+                        warn!("[{name}] 不能同路径挂载 {}：{why}；按 --mount-at same 拒绝连接", req.wish.local_root);
+                        return Err(hub::SamePathRefused(why).into());
+                    }
+                    why
+                }
+            }
+        }
+    };
+    if why_not.len() > 400 {
+        why_not.truncate(why_not.char_indices().take_while(|(i, _)| *i < 400).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0));
+    }
     let path = root.join(name);
+    if req.wish.mode != MountAt::Name {
+        info!("[{name}] 没有用同路径（{}）：{why_not}；退回 {}", req.wish.local_root, path.display());
+    }
     std::fs::create_dir_all(&path).map_err(|e| {
         anyhow!(
             "cannot create mount point {}: {e} (如果提示 Transport endpoint is not connected，\
@@ -758,6 +845,46 @@ fn linux_mount(
             path.display()
         )
     })?;
+    let session = match fuse_mount(&path, name, core, owner, rt) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&path);
+            return Err(e);
+        }
+    };
+    info!("[{name}] mounted at {}", path.display());
+    let note = format!("已挂载在服务器的 {}（没有用和你电脑相同的路径：{why_not}）", path.display());
+    Ok(hub::Mounted {
+        path: path.to_string_lossy().into_owned(),
+        guard: Box::new(LinuxMount { session: Some(session), path: path.clone(), created: vec![path] }),
+        same: false,
+        note,
+    })
+}
+
+/// 管理员命令里怎么称呼主人：用户名（查得到时），否则 uid。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn owner_desc(o: Owner) -> String {
+    unsafe {
+        let pw = libc::getpwuid(o.uid);
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            if let Ok(n) = std::ffi::CStr::from_ptr((*pw).pw_name).to_str() {
+                return n.to_string();
+            }
+        }
+    }
+    o.uid.to_string()
+}
+
+/// 在已经存在的目录 `path` 上挂载 FUSE。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fuse_mount(
+    path: &std::path::Path,
+    name: &str,
+    core: Arc<Core>,
+    owner: Owner,
+    rt: tokio::runtime::Handle,
+) -> Result<fuser::BackgroundSession> {
     let fs = fusefs::RfsFs::new(core, rt, owner);
     #[cfg(target_os = "linux")]
     let options = vec![
@@ -791,15 +918,9 @@ fn linux_mount(
         }
         o
     };
-    let session = match fuser::spawn_mount2(fs, &path, &options) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = std::fs::remove_dir(&path);
-            return Err(anyhow!("mount at {} failed: {e}", path.display()));
-        }
-    };
-    info!("[{name}] mounted at {}", path.display());
-    Ok(Box::new(LinuxMount { session: Some(session), path }))
+    #[cfg(target_os = "linux")]
+    let _ = name;
+    fuser::spawn_mount2(fs, path, &options).map_err(|e| anyhow!("mount at {} failed: {e}", path.display()))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -818,7 +939,18 @@ async fn serve_main() -> Result<()> {
         cli::Cmd::Serve(m) => m,
         other => return run_admin(other),
     };
-    info!("rfs-mounter 启动（pid {}），挂载根目录 {}", std::process::id(), margs.root);
+    let _ = SERVER_MOUNT_AT.set(margs.mount_at);
+    info!(
+        "rfs-mounter 启动（pid {}），挂载位置 {}（{}），退回时用挂载根目录 {}",
+        std::process::id(),
+        margs.mount_at.as_str(),
+        match margs.mount_at {
+            rfs_proto::MountAt::Auto => "和本地同路径，做不到就退回",
+            rfs_proto::MountAt::Same => "只用和本地相同的路径",
+            rfs_proto::MountAt::Name => "总是 <挂载根目录>/<名字>",
+        },
+        margs.root
+    );
     let path = PathBuf::from(&margs.root);
     // 残留的 FUSE 挂载会让 stat 永远阻塞，所以放进阻塞线程并限时
     let canon = tokio::time::timeout(
@@ -849,7 +981,7 @@ async fn serve_main() -> Result<()> {
     let rt = tokio::runtime::Handle::current();
     let mounter: hub::Mounter = {
         let root = root.clone();
-        Arc::new(move |name: &str, core: Arc<Core>, owner: Owner| linux_mount(&root, name, core, owner, rt.clone()))
+        Arc::new(move |req: &hub::MountReq, core: Arc<Core>| linux_mount(&root, req, core, rt.clone()))
     };
     let hub = Arc::new(Hub::multi(mounter, cache_bytes()?, max_mounts()?, allow_list()?));
 
@@ -914,6 +1046,7 @@ async fn serve_main() -> Result<()> {
         cli::Cmd::Serve(m) => m,
         other => return run_admin(other),
     };
+    let _ = SERVER_MOUNT_AT.set(margs.mount_at);
     let mountpoint = margs.root.clone();
     let owner = default_owner(margs.owner.as_deref())?;
     info!("default owner: {}", winacl::describe(owner));
@@ -928,13 +1061,26 @@ async fn serve_main() -> Result<()> {
 
     // 每个名字第一次连上来时登记到卷上（R:\<名字>），并按它的主人生成安全描述符
     let mp = mountpoint.trim_end_matches(['/', '\\']).to_string();
-    let mounter: hub::Mounter = Arc::new(move |name: &str, core: Arc<Core>, owner: Owner| {
+    // Windows 服务器暂不支持同路径挂载（一个 WinFsp 卷，每个名字是卷上的一个目录）：auto 退回 R:\<名字>，same 拒绝连接
+    let mounter: hub::Mounter = Arc::new(move |req: &hub::MountReq, core: Arc<Core>| {
+        let (name, owner) = (req.name, req.owner);
+        let why = "Windows 服务器暂不支持同路径挂载";
+        if req.wish.mode == rfs_proto::MountAt::Same {
+            warn!("[{name}] {why}；按 --mount-at same 拒绝连接");
+            return Err(hub::SamePathRefused(why.to_string()).into());
+        }
         let sd = match winacl::owner_sid(owner) {
             Some(sid) => Some(winacl::sd_from_sddl(&winutil::owner_sddl(&sid))?),
             None => None,
         };
         info!("[{name}] available at {mp}\\{name}, access: {}", winacl::describe(owner));
-        Ok(Box::new(router.add(name, core, sd)) as hub::Guard)
+        let path = format!("{mp}\\{name}");
+        let note = if req.wish.mode == rfs_proto::MountAt::Name {
+            format!("已挂载在服务器的 {path}")
+        } else {
+            format!("已挂载在服务器的 {path}（{why}）")
+        };
+        Ok(hub::Mounted { guard: Box::new(router.add(name, core, sd)) as hub::Guard, path, same: false, note })
     });
     let hub = Arc::new(Hub::multi(mounter, cache_bytes()?, max_mounts()?, allow_list()?));
 
